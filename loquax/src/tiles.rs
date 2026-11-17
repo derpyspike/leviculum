@@ -560,8 +560,8 @@ impl TileCache {
                         return Some((credit, 0));
                     }
                     if frame.moving && on_globe(&blend) {
-                        let exposed =
-                            ride_memo(&memo.view, &memo.rgba, &frame.view, rgba, self.workers);
+                        let from = blend_of(&memo.view, self.screen);
+                        let exposed = ride_memo(&from, &memo.rgba, &blend, rgba, self.workers);
                         let credit = memo.attribution.clone();
                         if !exposed.is_empty() {
                             // Where the memo does not reach, the world
@@ -1048,24 +1048,36 @@ fn on_globe(blend: &Blend) -> bool {
         .all(|&(x, y)| blend.to_world(x, y).is_some())
 }
 
+/// The blend a view's frame was drawn with: `t` from the screen's
+/// window, as [`TileCache::world_blend`] takes it, the mapping at the
+/// view's own size. What the ride anchors on — the same construction
+/// that drew the memo and draws the real frame.
+fn blend_of(view: &ExactView, screen: Option<(u32, u32)>) -> Blend {
+    let (w, h) = view.size();
+    let (sw, sh) = screen.unwrap_or((w, h));
+    let t = Blend::new(view.centre, view.zoom(), sw, sh).t();
+    Blend::with_t(view.centre, view.zoom(), w, h, t)
+}
+
 /// The curved memo's picture carried into a moving frame's pixels
-/// (order 1943) along the world-linear mapping of the two views'
-/// centres and zooms, rows split over `workers`. A pan at the memo's
-/// zoom copies whole rows shifted; a zoom samples bilinear in fixed
-/// point, so a wheel step in shows no nearest-neighbour blocks. The
-/// pixels the memo does not reach are left clear (alpha 0) for the
-/// outline under them, never a sea-coloured strip (audit of 1943); the
-/// rectangles they lie in are returned. The blend's own warp differs
-/// between the two views; while a finger moves that difference is
-/// taken, as the tile path takes a scaled stand-in (1163), and the
-/// frame is owed, so the real one is drawn at rest.
-fn ride_memo(
-    from: &ExactView,
-    src: &[u8],
-    to: &ExactView,
-    dst: &mut [u8],
-    workers: usize,
-) -> Vec<Rect> {
+/// (order 1943) along the projections' own mapping (1982): each target
+/// pixel samples the memo where the memo drew that pixel's ground —
+/// [`Blend::to_world`] through the new view, [`Blend::to_screen`]
+/// through the memo's, exact on a mesh of [`RIDE_MESH`] px and
+/// interpolated between — so a ridden frame is the real frame's
+/// picture up to resampling, at the centre and at the pane's edge
+/// alike. Riding by the Mercator-linear centre delta instead moved the
+/// picture `1/cos φ^(1-t)` of what the real frame draws for the same
+/// drag, a finger's width over 300 px deep in the blend window, which
+/// the rest frame then took back as one visible step after the mouse
+/// let go. Rows split over `workers`. A pan samples nearest, crisp; a
+/// zoom samples bilinear in fixed point, so a wheel step in shows no
+/// nearest-neighbour blocks. The pixels the memo does not reach are
+/// left clear (alpha 0) for the outline under them, never a
+/// sea-coloured strip (audit of 1943); rectangles around them are
+/// returned. The ridden frame stays owed, so the real one is drawn at
+/// rest.
+fn ride_memo(from: &Blend, src: &[u8], to: &Blend, dst: &mut [u8], workers: usize) -> Vec<Rect> {
     let (fw, fh) = from.size();
     let (tw, th) = to.size();
     if src.len() != fw as usize * fh as usize * 4 || dst.len() != tw as usize * th as usize * 4 {
@@ -1074,25 +1086,78 @@ fn ride_memo(
     if fw == 0 || fh == 0 {
         return Vec::new();
     }
-    // Memo pixels per target pixel, and the centres' offset in memo
-    // pixels; x wraps at the antimeridian, nearest copy taken.
-    let k = libm::exp2(from.zoom() - to.zoom());
-    let dx = f64::from(to.centre.x.wrapping_sub(from.centre.x) as i32) / from.unit();
-    let dy = (f64::from(to.centre.y) - f64::from(from.centre.y)) / from.unit();
-    // Memo coordinates of a target pixel's centre, in units of memo
-    // pixel centres: 0.0 is the first memo pixel's centre.
-    let x0 = (0.5 - f64::from(tw) / 2.0) * k + dx + f64::from(fw) / 2.0 - 0.5;
-    let y0 = (0.5 - f64::from(th) / 2.0) * k + dy + f64::from(fh) / 2.0 - 0.5;
-    // The target pixels the memo reaches, a rectangle: those whose
-    // memo coordinate lies inside (-0.5, n - 0.5).
-    let reach = |o: f64, n: u32, t: u32| {
-        let first = ((-0.5 - o) / k).floor() + 1.0;
-        let end = ((f64::from(n) - 0.5 - o) / k).ceil();
-        let first = first.clamp(0.0, f64::from(t)) as u32;
-        (first, (end.clamp(0.0, f64::from(t)) as u32).max(first))
-    };
-    let (cx0, cx1) = reach(x0, fw, tw);
-    let (cy0, cy1) = reach(y0, fh, th);
+    if tw < 2 || th < 2 {
+        return Vec::new();
+    }
+    // Memo pixels per target pixel at the centres; the mapping itself
+    // is taken exactly on a mesh every [`RIDE_MESH`] px — one Newton
+    // inverse each ([`Blend::to_world`]), the forward through the
+    // memo's own blend, so the warp between the two views is the
+    // projections', not an affine guess — and interpolated bilinearly
+    // between mesh points: over one cell the warp bends by hundredths
+    // of a pixel. `to_screen` takes the x copy nearest the centre, so
+    // the antimeridian wraps as before.
+    let k = to.unit() / from.unit();
+    let xs: Vec<u32> = (0..)
+        .map(|i| i * RIDE_MESH)
+        .take_while(|&v| v < tw - 1)
+        .chain([tw - 1])
+        .collect();
+    let ys: Vec<u32> = (0..)
+        .map(|j| j * RIDE_MESH)
+        .take_while(|&v| v < th - 1)
+        .chain([th - 1])
+        .collect();
+    let (gw, gh) = (xs.len(), ys.len());
+    // Per mesh point: the target pixel centre's place in the memo,
+    // corner units, and whether it lies in the memo at all.
+    let grid: Vec<(f64, f64, bool)> = ys
+        .iter()
+        .flat_map(|&gy| xs.iter().map(move |&gx| (gx, gy)))
+        .map(|(gx, gy)| {
+            match to.to_world(f64::from(gx) + 0.5, f64::from(gy) + 0.5) {
+                Some(ground) => {
+                    let (mx, my) = from.to_screen(ground);
+                    let inside = mx > 0.0 && mx < f64::from(fw) && my > 0.0 && my < f64::from(fh);
+                    (mx, my, inside)
+                }
+                // Off the world: nothing to ride there.
+                None => (0.0, 0.0, false),
+            }
+        })
+        .collect();
+    // Per row, the pixels of the mesh cells whose four corners all lie
+    // in the memo.
+    let spans: Vec<(u32, u32)> = (0..th)
+        .map(|y| {
+            let j = ((y / RIDE_MESH) as usize).min(gh - 2);
+            let (row, next) = (&grid[j * gw..], &grid[(j + 1) * gw..]);
+            let (mut first, mut last) = (tw, 0u32);
+            for i in 0..gw - 1 {
+                if row[i].2 && row[i + 1].2 && next[i].2 && next[i + 1].2 {
+                    first = first.min(xs[i]);
+                    last = last.max((xs[i + 1] + 1).min(tw));
+                }
+            }
+            match first < last {
+                true => (first, last),
+                false => (0, 0),
+            }
+        })
+        .collect();
+    // What the outline fills under, conservatively rectangular: the
+    // frame around the reached rows' common span. It only ever fills
+    // pixels the ride left clear.
+    let cy0 = spans.iter().position(|&(a, b)| a < b).unwrap_or(0) as u32;
+    let cy1 = th
+        - spans
+            .iter()
+            .rev()
+            .position(|&(a, b)| a < b)
+            .unwrap_or(th as usize) as u32;
+    let reached: Vec<&(u32, u32)> = spans.iter().filter(|&&(a, b)| a < b).collect();
+    let cx0 = reached.iter().map(|s| s.0).max().unwrap_or(0);
+    let cx1 = reached.iter().map(|s| s.1).min().unwrap_or(0).max(cx0);
     let exposed: Vec<Rect> = [
         Rect {
             x0: 0,
@@ -1123,51 +1188,51 @@ fn ride_memo(
     .filter(|r| r.x0 < r.x1 && r.y0 < r.y1)
     .collect();
     let stride = fw as usize * 4;
-    let shift = (k - 1.0).abs() < 1e-9;
-    // Per reached column: the memo columns either side and the weight
-    // of the right one, in 256ths.
-    let cols: Vec<(usize, usize, u32)> = (cx0..cx1)
-        .map(|x| {
-            let sx = x0 + f64::from(x) * k;
-            let a = sx.floor().clamp(0.0, f64::from(fw - 1));
-            let b = (a + 1.0).min(f64::from(fw - 1));
-            let f = ((sx - sx.floor()).clamp(0.0, 1.0) * 256.0).round() as u32;
-            (a as usize, b as usize, f)
-        })
-        .collect();
+    // A pan samples nearest, so the picture stays crisp under the
+    // finger and every ridden pixel is a memo pixel; a zoom samples
+    // bilinear, so a wheel step in shows no nearest-neighbour blocks.
+    let nearest = (k - 1.0).abs() < 1e-3;
+    let (fwf, fhf) = (f64::from(fw), f64::from(fh));
     let one_row = |y: u32, out: &mut [u8]| {
-        if y < cy0 || y >= cy1 {
-            out.fill(0);
+        let (sx0, sx1) = spans[y as usize];
+        out[..sx0 as usize * 4].fill(0);
+        out[sx1 as usize * 4..].fill(0);
+        if sx0 >= sx1 {
             return;
         }
-        out[..cx0 as usize * 4].fill(0);
-        out[cx1 as usize * 4..].fill(0);
-        if cx0 == cx1 {
-            return;
-        }
-        let sy = y0 + f64::from(y) * k;
-        let inside = &mut out[cx0 as usize * 4..cx1 as usize * 4];
-        if shift {
-            // A pan: the memo's row, shifted by whole pixels.
-            let row = (sy.round().clamp(0.0, f64::from(fh - 1))) as usize;
-            let from_x = (x0 + f64::from(cx0)).round().max(0.0) as usize;
-            let n = inside.len().min(stride.saturating_sub(from_x * 4));
-            inside[..n].copy_from_slice(&src[row * stride + from_x * 4..][..n]);
-            for px in inside.chunks_exact_mut(4) {
-                px[3] = 0xff;
-            }
-            return;
-        }
-        let ya = sy.floor().clamp(0.0, f64::from(fh - 1)) as usize;
-        let yb = (ya + 1).min(fh as usize - 1);
-        let fy = ((sy - sy.floor()).clamp(0.0, 1.0) * 256.0).round() as u32;
-        let (top, bottom) = (&src[ya * stride..][..stride], &src[yb * stride..][..stride]);
-        for (px, &(a, b, fx)) in inside.chunks_exact_mut(4).zip(&cols) {
-            for c in 0..3 {
-                let t = u32::from(top[a * 4 + c]) * (256 - fx) + u32::from(top[b * 4 + c]) * fx;
-                let u =
-                    u32::from(bottom[a * 4 + c]) * (256 - fx) + u32::from(bottom[b * 4 + c]) * fx;
-                px[c] = ((t * (256 - fy) + u * fy + (1 << 15)) >> 16) as u8;
+        let j = ((y / RIDE_MESH) as usize).min(gh - 2);
+        let v = (f64::from(y) - f64::from(ys[j])) / (f64::from(ys[j + 1]) - f64::from(ys[j]));
+        // The mesh row at this y, each mesh column lerped vertically.
+        let row: Vec<(f64, f64)> = (0..gw)
+            .map(|i| {
+                let (a, b) = (grid[j * gw + i], grid[(j + 1) * gw + i]);
+                (a.0 + (b.0 - a.0) * v, a.1 + (b.1 - a.1) * v)
+            })
+            .collect();
+        let inside = &mut out[sx0 as usize * 4..sx1 as usize * 4];
+        for (px, x) in inside.chunks_exact_mut(4).zip(sx0..sx1) {
+            let i = ((x / RIDE_MESH) as usize).min(gw - 2);
+            let u = (f64::from(x) - f64::from(xs[i])) / (f64::from(xs[i + 1]) - f64::from(xs[i]));
+            let ((ax, ay), (bx, by)) = (row[i], row[i + 1]);
+            // The sample in memo pixel indices: corner units less half.
+            let mx = (ax + (bx - ax) * u - 0.5).clamp(0.0, fwf - 1.0);
+            let my = (ay + (by - ay) * u - 0.5).clamp(0.0, fhf - 1.0);
+            if nearest {
+                let s = (my.round() as usize) * stride + (mx.round() as usize) * 4;
+                px[..3].copy_from_slice(&src[s..s + 3]);
+            } else {
+                let (xa, ya) = (mx.floor() as usize, my.floor() as usize);
+                let (xb, yb) = ((xa + 1).min(fw as usize - 1), (ya + 1).min(fh as usize - 1));
+                let fx = ((mx - xa as f64) * 256.0).round() as u32;
+                let fy = ((my - ya as f64) * 256.0).round() as u32;
+                let (top, bottom) = (&src[ya * stride..], &src[yb * stride..]);
+                for c in 0..3 {
+                    let t =
+                        u32::from(top[xa * 4 + c]) * (256 - fx) + u32::from(top[xb * 4 + c]) * fx;
+                    let u = u32::from(bottom[xa * 4 + c]) * (256 - fx)
+                        + u32::from(bottom[xb * 4 + c]) * fx;
+                    px[c] = ((t * (256 - fy) + u * fy + (1 << 15)) >> 16) as u8;
+                }
             }
             px[3] = 0xff;
         }
@@ -1175,6 +1240,11 @@ fn ride_memo(
     by_rows(dst, tw, workers, one_row);
     exposed
 }
+
+/// The ride's mesh spacing in pixels: the exact mapping is inverted
+/// once per mesh point and interpolated between them, where the warp
+/// bends by hundredths of a pixel over a cell.
+const RIDE_MESH: u32 = 64;
 
 /// The steps whose cached tiles stand in for those `frame` does not draw,
 /// the first wanted first (1143): the coarser steps from the nearest, then
@@ -1980,8 +2050,18 @@ mod tests {
             "a moving curved frame rides the memo, not a draw"
         );
         assert!(moved.missing > 0, "the blit owes the real frame");
-        for (x, y) in [(10u32, 200u32), (300, 100), (500, 399)] {
-            let src = ((y * w + x + 50) * 4) as usize;
+        // The ride's mapping is the projections' own, not the linear
+        // 50 px (1982): a ridden pixel shows the memo's pixel under
+        // the same ground.
+        let bf = Blend::new(centre, 7.0, w, h);
+        let bt = Blend::new(east, 7.0, w, h);
+        for (x, y) in [(150u32, 200u32), (300, 100), (480, 350)] {
+            let ground = bt
+                .to_world(f64::from(x) + 0.5, f64::from(y) + 0.5)
+                .expect("on the world");
+            let (mx, my) = bf.to_screen(ground);
+            let (sx, sy) = ((mx - 0.5).round() as u32, (my - 0.5).round() as u32);
+            let src = ((sy * w + sx) * 4) as usize;
             let dst = ((y * w + x) * 4) as usize;
             assert_eq!(
                 moved.rgba[dst..dst + 3],
@@ -1994,6 +2074,68 @@ mod tests {
         let rested = cache.compose(&rest(ExactView::new(east, 7 * MILLI, w, h)));
         assert_eq!(cache.stats.curved_drawn, 2);
         assert_eq!(rested.missing, 0);
+    }
+
+    /// 1982 (P0, "after the mouse lets go, the map stands still"): the
+    /// ride carries the memo along the projections' own mapping, not by
+    /// the Mercator-linear centre delta. In the blend window the two
+    /// differ by the blend's own scale at the centre (`cos φ^(1-t)`,
+    /// `Blend::unit`) and by the warp away from it, and that
+    /// difference, summed over a drag, was the finger-width step the
+    /// rest frame took after the mouse let go. The contract: a ridden
+    /// pixel is the memo's pixel under the same ground — `to_world`
+    /// through the moved view, `to_screen` through the memo's —
+    /// sampled here over a probe grid of the memo's solid interior,
+    /// ambiguous half-pixel ties left out.
+    #[test]
+    fn the_ride_moves_the_picture_as_the_projection_does() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let mut cache = curved(maps);
+        let (w, h) = (600u32, 400u32);
+        let centre = europe();
+        let first = cache.compose(&curved_frame(centre, false));
+        assert_eq!(first.missing, 0);
+        let east = east_of(centre, 300);
+        let moved = cache.compose(&curved_frame(east, true));
+        assert_eq!(cache.stats.curved_blit, 1, "the pan rode the memo");
+        let b_from = Blend::new(centre, 7.0, w, h);
+        let b_to = Blend::new(east, 7.0, w, h);
+        let (mut off, mut seen) = (0usize, 0usize);
+        for y in (0..h).step_by(7) {
+            for x in (0..w).step_by(7) {
+                let Some(ground) = b_to.to_world(f64::from(x) + 0.5, f64::from(y) + 0.5) else {
+                    continue;
+                };
+                let (mx, my) = b_from.to_screen(ground);
+                let (sx, sy) = (mx - 0.5, my - 0.5);
+                // Only the memo's solid interior: the ride's exposure
+                // is conservative by up to a mesh cell at the edges.
+                let interior = (70.0..f64::from(w) - 70.0).contains(&sx)
+                    && (70.0..f64::from(h) - 70.0).contains(&sy);
+                // A sample almost halfway between two memo pixels may
+                // round either way between the exact mapping and the
+                // ride's interpolated one: no probe.
+                let tie = (sx - sx.round()).abs() > 0.45 || (sy - sy.round()).abs() > 0.45;
+                if !interior || tie {
+                    continue;
+                }
+                seen += 1;
+                let d = ((y * w + x) * 4) as usize;
+                let s = ((sy.round() as u32 * w + sx.round() as u32) * 4) as usize;
+                off += usize::from(moved.rgba[d..d + 3] != first.rgba[s..s + 3]);
+            }
+        }
+        assert!(
+            seen > 1_000,
+            "the probe grid found only {seen} interior points"
+        );
+        assert!(
+            off * 500 <= seen,
+            "{off} of {seen} ridden pixels are not the memo's pixel under \
+             the same ground: the ride does not move the picture as the \
+             projection does"
+        );
     }
 
     /// The curved test pane of order 1943's audit: a cache over `maps`

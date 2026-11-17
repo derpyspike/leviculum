@@ -1014,6 +1014,42 @@ impl Walk {
         self.settle_left = SETTLE_STEPS;
     }
 
+    /// [`Walk::drag`] without the release (1982): the pointer stops
+    /// after `frames` moves of `(dx, dy)` and stays pressed, still,
+    /// for `hold` more frames — so a shot after it is the last moving
+    /// frame, with the input fully drawn, before the mouse lets go.
+    /// The caller releases with [`Walk::release`].
+    pub fn drag_held(&mut self, dx: f32, dy: f32, frames: u32, hold: u32) {
+        self.dragging = true;
+        let (w, h) = self.app.view.size();
+        let (mut x, mut y) = (w as f32 / 2.0, h as f32 / 2.0);
+        self.app
+            .apply(Message::Pointer(Pointer::Down(Point::new(x, y))));
+        for _ in 0..frames {
+            self.last_input_ms = self.now_ms();
+            x += dx;
+            y += dy;
+            assert!(
+                x >= 10.0 && y >= 10.0 && x <= w as f32 - 10.0 && y <= h as f32 - 10.0,
+                "a held drag stays inside the pane"
+            );
+            self.app
+                .apply(Message::Pointer(Pointer::Move(Point::new(x, y))));
+            self.step();
+        }
+        for _ in 0..hold {
+            self.step();
+        }
+        self.dragging = false;
+    }
+
+    /// The pointer of a [`Walk::drag_held`] let go where it is (1982);
+    /// the steps after it are the settle, as after a drag.
+    pub fn release(&mut self) {
+        self.app.apply(Message::Pointer(Pointer::Up));
+        self.settle_left = SETTLE_STEPS;
+    }
+
     /// Whole curved frames the tile cache has drawn so far (1943).
     fn curved_drawn_now(&self) -> u64 {
         let frames = self
@@ -3148,6 +3184,44 @@ pub fn patchwork() -> Walk {
     patchwork_sized("patchwork", 16, Inject::None)
 }
 
+/// A walk for 1982's release sequences deep in the blend window: the
+/// settle ladder's tiered store (z7 to z11 over [`BIG_BOX`], so a view
+/// at z9 shows drawn ground to track, which [`cut_patchwork`]'s spans,
+/// z10 up, cannot give), `count` overlapping cuts, the autoload off,
+/// on the desktop pane whose blend window is about z7.8 to z10.
+pub fn release_walk(name: &str, count: usize) -> Walk {
+    let tiers = [(BIG_BOX, 7..=11), (WIDE_BOX, 12..=15)];
+    let serve = Serve::start(vec![("w.pmtiles".into(), tiered(&tiers))]).expect("serve");
+    let at = RELEASE_AT;
+    let ground = Ground {
+        at: project(LatLon::from_degrees(at.0, at.1)),
+        zoom: 9,
+        cache_bytes: 1 << 30,
+        prefill: 0,
+        size: (1800, 1320),
+    };
+    let mut walk = Walk::over(serve, name, 0, 0, ground, Inject::None);
+    let dir = walk.maps.dir().expect("the maps directory").to_path_buf();
+    cut_store(
+        &dir,
+        count,
+        &tiered(&tiers),
+        &[(7, 11), (8, 12), (9, 13), (10, 15)],
+        &BIG_BOX,
+        3,
+    );
+    walk.maps.changed();
+    let mut seen = walk.app.seen.clone();
+    seen.autoload = false;
+    walk.app.apply(Message::Seen(Box::new(seen)));
+    walk.rest_bounded("settled-z9", 1_500, false);
+    walk
+}
+
+/// The tiered store's middle, as the settle ladder stands over it: its
+/// cuts lie about 12.0 to 13.6 E, 51.7 to 52.2 N.
+pub const RELEASE_AT: (f64, f64) = (51.95, 12.8);
+
 /// The sessions of a set: `short` is the per-batch `cargo test` default,
 /// `quick` what fits two minutes released, `full` everything.
 /// A desert place loaded as a user does (1868, the audit of 1863): the
@@ -3571,6 +3645,175 @@ fn window_row(
     ));
 }
 
+/// How far the picture moved between two frames of one pane (1982): the
+/// shift `(dx, dy)` in screen pixels, positive right and down. The
+/// margin-cut area is covered with [`SHIFT_BLOCK`]-px blocks; each block
+/// with texture (its luminance-gradient profiles carry at least
+/// [`SHIFT_ENERGY`] mean absolute gradient) is tracked by correlating
+/// its column and row profiles over ±[`SHIFT_RANGE`] px with a
+/// parabolic sub-pixel refinement, and the answer is the median over
+/// the tracked blocks — many landmark trackers, so one weakly textured
+/// patch cannot lock the measure onto a false peak, while a rigid step
+/// of the whole picture (the bug) moves every block and survives the
+/// median. Blocks whose match runs into the search range are dropped as
+/// unmatched; a pane with no trackable block panics, since it measures
+/// nothing.
+pub const SHIFT_RANGE: i64 = 128;
+/// A tracked block's side in pixels.
+pub const SHIFT_BLOCK: usize = 192;
+/// The least mean absolute profile gradient a tracked block carries.
+pub const SHIFT_ENERGY: f64 = 8.0;
+fn picture_shift(a: &[u8], b: &[u8], w: u32, h: u32, margin: (usize, usize)) -> (f64, f64) {
+    let (w, h) = (w as usize, h as usize);
+    assert_eq!(a.len(), w * h * 4);
+    assert_eq!(b.len(), w * h * 4);
+    let (mx, my) = (margin.0.max(w / 8), margin.1.max(h / 8));
+    let profiles = |img: &[u8], x0: usize, y0: usize| -> (Vec<f64>, Vec<f64>) {
+        let mut cols = vec![0f64; SHIFT_BLOCK];
+        let mut rows = vec![0f64; SHIFT_BLOCK];
+        for y in y0..y0 + SHIFT_BLOCK {
+            for x in x0..x0 + SHIFT_BLOCK {
+                let i = (y * w + x) * 4;
+                let l = 0.299 * f64::from(img[i])
+                    + 0.587 * f64::from(img[i + 1])
+                    + 0.114 * f64::from(img[i + 2]);
+                cols[x - x0] += l;
+                rows[y - y0] += l;
+            }
+        }
+        (cols, rows)
+    };
+    let grad = |p: &[f64]| -> Vec<f64> { p.windows(2).map(|w| w[1] - w[0]).collect() };
+    let energy = |g: &[f64]| g.iter().map(|v| v.abs()).sum::<f64>() / g.len().max(1) as f64;
+    // The shift that best explains `pb` as `pa` moved — b(x) = a(x - s)
+    // — when the best score lies clear of the search range's ends.
+    let best = |pa: &[f64], pb: &[f64]| -> Option<f64> {
+        let n = pa.len() as i64;
+        let score = |s: i64| -> f64 {
+            let (lo, hi) = (0.max(s), n.min(n + s));
+            let mut sum = 0.0;
+            let mut cnt = 0.0f64;
+            for x in lo..hi {
+                let d = pa[(x - s) as usize] - pb[x as usize];
+                sum += d * d;
+                cnt += 1.0;
+            }
+            sum / cnt.max(1.0)
+        };
+        let (mut at, mut low) = (0i64, f64::MAX);
+        for s in -SHIFT_RANGE..=SHIFT_RANGE {
+            let v = score(s);
+            if v < low {
+                (at, low) = (s, v);
+            }
+        }
+        if at.abs() > SHIFT_RANGE - 8 {
+            return None;
+        }
+        let (l, c, r) = (score(at - 1), low, score(at + 1));
+        let denom = l - 2.0 * c + r;
+        let frac = match denom.abs() > 1e-12 {
+            true => (0.5 * (l - r) / denom).clamp(-1.0, 1.0),
+            false => 0.0,
+        };
+        Some(at as f64 + frac)
+    };
+    let (mut dxs, mut dys) = (Vec::new(), Vec::new());
+    let mut y0 = my;
+    while y0 + SHIFT_BLOCK <= h - my {
+        let mut x0 = mx;
+        while x0 + SHIFT_BLOCK <= w - mx {
+            let (ca, ra) = profiles(a, x0, y0);
+            let (cb, rb) = profiles(b, x0, y0);
+            let (gca, gra) = (grad(&ca), grad(&ra));
+            let (gcb, grb) = (grad(&cb), grad(&rb));
+            let textured = energy(&gca).min(energy(&gcb)) >= SHIFT_ENERGY
+                && energy(&gra).min(energy(&grb)) >= SHIFT_ENERGY;
+            if textured {
+                if let (Some(dx), Some(dy)) = (best(&gca, &gcb), best(&gra, &grb)) {
+                    dxs.push(dx);
+                    dys.push(dy);
+                }
+            }
+            x0 += SHIFT_BLOCK / 2;
+        }
+        y0 += SHIFT_BLOCK / 2;
+    }
+    let median = |v: &mut Vec<f64>| -> f64 {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    assert!(
+        !dxs.is_empty(),
+        "no textured block to track between the two frames"
+    );
+    (median(&mut dxs), median(&mut dys))
+}
+
+/// 1982 (P0): the release sequence at `zoom_milli`, on the window's own
+/// path. The view is put over `at` at that zoom and rests
+/// until the frame at rest has landed; then a drag west of 300 px in 30
+/// steps, the pointer held still for 100 ms, a shot of the last moving
+/// frame, the release, the settle until the frame at rest has landed,
+/// and a shot of it. Returns the picture's displacement between the two
+/// shots (`label-moving`, `label-rest` in [`Walk::shots`]) and the view
+/// centres at the hold and at rest — equal centres rule out a coast
+/// (hypothesis c of the order).
+fn release_shift(
+    walk: &mut Walk,
+    at: (f64, f64),
+    zoom_milli: u32,
+    label: &str,
+) -> ((f64, f64), (World, World)) {
+    let until_rest_frame = |walk: &mut Walk| {
+        for _ in 0..90 {
+            walk.step();
+            let landed = walk.frames.last().is_some_and(|f| f.drew && f.missing == 0);
+            if !walk.app.moving() && landed {
+                return;
+            }
+        }
+    };
+    walk.last_input_ms = walk.now_ms();
+    walk.app.settle();
+    let at = project(LatLon::from_degrees(at.0, at.1));
+    let (w, h) = walk.app.view.size();
+    // The pane's own floor may hold a control zoom up a little (z4
+    // asked, 4.018 held at 1800x1320): the held zoom is the measured one.
+    walk.app.view = ExactView::new(at, zoom_milli, w, h);
+    walk.app.hold();
+    until_rest_frame(walk);
+    walk.drag_held(-10.0, 0.0, 30, 7);
+    walk.shoot(&format!("{label}-moving"));
+    let held = walk.app.view.centre;
+    walk.release();
+    until_rest_frame(walk);
+    walk.shoot(&format!("{label}-rest"));
+    let rested = walk.app.view.centre;
+    let [.., (_, moving, _), (_, rest, _)] = walk.shots.as_slice() else {
+        panic!("two shots of the release sequence");
+    };
+    // The margins cut what only one frame can show: the strip the drag
+    // exposed, which the moving frame fills with the outline and the
+    // rest frame with the real ground, is no displacement of the
+    // picture both show. Inside them [`picture_shift`] tracks every
+    // textured block and takes the median, so the pane's parts off the
+    // store, whose flat ground tracks nothing, cannot fake a shift —
+    // while a rigid step, the bug, moves every block and stays red.
+    // `LOQUAX_RELEASE_PROBE=DIR` keeps the two frames as pictures, for
+    // the eye beside the numbers.
+    if let Some(dir) = std::env::var_os("LOQUAX_RELEASE_PROBE") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        write_png(&dir.join(format!("{label}-moving.png")), moving, (w, h));
+        write_png(&dir.join(format!("{label}-rest.png")), rest, (w, h));
+    }
+    (
+        picture_shift(moving, rest, w, h, (384, 128)),
+        (held, rested),
+    )
+}
+
 /// The render walk's desktop `window` map variant (audit of 1943): the
 /// window's own path (the App, its tile cache with the curved memo on,
 /// headless), over the patchwork store, at the desktop pane and at
@@ -3742,6 +3985,41 @@ pub fn window_variant(out: &std::path::Path) -> Vec<String> {
         );
         walk.churn = false;
         assert_curved(&walk, Inject::None);
+        // 1982 (P0): after the mouse lets go, the map stands still. A
+        // drag of 300 px, the pointer held still, the release: the rest
+        // frame equals the last moving frame within a pixel, at every
+        // zoom — the blend window (z9.5 and z10 here; this store's
+        // ground draws from z10 and gives z9 nothing to track, the
+        // deep-window case is `release_stands_still_in_the_blend_window`'s
+        // tiered store) as much as the globe (z4) and Mercator (z12)
+        // controls.
+        for zoom_milli in [4_000u32, 9_500, 10_000, 12_000] {
+            walk.shots.clear();
+            let label = format!("window-release-{size}-z{zoom_milli}");
+            let ((sx, sy), (held, rested)) = release_shift(&mut walk, AREA_A, zoom_milli, &label);
+            assert_eq!(
+                held, rested,
+                "{label}: the view itself moved after the release"
+            );
+            let (w, h) = walk.app.view.size();
+            for (label, crop, _) in &walk.shots {
+                write_png(&full.join(format!("{label}.png")), crop, (w, h));
+            }
+            window_row(
+                &mut rows,
+                &mut failed,
+                "release",
+                size,
+                f64::from(zoom_milli) / 1000.0,
+                &format!("{label}-rest"),
+                "release_stands_still",
+                libm::hypot(sx, sy),
+                1.0,
+                &format!(
+                    "the picture moved ({sx:.2}, {sy:.2}) px between the last moving frame and the rest frame; the view centre did not move"
+                ),
+            );
+        }
     }
     std::fs::write(out.join("rows-window-map.tsv"), rows).expect("the rows");
     failed
@@ -3826,6 +4104,63 @@ fn the_window_map_walks_inside_the_blend() {
     assert!(
         failed.is_empty(),
         "the window variant's rules failed:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// 1982 (P0), Lew on the desktop at a middle distance: "I drag with the
+/// mouse, let go, and then there is one more step, a finger's width,
+/// where the map moves again although I have just let go." The rule:
+/// with the pointer at rest before the release, nothing moves after it —
+/// the rest frame equals the last moving frame within 1 px, at every
+/// zoom and in the blend window in particular. Measured on the window's
+/// own path, over the patchwork store (z9.5 in the window, z4 and z12
+/// as the globe and Mercator controls), over the tiered store deep in
+/// the window (z9, t about 0.5, where the twitch was largest — the
+/// patchwork's ground starts at z10 and gives z9 nothing to track),
+/// and over a single-region store, so the patchwork is not the cause.
+/// The view centres at the hold and at rest are also equal: the
+/// desktop has no coast, a mouse drag released at rest stays put
+/// (hypothesis c).
+#[test]
+fn release_stands_still_in_the_blend_window() {
+    let mut failed: Vec<String> = Vec::new();
+    let mut measure = |walk: &mut Walk, name: &str, at: (f64, f64), zooms: &[u32]| {
+        for &zoom_milli in zooms {
+            walk.shots.clear();
+            let label = format!("{name}-z{zoom_milli}");
+            let ((sx, sy), (held, rested)) = release_shift(walk, at, zoom_milli, &label);
+            let shift = libm::hypot(sx, sy);
+            eprintln!(
+                "RELEASE store={name} zoom={:.1} shift_px=({sx:.2}, {sy:.2}) |{shift:.2}| centre_held={held:?} centre_rested={rested:?}",
+                f64::from(zoom_milli) / 1000.0
+            );
+            assert_eq!(
+                held, rested,
+                "{label}: the view itself moved after the release"
+            );
+            if shift > 1.0 {
+                failed.push(format!(
+                    "{label}: the picture moved ({sx:.2}, {sy:.2}) px after the release"
+                ));
+            }
+        }
+    };
+    // The patchwork store of Lew's desktop sessions: z9.5 lies in the
+    // blend window, z4 (the globe, the disk visible) and z12 (Mercator,
+    // the tile path) are the controls that stand still either way.
+    let mut patch = patchwork_store_at("release-patch", 6, Inject::None, (1800, 1320));
+    measure(&mut patch, "release-patch", AREA_A, &[4_000, 9_500, 12_000]);
+    // The tiered store, whose ground draws at z9 too: deep in the blend
+    // window (t about 0.5), where the twitch was largest — and once
+    // over a single-region store, so the patchwork is not the cause.
+    let mut deep = release_walk("release-deep", 8);
+    measure(&mut deep, "release-deep", RELEASE_AT, &[9_000, 9_500]);
+    let mut single = release_walk("release-single", 1);
+    measure(&mut single, "release-single", RELEASE_AT, &[9_000]);
+    assert!(
+        failed.is_empty(),
+        "after the mouse let go, the map moved (1982):\n{}",
         failed.join("\n")
     );
 }
