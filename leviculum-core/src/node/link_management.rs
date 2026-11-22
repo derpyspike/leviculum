@@ -398,8 +398,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
         }
         // Check if we have path info for this destination
-        let (next_hop, known_hops) = if let Some(path) = self.transport.path(dest_hash.as_bytes())
-        {
+        let (next_hop, known_hops) = if let Some(path) = self.transport.path(dest_hash.as_bytes()) {
             if path.needs_relay() {
                 (path.next_hop, Some(path.hops))
             } else {

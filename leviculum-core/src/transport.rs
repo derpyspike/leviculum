@@ -50,8 +50,8 @@ use crate::constants::{
     MAX_QUEUED_ANNOUNCES_PER_INTERFACE, MAX_RANDOM_BLOBS, MGMT_ANNOUNCE_INTERVAL_MS, MS_PER_SECOND,
     MTU, PATHFINDER_EXPIRY_SECS, PATHFINDER_G_MS, PATHFINDER_MAX_HOPS, PATHFINDER_MAX_WIRE_HOPS,
     PATHFINDER_RETRIES, PATHFINDER_RW_MS, PATH_REQUEST_GRACE_MS, PATH_REQUEST_MIN_INTERVAL_MS,
-    PR_ANSWER_BUDGET_PER_WINDOW, PR_ANSWER_BUDGET_WINDOW_MS,
-    PENDING_LOCAL_PR_EXPIRY_MS, RATCHET_SIZE, RECEIPT_TIMEOUT_DEFAULT_MS, REVERSE_TABLE_EXPIRY_MS,
+    PENDING_LOCAL_PR_EXPIRY_MS, PR_ANSWER_BUDGET_PER_WINDOW, PR_ANSWER_BUDGET_WINDOW_MS,
+    RATCHET_SIZE, RECEIPT_TIMEOUT_DEFAULT_MS, REVERSE_TABLE_EXPIRY_MS,
     SHARED_INSTANCE_FIRST_HOP_ANSWER_TTL_MS, TRUNCATED_HASHBYTES, UNKNOWN_BITRATE_ASSUMPTION_BPS,
 };
 
@@ -5459,57 +5459,57 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 .wrapping_add(u64::from(self.stats.path_request_retry_withheld))
                 .wrapping_add(u64::from(self.stats.path_request_answers_withheld));
             if self.last_drop_summary_signature != Some(drop_signature) {
-            self.last_drop_summary_signature = Some(drop_signature);
-            crate::tracing::debug!(
-                event = "PKT_DROP_SUMMARY",
-                overheard_transport_id = self.stats.drops_overheard_transport_id,
-                invalid_announce = self.stats.drops_invalid_announce,
-                plain_group_multihop = self.stats.drops_plain_group_multihop,
-                no_path = self.stats.drops_no_path,
-                ifac = self.stats.drops_ifac,
-                duplicate = self.stats.drops_duplicate,
-                announce_over_max_hops = self.stats.drops_announce_over_max_hops,
-                announce_replay = self.stats.drops_announce_replay,
-                announce_rate_limited = self.stats.drops_announce_rate_limited,
-                ingress_burst_announce = self.stats.drops_ingress_burst_announce,
-                lrproof_invalid = self.stats.drops_lrproof_invalid,
-                lrproof_no_link = self.stats.drops_lrproof_no_link,
-                link_data_no_link = self.stats.drops_link_data_no_link,
-                link_repeat_echo = self.stats.drops_link_repeat_echo,
-                forward_max_hops = self.stats.drops_forward_max_hops,
-                blackholed_announce = self.stats.drops_blackholed_announce,
-                single_decrypt_fail = self.stats.drops_single_decrypt_fail,
-                group_decrypt_fail = self.stats.drops_group_decrypt_fail,
-                unknown_context = self.stats.drops_unknown_context,
-                no_such_interface = self.stats.drops_no_such_interface,
-                next_hop_is_requestor = self.stats.drops_next_hop_is_requestor,
-                link_iface_mismatch = self.stats.drops_link_iface_mismatch,
-                link_not_active = self.stats.drops_link_not_active,
-                link_decrypt_fail = self.stats.drops_link_decrypt_fail,
-                rtt_invalid = self.stats.drops_rtt_invalid,
-                request_no_handler = self.stats.drops_request_no_handler,
-                channel_decrypt_fail = self.stats.drops_channel_decrypt_fail,
-                resource_full = self.stats.drops_resource_full,
-                resource_compressed = self.stats.drops_resource_compressed,
-                total = self.stats.packets_dropped,
-                // Outside `total` on purpose: a redirect is a delivery, not
-                // a drop (#374); it rides this line because the operators
-                // grepping the anomaly grep here.
-                lr_local_client_redirect = self.stats.lr_local_client_redirect,
-                // Outside `total` for the same reason (#433): a request
-                // batched onto a pending discovery is airtime saved, not a
-                // packet lost. It rides this line because the operator
-                // watching a path-request storm greps here.
-                path_request_pending_suppressed = self.stats.path_request_pending_suppressed,
-                // Outside `total` likewise (#433): a withheld retry of a
-                // Full-mode discovery window is airtime saved, not a packet
-                // lost, and it rides this line for the same operator.
-                path_request_retry_withheld = self.stats.path_request_retry_withheld,
-                // Outside `total` likewise (order 2002): a withheld answer
-                // is this node bounding its own output, not a packet lost;
-                // the conforming requester's 20 s repeat is served.
-                path_request_answers_withheld = self.stats.path_request_answers_withheld,
-            );
+                self.last_drop_summary_signature = Some(drop_signature);
+                crate::tracing::debug!(
+                    event = "PKT_DROP_SUMMARY",
+                    overheard_transport_id = self.stats.drops_overheard_transport_id,
+                    invalid_announce = self.stats.drops_invalid_announce,
+                    plain_group_multihop = self.stats.drops_plain_group_multihop,
+                    no_path = self.stats.drops_no_path,
+                    ifac = self.stats.drops_ifac,
+                    duplicate = self.stats.drops_duplicate,
+                    announce_over_max_hops = self.stats.drops_announce_over_max_hops,
+                    announce_replay = self.stats.drops_announce_replay,
+                    announce_rate_limited = self.stats.drops_announce_rate_limited,
+                    ingress_burst_announce = self.stats.drops_ingress_burst_announce,
+                    lrproof_invalid = self.stats.drops_lrproof_invalid,
+                    lrproof_no_link = self.stats.drops_lrproof_no_link,
+                    link_data_no_link = self.stats.drops_link_data_no_link,
+                    link_repeat_echo = self.stats.drops_link_repeat_echo,
+                    forward_max_hops = self.stats.drops_forward_max_hops,
+                    blackholed_announce = self.stats.drops_blackholed_announce,
+                    single_decrypt_fail = self.stats.drops_single_decrypt_fail,
+                    group_decrypt_fail = self.stats.drops_group_decrypt_fail,
+                    unknown_context = self.stats.drops_unknown_context,
+                    no_such_interface = self.stats.drops_no_such_interface,
+                    next_hop_is_requestor = self.stats.drops_next_hop_is_requestor,
+                    link_iface_mismatch = self.stats.drops_link_iface_mismatch,
+                    link_not_active = self.stats.drops_link_not_active,
+                    link_decrypt_fail = self.stats.drops_link_decrypt_fail,
+                    rtt_invalid = self.stats.drops_rtt_invalid,
+                    request_no_handler = self.stats.drops_request_no_handler,
+                    channel_decrypt_fail = self.stats.drops_channel_decrypt_fail,
+                    resource_full = self.stats.drops_resource_full,
+                    resource_compressed = self.stats.drops_resource_compressed,
+                    total = self.stats.packets_dropped,
+                    // Outside `total` on purpose: a redirect is a delivery, not
+                    // a drop (#374); it rides this line because the operators
+                    // grepping the anomaly grep here.
+                    lr_local_client_redirect = self.stats.lr_local_client_redirect,
+                    // Outside `total` for the same reason (#433): a request
+                    // batched onto a pending discovery is airtime saved, not a
+                    // packet lost. It rides this line because the operator
+                    // watching a path-request storm greps here.
+                    path_request_pending_suppressed = self.stats.path_request_pending_suppressed,
+                    // Outside `total` likewise (#433): a withheld retry of a
+                    // Full-mode discovery window is airtime saved, not a packet
+                    // lost, and it rides this line for the same operator.
+                    path_request_retry_withheld = self.stats.path_request_retry_withheld,
+                    // Outside `total` likewise (order 2002): a withheld answer
+                    // is this node bounding its own output, not a packet lost;
+                    // the conforming requester's 20 s repeat is served.
+                    path_request_answers_withheld = self.stats.path_request_answers_withheld,
+                );
             }
         }
     }
@@ -33334,8 +33334,7 @@ mod tests {
                 .filter(|e| matches!(e, TransportEvent::PathRequestReceived { .. }))
                 .count();
             assert_eq!(
-                answered,
-                PR_ANSWER_BUDGET_PER_WINDOW as usize,
+                answered, PR_ANSWER_BUDGET_PER_WINDOW as usize,
                 "one window's budget bounds the storm's answers"
             );
             assert_eq!(

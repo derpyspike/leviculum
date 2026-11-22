@@ -2683,8 +2683,7 @@ fn a_mailbox_knowing_more_nodes_than_the_local_client_path_cap_goes_quiet() {
     use leviculum_core::memory_storage::TableCaps;
     const PN_COUNT: usize = 2_000;
     const ROUNDS: usize = 6;
-    let per_tick =
-        idle_client_path_requests(PN_COUNT, TableCaps::local_client().path_cap, ROUNDS);
+    let per_tick = idle_client_path_requests(PN_COUNT, TableCaps::local_client().path_cap, ROUNDS);
     let total: usize = per_tick.iter().sum();
     let bound = PN_COUNT; // one automated request per destination inside 20 s
     assert!(

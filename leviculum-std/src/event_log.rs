@@ -221,7 +221,13 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
     // length, so a reader can turn the counts into rates.
     EventSchema {
         name: "PKT_COUNTS",
-        required_keys: &["dedup_drop", "interval_ms", "pkt_forward", "pkt_rx", "pkt_tx"],
+        required_keys: &[
+            "dedup_drop",
+            "interval_ms",
+            "pkt_forward",
+            "pkt_rx",
+            "pkt_tx",
+        ],
     },
     EventSchema {
         name: "ANN_RX",
@@ -2021,7 +2027,9 @@ fn emit_hot_counts(window: &HotCounts) {
     tracing::debug!(
         event = "PKT_COUNTS",
         dedup_drop = window.counts[3],
-        interval_ms = window.last_event_ms.saturating_sub(window.window_started_ms),
+        interval_ms = window
+            .last_event_ms
+            .saturating_sub(window.window_started_ms),
         pkt_forward = window.counts[2],
         pkt_rx = window.counts[0],
         pkt_tx = window.counts[1],
