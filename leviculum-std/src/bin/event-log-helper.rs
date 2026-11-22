@@ -49,6 +49,32 @@ fn main() {
 
     install_global_subscriber("debug");
 
+    // Hot-aggregation mode (order 2002): emit `LEVICULUM_HELPER_PACKETS`
+    // journey events plus one cold tick, flush, exit. Exercises the file
+    // sink's per-packet counting from a real second process, the same way
+    // the tick mode exercises multi-process interleaving.
+    if let Some(n) = std::env::var("LEVICULUM_HELPER_PACKETS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        thread::sleep(Duration::from_millis(pre_sleep_ms));
+        for i in 0..n {
+            tracing::debug!(
+                event = "PKT_RX",
+                iface = "helper",
+                r#type = "Data",
+                dst = "00000000000000000000000000000000",
+                hops = 0u64,
+                len = 51u64,
+                ph = i,
+            );
+            thread::sleep(Duration::from_millis(cadence_ms));
+        }
+        tracing::debug!(event = "HELPER_TICK", i = n);
+        leviculum_std::event_log::flush_event_log(Duration::from_secs(5));
+        return;
+    }
+
     thread::sleep(Duration::from_millis(pre_sleep_ms));
     for i in 0..3 {
         tracing::debug!(event = "HELPER_TICK", i = i as u64);

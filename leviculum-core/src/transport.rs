@@ -3259,6 +3259,13 @@ pub struct Transport<C: Clock, S: Storage> {
 
     /// Timestamp of last path table snapshot log (for diagnostic tracing)
     last_path_snapshot_ms: u64,
+    /// The drop-counter signature (`packets_dropped` plus the three
+    /// outside-`total` counters) the last emitted `PKT_DROP_SUMMARY`
+    /// carried. The summary fires on the 10 s cadence only while something
+    /// moved: an idle node wrote a 700-byte all-zero line every 10 s,
+    /// about 6 MB a day of zeros (order 2002). `None` until the first
+    /// cadence, so a fresh node states its baseline once.
+    last_drop_summary_signature: Option<u64>,
     last_path_entries_dump_ms: u64,
 
     /// Learned emission timebase for platforms without a wall clock
@@ -3693,6 +3700,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             events: Vec::new(),
             stats: TransportStats::default(),
             last_path_snapshot_ms: 0,
+            last_drop_summary_signature: None,
             last_path_entries_dump_ms: 0,
             emission_floor: None,
             time_source: TimeSource::BuildFloor,
@@ -5419,6 +5427,21 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // high-volume overheard path is visible here as a count, while
             // genuine error reasons also emit per-packet PKT_DROP. A non-zero
             // error count (or growing total) is the loss signal.
+            //
+            // Only while something moved (order 2002): every per-reason
+            // counter sums into `packets_dropped`, and the three
+            // outside-`total` counters join the signature on their own, so
+            // an unchanged signature is an unchanged line. The first cadence
+            // states the baseline, zeros included; `PATH_TABLE` above keeps
+            // the 10 s liveness either way.
+            let drop_signature = self
+                .stats
+                .packets_dropped
+                .wrapping_add(u64::from(self.stats.lr_local_client_redirect))
+                .wrapping_add(self.stats.path_request_pending_suppressed)
+                .wrapping_add(u64::from(self.stats.path_request_retry_withheld));
+            if self.last_drop_summary_signature != Some(drop_signature) {
+            self.last_drop_summary_signature = Some(drop_signature);
             crate::tracing::debug!(
                 event = "PKT_DROP_SUMMARY",
                 overheard_transport_id = self.stats.drops_overheard_transport_id,
@@ -5465,6 +5488,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // lost, and it rides this line for the same operator.
                 path_request_retry_withheld = self.stats.path_request_retry_withheld,
             );
+            }
         }
     }
 

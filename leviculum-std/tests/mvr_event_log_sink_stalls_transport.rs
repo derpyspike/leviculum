@@ -243,6 +243,9 @@ fn run_arm(blocking: bool) -> Arm {
         .arg(&report)
         .env("LEVICULUM_EVENT_LOG", &fifo.path)
         .env("LEVICULUM_EVENT_NODE", "probe")
+        // This mvr reads per-packet lines out of the file, which is
+        // exactly what the switch is for (order 2002).
+        .env("LEVICULUM_EVENT_LOG_PACKETS", "1")
         .env_remove("RUST_LOG");
     if blocking {
         cmd.env("LEVICULUM_EVENT_LOG_SYNC", "1");
@@ -401,6 +404,7 @@ fn an_overrun_queue_says_how_much_it_lost() {
         .arg("0")
         .env("LEVICULUM_EVENT_LOG", &fifo.path)
         .env("LEVICULUM_EVENT_NODE", "probe")
+        .env("LEVICULUM_EVENT_LOG_PACKETS", "1")
         .env_remove("LEVICULUM_EVENT_LOG_SYNC")
         .env_remove("RUST_LOG")
         .status()

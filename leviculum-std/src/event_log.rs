@@ -160,6 +160,18 @@ const LOG_FILE_ENV_VAR: &str = "LEVICULUM_EVENT_LOG";
 /// Opt back in to the pre-#418 blocking write on the emitting thread.
 /// Set to anything but `0`.
 const LOG_SYNC_ENV_VAR: &str = "LEVICULUM_EVENT_LOG_SYNC";
+/// Per-packet journey lines in the event-log FILE; set to anything but
+/// `0` for an investigation that needs every packet.
+///
+/// Unset (the default), the hot per-packet events ([`HOT_EVENTS`]) are
+/// counted and the file gets one `PKT_COUNTS` line per
+/// [`HOT_COUNTS_WINDOW_MS`] window instead of a line per packet: the
+/// miauhaus field log of 2026-11-22 was 98.6 % `PKT_TX`/`PKT_RX` lines
+/// (176,389 of 178,874 in the kept sample) and grew 19 GB a day, for
+/// local-client traffic nobody was investigating (order 2002). Test
+/// captures and the line hook always get every line; only the file sink
+/// aggregates.
+const LOG_PACKETS_ENV_VAR: &str = "LEVICULUM_EVENT_LOG_PACKETS";
 
 /// Schema for one structured event.  Declares the keys that MUST be
 /// present on every emission of this event name.
@@ -202,6 +214,14 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
     EventSchema {
         name: "PKT_TX",
         required_keys: &["iface", "hops", "len", "ph"],
+    },
+    // One line per window where the file sink counted the hot journey
+    // events instead of writing them (order 2002); see
+    // `LEVICULUM_EVENT_LOG_PACKETS`. `interval_ms` is the window's real
+    // length, so a reader can turn the counts into rates.
+    EventSchema {
+        name: "PKT_COUNTS",
+        required_keys: &["dedup_drop", "interval_ms", "pkt_forward", "pkt_rx", "pkt_tx"],
     },
     EventSchema {
         name: "ANN_RX",
@@ -1940,6 +1960,71 @@ fn file_sink(init_time: Instant) -> Option<&'static FileSink> {
 
 static FILE_SINK: OnceLock<Option<FileSink>> = OnceLock::new();
 
+/// The journey events the file sink counts instead of writes (order
+/// 2002), in the order their counters appear in `PKT_COUNTS`. `PKT_DROP`
+/// stays a line per packet: a drop is diagnostic and already has its own
+/// `PKT_DROP_SUMMARY` aggregation.
+const HOT_EVENTS: [&str; 4] = ["PKT_RX", "PKT_TX", "PKT_FORWARD", "DEDUP_DROP"];
+
+/// One `PKT_COUNTS` line per window of this length (while hot events
+/// arrive at all; an idle node writes nothing).
+const HOT_COUNTS_WINDOW_MS: u64 = 60_000;
+
+/// The open counting window: when it started, when its last hot event
+/// arrived, and one counter per [`HOT_EVENTS`] entry.
+struct HotCounts {
+    window_started_ms: u64,
+    last_event_ms: u64,
+    counts: [u64; 4],
+}
+
+static HOT_COUNTS: Mutex<Option<HotCounts>> = Mutex::new(None);
+
+/// Whether `LEVICULUM_EVENT_LOG_PACKETS` asks for a line per packet.
+fn per_packet_lines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var(LOG_PACKETS_ENV_VAR).is_ok_and(|v| v != "0"))
+}
+
+/// Count one hot emission. When this event closes a full window, the
+/// window's counts come back and the caller owes the log their
+/// `PKT_COUNTS` line (via [`emit_hot_counts`], outside this lock).
+fn note_hot_event(index: usize, t_ms: u64) -> Option<HotCounts> {
+    let mut slot = HOT_COUNTS.lock_recover();
+    let window = slot.get_or_insert_with(|| HotCounts {
+        window_started_ms: t_ms,
+        last_event_ms: t_ms,
+        counts: [0; 4],
+    });
+    window.counts[index] += 1;
+    window.last_event_ms = t_ms;
+    if t_ms.saturating_sub(window.window_started_ms) < HOT_COUNTS_WINDOW_MS {
+        return None;
+    }
+    slot.take()
+}
+
+/// Take whatever the open window holds, for a shutdown flush.
+fn take_hot_counts() -> Option<HotCounts> {
+    HOT_COUNTS.lock_recover().take()
+}
+
+/// Emit one window's counts as a `PKT_COUNTS` event through the normal
+/// pipeline (so the line is schema-checked and catalogued like any
+/// other). Re-enters `on_event` from inside an emission in the common
+/// case, which the scratch-buffer fallback there is built for;
+/// `PKT_COUNTS` is not itself hot, so the recursion ends at depth one.
+fn emit_hot_counts(window: &HotCounts) {
+    tracing::debug!(
+        event = "PKT_COUNTS",
+        dedup_drop = window.counts[3],
+        interval_ms = window.last_event_ms.saturating_sub(window.window_started_ms),
+        pkt_forward = window.counts[2],
+        pkt_rx = window.counts[0],
+        pkt_tx = window.counts[1],
+    );
+}
+
 /// Bounded hand-off queue between the emitting threads and the writer
 /// thread, in lines.
 ///
@@ -2257,6 +2342,11 @@ extern "C" fn flush_event_log_at_exit() {
 /// force, because in both cases the write already happened on the
 /// caller's thread.
 pub fn flush_event_log(timeout: Duration) {
+    // A shutdown loses no packet counts: whatever the open window holds
+    // goes out as a last `PKT_COUNTS` before the queue is drained.
+    if let Some(window) = take_hot_counts() {
+        emit_hot_counts(&window);
+    }
     let Some(Some(sink)) = FILE_SINK.get() else {
         return;
     };
@@ -2588,11 +2678,29 @@ impl EventLogLayer {
         // violations are per-handle so they don't appear in the file.
         // The sink copies the line into its queue; `line` stays this
         // thread's buffer for the next event.
+        //
+        // The hot journey events are counted, not written, unless
+        // `LEVICULUM_EVENT_LOG_PACKETS` asks for the detail (order
+        // 2002); the counts leave as one `PKT_COUNTS` per window. Only
+        // the file is spared — the test captures above and the line hook
+        // below keep every line.
         if let Some(sink) = file_sink(self.init_time) {
             for v in &field_violation_lines {
                 sink.write(t_ms, v);
             }
-            sink.write(t_ms, line);
+            let hot = if per_packet_lines() {
+                None
+            } else {
+                HOT_EVENTS.iter().position(|name| *name == event_name)
+            };
+            match hot {
+                Some(index) => {
+                    if let Some(window) = note_hot_event(index, t_ms as u64) {
+                        emit_hot_counts(&window);
+                    }
+                }
+                None => sink.write(t_ms, line),
+            }
         }
         if let Some(hook) = LINE_HOOK.get() {
             for v in &field_violation_lines {
@@ -3216,6 +3324,34 @@ mod tests {
         ] {
             assert_eq!(format!("{}", Scalar(s)), sanitize_scalar(s));
         }
+    }
+
+    /// Order 2002: the hot-event window counts until it is a window old,
+    /// then hands its counts over exactly once and starts fresh. Serial
+    /// with the global state it drives: `HOT_COUNTS` is process-wide.
+    #[test]
+    fn hot_counts_roll_once_per_window() {
+        // Drain whatever another test's emissions left behind.
+        let _ = super::take_hot_counts();
+
+        assert!(super::note_hot_event(0, 1_000).is_none());
+        assert!(super::note_hot_event(1, 2_000).is_none());
+        assert!(super::note_hot_event(0, 3_000).is_none());
+        let rolled = super::note_hot_event(3, 1_000 + super::HOT_COUNTS_WINDOW_MS)
+            .expect("a window-old event closes the window");
+        assert_eq!(rolled.counts, [2, 1, 0, 1]);
+        assert_eq!(rolled.window_started_ms, 1_000);
+        assert_eq!(
+            rolled.last_event_ms,
+            1_000 + super::HOT_COUNTS_WINDOW_MS,
+            "the closing event is part of the window it closes"
+        );
+
+        // The next window starts empty.
+        assert!(super::take_hot_counts().is_none());
+        assert!(super::note_hot_event(2, 70_000).is_none());
+        let flushed = super::take_hot_counts().expect("flush takes the open window");
+        assert_eq!(flushed.counts, [0, 0, 1, 0]);
     }
 
     #[test]

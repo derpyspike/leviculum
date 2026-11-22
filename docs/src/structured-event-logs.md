@@ -638,6 +638,16 @@ LEVICULUM_EVENT_NODE=node-a \
   unset, the subscriber writes only to the in-memory buffer used
   for panic-dump.
 - `LEVICULUM_EVENT_NODE=<name>` — supplies the `node=` value.
+- `LEVICULUM_EVENT_LOG_PACKETS=1` — a line per packet in the file.
+  Without it the hot journey events (`PKT_RX`, `PKT_TX`,
+  `PKT_FORWARD`, `DEDUP_DROP`) are counted and the file gets one
+  `PKT_COUNTS` line per 60 s window (plus one on shutdown flush)
+  instead: the miauhaus field log of 2026-11-22 was 98.6 %
+  `PKT_TX`/`PKT_RX` lines and grew 19 GB a day (order 2002). An
+  investigation that needs the per-packet detail — every periculum
+  journey cell does — sets the switch; test captures (the in-memory
+  buffers mvrs assert on) always carry every line, only the file
+  aggregates.
 
 After the children exit, the parent merges all per-process files:
 

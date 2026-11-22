@@ -6235,7 +6235,7 @@ mod tests {
     // node forwards it → the link establishes.
     #[test]
     fn test_link_retry_through_transport_node_establishes() {
-        use crate::constants::{LINK_PENDING_TIMEOUT_MS, MTU};
+        use crate::constants::MTU;
         use crate::transport::InterfaceId;
 
         // Responder B with a link-accepting destination.
@@ -6348,7 +6348,7 @@ mod tests {
     // the link established by the retry.
     #[test]
     fn test_responder_stale_pending_from_superseded_retry_expires() {
-        use crate::constants::{LINK_PENDING_TIMEOUT_MS, MTU};
+        use crate::constants::MTU;
         use crate::transport::InterfaceId;
 
         let resp_identity = Identity::generate(&mut OsRng);
@@ -6423,7 +6423,7 @@ mod tests {
         responder
             .transport()
             .clock()
-            .set(now + LINK_PENDING_TIMEOUT_MS * 4 + 1);
+            .set(now + crate::constants::LINK_PENDING_TIMEOUT_MS * 4 + 1);
         let _ = responder.handle_timeout();
         assert!(
             responder.link(&second_pending).is_some(),
@@ -7542,7 +7542,6 @@ mod tests {
 
     #[test]
     fn test_link_timeout_rate_limited_across_destinations() {
-        use crate::constants::LINK_PENDING_TIMEOUT_MS;
         use crate::transport::{Action, InterfaceId};
 
         let clock = MockClock::new(TEST_TIME_MS);
