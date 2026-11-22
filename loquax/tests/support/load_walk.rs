@@ -248,6 +248,8 @@ pub struct FrameRec {
     /// The view that frame was drawn for: during a wheel's glide the
     /// target's, ahead of [`Self::zoom_milli`] (order 1995).
     pub drawn_view: Option<(World, u32)>,
+    /// How long that frame took the worker to draw, ms (order 1995).
+    pub draw_ms: Option<f64>,
     /// The view lay inside the archive's box: past it the world is
     /// empty by design, and no picture rule judges the frame.
     pub inside: bool,
@@ -676,6 +678,7 @@ impl Walk {
         let mut drew = false;
         let mut blank = None;
         let mut drawn_view = None;
+        let mut draw_ms = None;
         let mut missing = self.frames.last().map_or(0, |f| f.missing);
         let mut treat = None;
         let mut idle_phase_draw = false;
@@ -736,6 +739,7 @@ impl Walk {
                 }
                 blank = Some(is_blank);
                 drawn_view = Some((shown.order.view.centre, shown.order.view.zoom_milli()));
+                draw_ms = Some(shown.ms);
                 self.app.apply(Message::Painted(shown));
             }
             Some(Job::Prefetch(now)) => {
@@ -901,6 +905,7 @@ impl Walk {
             drew,
             blank,
             drawn_view,
+            draw_ms,
             inside: inside_archive(&self.area, &self.view_now().bounds()),
             busy_wake,
             loads,
@@ -1715,6 +1720,25 @@ fn hash_of(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
+}
+
+/// The drawn frames' times of a session, nearest-rank, for the report
+/// against the half-frame line (8.3 ms at 60 Hz, order 1853).
+fn frame_time_line(walk: &Walk) -> String {
+    let mut ms: Vec<f64> = walk.frames.iter().filter_map(|f| f.draw_ms).collect();
+    ms.sort_by(f64::total_cmp);
+    let at = |q: f64| {
+        let rank = (q * ms.len() as f64).ceil() as usize;
+        ms.get(rank.saturating_sub(1)).copied().unwrap_or(0.0)
+    };
+    format!(
+        "FRAME-TIMES {} frames={} p50={:.1} p95={:.1} max={:.1} ms (half frame 8.3 ms)",
+        walk.name,
+        ms.len(),
+        at(0.5),
+        at(0.95),
+        ms.last().copied().unwrap_or(0.0)
+    )
 }
 
 /// What [`lost_pictures`] reads of a drawn frame.
@@ -4126,6 +4150,7 @@ pub fn autoload_variant(out: &std::path::Path) -> Vec<String> {
     };
     for walk in [zoom_out_from_visit(SLOW_RATE, 40), z6()] {
         let verdicts = rules(&walk);
+        eprintln!("{}", frame_time_line(&walk));
         for v in &verdicts {
             if !v.pass {
                 failed.push(format!(
