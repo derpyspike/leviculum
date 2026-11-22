@@ -416,11 +416,10 @@ impl TileCache {
         if !self.world_blend {
             return None;
         }
-        let zoom = view.zoom();
-        let (w, h) = view.size();
-        let (sw, sh) = self.screen.unwrap_or((w, h));
-        let t = Blend::new(view.centre, zoom, sw, sh).t();
-        let blend = Blend::with_t(view.centre, zoom, w, h, t);
+        // The one construction of a view's blend ([`blend_of`], the
+        // audit of 1982 finding 8): the memo's anchor and the real
+        // frame must never diverge, which was this bug's mechanism.
+        let blend = blend_of(view, self.screen);
         if blend.t() >= 1.0 {
             return None;
         }
@@ -1225,15 +1224,13 @@ fn ride_memo(from: &Blend, src: &[u8], to: &Blend, dst: &mut [u8], workers: usiz
     if tw < 2 || th < 2 {
         return Vec::new();
     }
-    // Memo pixels per target pixel at the centres; the mapping itself
-    // is taken exactly on a mesh every [`RIDE_MESH`] px — one Newton
-    // inverse each ([`Blend::to_world`]), the forward through the
-    // memo's own blend, so the warp between the two views is the
-    // projections', not an affine guess — and interpolated bilinearly
-    // between mesh points: over one cell the warp bends by hundredths
-    // of a pixel. `to_screen` takes the x copy nearest the centre, so
-    // the antimeridian wraps as before.
-    let k = to.unit() / from.unit();
+    // The mapping is taken exactly on a mesh every [`RIDE_MESH`] px —
+    // one Newton inverse each ([`Blend::to_world`]), the forward
+    // through the memo's own blend, so the warp between the two views
+    // is the projections', not an affine guess — and interpolated
+    // bilinearly between mesh points: over one cell the warp bends by
+    // hundredths of a pixel. `to_screen` takes the x copy nearest the
+    // centre, so the antimeridian wraps as before.
     let xs: Vec<u32> = (0..)
         .map(|i| i * RIDE_MESH)
         .take_while(|&v| v < tw - 1)
@@ -1246,7 +1243,11 @@ fn ride_memo(from: &Blend, src: &[u8], to: &Blend, dst: &mut [u8], workers: usiz
         .collect();
     let (gw, gh) = (xs.len(), ys.len());
     // Per mesh point: the target pixel centre's place in the memo,
-    // corner units, and whether it lies in the memo at all.
+    // corner units, and whether the point lies on the world at all —
+    // off the world there is nothing to interpolate. Whether a pixel's
+    // sample lies IN the memo is decided per pixel below (the audit of
+    // 1982, finding 3): a cell with one corner a pixel outside must
+    // not drop its whole 64 px of ridden map.
     let grid: Vec<(f64, f64, bool)> = ys
         .iter()
         .flat_map(|&gy| xs.iter().map(move |&gx| (gx, gy)))
@@ -1254,30 +1255,50 @@ fn ride_memo(from: &Blend, src: &[u8], to: &Blend, dst: &mut [u8], workers: usiz
             match to.to_world(f64::from(gx) + 0.5, f64::from(gy) + 0.5) {
                 Some(ground) => {
                     let (mx, my) = from.to_screen(ground);
-                    let inside = mx > 0.0 && mx < f64::from(fw) && my > 0.0 && my < f64::from(fh);
-                    (mx, my, inside)
+                    (mx, my, true)
                 }
                 // Off the world: nothing to ride there.
                 None => (0.0, 0.0, false),
             }
         })
         .collect();
-    // Per row, the pixels of the mesh cells whose four corners all lie
-    // in the memo.
+    // A pixel's sample, the same bilinear interpolation the ride loop
+    // takes, and whether it lies in the memo; `None` where a corner of
+    // its mesh cell is off the world.
+    let sample_in_memo = |x: u32, y: u32| -> Option<bool> {
+        let j = ((y / RIDE_MESH) as usize).min(gh - 2);
+        let i = ((x / RIDE_MESH) as usize).min(gw - 2);
+        let (a, b, c, d) = (
+            grid[j * gw + i],
+            grid[j * gw + i + 1],
+            grid[(j + 1) * gw + i],
+            grid[(j + 1) * gw + i + 1],
+        );
+        if !(a.2 && b.2 && c.2 && d.2) {
+            return None;
+        }
+        let v = (f64::from(y) - f64::from(ys[j])) / (f64::from(ys[j + 1]) - f64::from(ys[j]));
+        let u = (f64::from(x) - f64::from(xs[i])) / (f64::from(xs[i + 1]) - f64::from(xs[i]));
+        let (ax, ay) = (a.0 + (c.0 - a.0) * v, a.1 + (c.1 - a.1) * v);
+        let (bx, by) = (b.0 + (d.0 - b.0) * v, b.1 + (d.1 - b.1) * v);
+        let (mx, my) = (ax + (bx - ax) * u, ay + (by - ay) * u);
+        Some(mx > 0.0 && mx < f64::from(fw) && my > 0.0 && my < f64::from(fh))
+    };
+    // Per row, the pixels whose own sample lies in the memo, scanned
+    // from both ends: the memo's footprint crosses a row in one piece,
+    // so the span is exact to the pixel, not to the mesh cell.
     let spans: Vec<(u32, u32)> = (0..th)
         .map(|y| {
-            let j = ((y / RIDE_MESH) as usize).min(gh - 2);
-            let (row, next) = (&grid[j * gw..], &grid[(j + 1) * gw..]);
-            let (mut first, mut last) = (tw, 0u32);
-            for i in 0..gw - 1 {
-                if row[i].2 && row[i + 1].2 && next[i].2 && next[i + 1].2 {
-                    first = first.min(xs[i]);
-                    last = last.max((xs[i + 1] + 1).min(tw));
+            let first = (0..tw).find(|&x| sample_in_memo(x, y) == Some(true));
+            match first {
+                Some(f) => {
+                    let last = (f..tw)
+                        .rev()
+                        .find(|&x| sample_in_memo(x, y) == Some(true))
+                        .unwrap_or(f);
+                    (f, last + 1)
                 }
-            }
-            match first < last {
-                true => (first, last),
-                false => (0, 0),
+                None => (0, 0),
             }
         })
         .collect();
@@ -1327,7 +1348,11 @@ fn ride_memo(from: &Blend, src: &[u8], to: &Blend, dst: &mut [u8], workers: usiz
     // A pan samples nearest, so the picture stays crisp under the
     // finger and every ridden pixel is a memo pixel; a zoom samples
     // bilinear, so a wheel step in shows no nearest-neighbour blocks.
-    let nearest = (k - 1.0).abs() < 1e-3;
+    // The choice hangs on the zoom alone (the audit of 1982, finding
+    // 4): the blends' `unit` carries the centre's latitude, so a pan
+    // with a north-south component moved their ratio past any
+    // threshold and softened the picture under the finger.
+    let nearest = (to.zoom() - from.zoom()).abs() < 1e-9;
     let (fwf, fhf) = (f64::from(fw), f64::from(fh));
     let one_row = |y: u32, out: &mut [u8]| {
         let (sx0, sx1) = spans[y as usize];
@@ -2203,7 +2228,16 @@ mod tests {
         // the same ground.
         let bf = Blend::new(centre, 7.0, w, h);
         let bt = Blend::new(east, 7.0, w, h);
-        for (x, y) in [(150u32, 200u32), (300, 100), (480, 350)] {
+        // The probes reach within 10 px of the pane's edges (the audit
+        // of 1982): the ride serves the memo to the pixel it truly
+        // reaches, not to the mesh cell.
+        for (x, y) in [
+            (10u32, 200u32),
+            (150, 200),
+            (300, 100),
+            (480, 350),
+            (500, 399),
+        ] {
             let ground = bt
                 .to_world(f64::from(x) + 0.5, f64::from(y) + 0.5)
                 .expect("on the world");
@@ -2257,10 +2291,12 @@ mod tests {
                 };
                 let (mx, my) = b_from.to_screen(ground);
                 let (sx, sy) = (mx - 0.5, my - 0.5);
-                // Only the memo's solid interior: the ride's exposure
-                // is conservative by up to a mesh cell at the edges.
-                let interior = (70.0..f64::from(w) - 70.0).contains(&sx)
-                    && (70.0..f64::from(h) - 70.0).contains(&sy);
+                // Only samples the memo truly holds: the ride reaches
+                // to the pixel (the audit of 1982), so only the memo's
+                // outermost pixels, where the clamp off the half-pixel
+                // rim can move a sample, are left out.
+                let interior = (2.0..f64::from(w) - 2.0).contains(&sx)
+                    && (2.0..f64::from(h) - 2.0).contains(&sy);
                 // A sample almost halfway between two memo pixels may
                 // round either way between the exact mapping and the
                 // ride's interpolated one: no probe.
@@ -2283,6 +2319,71 @@ mod tests {
             "{off} of {seen} ridden pixels are not the memo's pixel under \
              the same ground: the ride does not move the picture as the \
              projection does"
+        );
+    }
+
+    /// The audit of 1982, finding 3: the ride dropped a whole 64 px
+    /// mesh cell at an edge when one corner left the memo, so a 2 px
+    /// pan replaced up to 64 px of drawn map with the coarse outline —
+    /// a visible band in the very gesture the order set out to calm.
+    /// Every target pixel whose own sample lies inside the memo is
+    /// ridden: a 2 px pan leaves at most the 2 px the memo truly does
+    /// not reach.
+    #[test]
+    fn audit_1982_a_small_pan_keeps_the_memo_up_to_the_edge() {
+        let (w, h) = (600u32, 400u32);
+        let memo = Blend::new(east_of(europe(), 2), 7.0, w, h);
+        let moved = Blend::new(europe(), 7.0, w, h);
+        let src = vec![0x80u8; (w * h * 4) as usize];
+        let mut dst = vec![0u8; (w * h * 4) as usize];
+        let _ = ride_memo(&memo, &src, &moved, &mut dst, 1);
+        let y = h / 2;
+        let clear = (0..w)
+            .filter(|&x| dst[((y * w + x) * 4 + 3) as usize] == 0)
+            .count();
+        assert!(
+            clear <= 3,
+            "a 2 px pan left {clear} pixels of the middle row unridden"
+        );
+    }
+
+    /// The audit of 1982, finding 4: the nearest-or-bilinear choice
+    /// hung on the ratio of the two blends' `unit`, which depends on
+    /// the centre's latitude, so a pan with a north-south component
+    /// switched to bilinear and softened the picture under the finger.
+    /// The choice depends on whether the zoom changed: a pan in any
+    /// direction samples nearest, and every ridden pixel is a memo
+    /// pixel.
+    #[test]
+    fn audit_1982_a_north_south_pan_samples_memo_pixels() {
+        let (w, h) = (600u32, 400u32);
+        let centre = europe();
+        let south = World {
+            x: centre.x,
+            y: centre.y + (100u32 << (24 - 7)),
+        };
+        let memo = Blend::new(centre, 7.0, w, h);
+        let moved = Blend::new(south, 7.0, w, h);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+                src[i..i + 3].fill(v);
+                src[i + 3] = 0xff;
+            }
+        }
+        let mut dst = vec![0u8; (w * h * 4) as usize];
+        let _ = ride_memo(&memo, &src, &moved, &mut dst, 1);
+        let ridden = dst.chunks_exact(4).filter(|p| p[3] == 0xff).count();
+        let blended = dst
+            .chunks_exact(4)
+            .filter(|p| p[3] == 0xff && p[0] != 0 && p[0] != 255)
+            .count();
+        assert!(ridden > 0, "the pan rode nothing");
+        assert_eq!(
+            blended, 0,
+            "{blended} of {ridden} ridden pixels are not memo pixels"
         );
     }
 
