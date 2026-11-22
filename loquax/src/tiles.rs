@@ -1262,43 +1262,63 @@ fn ride_memo(from: &Blend, src: &[u8], to: &Blend, dst: &mut [u8], workers: usiz
             }
         })
         .collect();
-    // A pixel's sample, the same bilinear interpolation the ride loop
-    // takes, and whether it lies in the memo; `None` where a corner of
-    // its mesh cell is off the world.
-    let sample_in_memo = |x: u32, y: u32| -> Option<bool> {
-        let j = ((y / RIDE_MESH) as usize).min(gh - 2);
-        let i = ((x / RIDE_MESH) as usize).min(gw - 2);
-        let (a, b, c, d) = (
-            grid[j * gw + i],
-            grid[j * gw + i + 1],
-            grid[(j + 1) * gw + i],
-            grid[(j + 1) * gw + i + 1],
-        );
-        if !(a.2 && b.2 && c.2 && d.2) {
-            return None;
-        }
-        let v = (f64::from(y) - f64::from(ys[j])) / (f64::from(ys[j + 1]) - f64::from(ys[j]));
-        let u = (f64::from(x) - f64::from(xs[i])) / (f64::from(xs[i + 1]) - f64::from(xs[i]));
-        let (ax, ay) = (a.0 + (c.0 - a.0) * v, a.1 + (c.1 - a.1) * v);
-        let (bx, by) = (b.0 + (d.0 - b.0) * v, b.1 + (d.1 - b.1) * v);
-        let (mx, my) = (ax + (bx - ax) * u, ay + (by - ay) * u);
-        Some(mx > 0.0 && mx < f64::from(fw) && my > 0.0 && my < f64::from(fh))
-    };
-    // Per row, the pixels whose own sample lies in the memo, scanned
-    // from both ends: the memo's footprint crosses a row in one piece,
-    // so the span is exact to the pixel, not to the mesh cell.
+    // Per row, the pixels whose own sample lies in the memo, exact to
+    // the pixel: within one mesh cell the interpolated sample is
+    // linear along the row, so each of the four memo-bounds
+    // inequalities cuts the cell's pixel range to an interval, solved
+    // per cell — O(cells) a row, never a per-pixel scan (a wheel step
+    // out leaves whole margins unreached, and scanning them pixel by
+    // pixel cost the ride its frame budget).
     let spans: Vec<(u32, u32)> = (0..th)
         .map(|y| {
-            let first = (0..tw).find(|&x| sample_in_memo(x, y) == Some(true));
-            match first {
-                Some(f) => {
-                    let last = (f..tw)
-                        .rev()
-                        .find(|&x| sample_in_memo(x, y) == Some(true))
-                        .unwrap_or(f);
-                    (f, last + 1)
+            let j = ((y / RIDE_MESH) as usize).min(gh - 2);
+            let v = (f64::from(y) - f64::from(ys[j])) / (f64::from(ys[j + 1]) - f64::from(ys[j]));
+            let (mut first, mut last) = (tw, 0u32);
+            for i in 0..gw - 1 {
+                let (a, b, c, d) = (
+                    grid[j * gw + i],
+                    grid[j * gw + i + 1],
+                    grid[(j + 1) * gw + i],
+                    grid[(j + 1) * gw + i + 1],
+                );
+                if !(a.2 && b.2 && c.2 && d.2) {
+                    continue;
                 }
-                None => (0, 0),
+                // The cell's sample along this row: (ax, ay) at u = 0,
+                // (bx, by) at u = 1, u = (x - xs[i]) / (xs[i+1] - xs[i]).
+                let (ax, ay) = (a.0 + (c.0 - a.0) * v, a.1 + (c.1 - a.1) * v);
+                let (bx, by) = (b.0 + (d.0 - b.0) * v, b.1 + (d.1 - b.1) * v);
+                let (mut lo, mut hi) = (0.0f64, 1.0f64);
+                // p + q*u > 0 tightens [lo, hi].
+                let mut cut = |p: f64, q: f64| {
+                    if q.abs() < 1e-12 {
+                        if p <= 0.0 {
+                            (lo, hi) = (1.0, 0.0);
+                        }
+                    } else if q > 0.0 {
+                        lo = lo.max(-p / q);
+                    } else {
+                        hi = hi.min(-p / q);
+                    }
+                };
+                cut(ax, bx - ax);
+                cut(f64::from(fw) - ax, ax - bx);
+                cut(ay, by - ay);
+                cut(f64::from(fh) - ay, ay - by);
+                if lo > hi {
+                    continue;
+                }
+                let width = f64::from(xs[i + 1]) - f64::from(xs[i]);
+                let x_lo = (f64::from(xs[i]) + lo * width).ceil().max(0.0) as u32;
+                let x_hi = ((f64::from(xs[i]) + hi * width).floor() as u32).min(tw - 1);
+                if x_lo <= x_hi {
+                    first = first.min(x_lo);
+                    last = last.max(x_hi + 1);
+                }
+            }
+            match first < last {
+                true => (first, last),
+                false => (0, 0),
             }
         })
         .collect();
