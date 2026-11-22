@@ -901,12 +901,29 @@ impl PropagationRuntime {
     }
 
     /// Request a fresh announce for propagation metadata whose corresponding
-    /// Core identity or cached announce is missing, then immediately forget the
-    /// orphan. Python's `Identity.known_destinations` stores the key and
-    /// app-data atomically, so it cannot retain this inconsistent state.
-    /// Removing it after emitting the request restores that invariant and makes
-    /// recovery one-shot; a later verified propagation announce recreates the
-    /// entry through `PropagationTransport::remember_announce`.
+    /// Core identity is missing, then immediately forget the orphan. Python's
+    /// `Identity.known_destinations` stores the key and app-data atomically,
+    /// so it cannot retain this inconsistent state. Removing it after emitting
+    /// the request restores that invariant and makes recovery one-shot; a
+    /// later verified propagation announce recreates the entry through
+    /// `PropagationTransport::remember_announce`.
+    ///
+    /// Only a missing identity makes an orphan. A node without a cached core
+    /// announce or a path slot is still whole: [`KnownPropagationNode`] holds
+    /// the decoded propagation metadata itself, and a path is asked for when
+    /// the node is actually used (`tick_client`). Until order 2002 an evicted
+    /// cached announce counted as orphaned too, and on a client whose path
+    /// table is smaller than the set of known nodes that was a ring — the
+    /// answering announce evicted another node's path, the next
+    /// announce-cache sweep (`Transport::clean_path_states`) dropped that
+    /// node's cached announce, and this refresh asked for it again, at 765
+    /// requests per second on miauhaus.
+    ///
+    /// The request is the throttled [`NodeCore::request_path`]: the core
+    /// remembers per destination when it last asked and holds automated
+    /// repeats to one per `PATH_REQUEST_MIN_INTERVAL_MS` (20 s), the
+    /// reference's `PATH_REQUEST_MI` for requests a stack raises on its own
+    /// (`reference/Reticulum/RNS/Transport.py:83`).
     fn refresh_orphaned_nodes<R, C, S>(&mut self, node: &mut NodeCore<R, C, S>) -> TickOutput
     where
         R: CryptoRngCore,
@@ -920,16 +937,12 @@ impl PropagationRuntime {
                 node.storage()
                     .get_identity(known.destination.as_bytes())
                     .is_none()
-                    || node
-                        .storage()
-                        .get_announce_cache(known.destination.as_bytes())
-                        .is_none()
             })
             .map(|known| known.destination)
             .collect::<Vec<_>>();
         let mut output = TickOutput::default();
         for destination in orphaned {
-            output.merge(node.request_path_unthrottled(&destination));
+            output.merge(node.request_path(&destination));
             self.transport.forget_known_node(&destination);
         }
         output

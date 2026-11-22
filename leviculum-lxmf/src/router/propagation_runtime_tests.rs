@@ -572,8 +572,14 @@ fn orphaned_propagation_metadata_requests_once_then_is_recreated_by_announce() {
         .is_some());
 }
 
+/// Until order 2002 a missing cached announce made an orphan even with the
+/// identity present, which on a path-capped client became the request ring
+/// of `an_idle_client_with_fewer_path_slots_than_known_nodes_asks_within_
+/// the_cadence`. The metadata is whole without the cached announce — the
+/// [`KnownPropagationNode`] holds the decoded announce itself — so the node
+/// stays known and nothing is asked.
 #[test]
-fn propagation_metadata_without_cached_announce_requests_once_even_with_identity() {
+fn propagation_metadata_without_cached_announce_stays_known_and_quiet() {
     let client_identity = identity(7);
     let client_identity_hash = *client_identity.hash();
     let delivery =
@@ -615,17 +621,16 @@ fn propagation_metadata_without_cached_announce_requests_once_even_with_identity
         .get_announce_cache(server_hash.as_bytes())
         .is_none());
 
-    let first = router.tick(&mut core).expect("request missing announce");
+    let first = router.tick(&mut core).expect("tick with whole metadata");
     assert!(
-        !first.core.actions.is_empty(),
-        "missing cached announce emits a path request"
+        first.core.actions.is_empty(),
+        "a known node whose identity is present asks the network for nothing"
     );
-    assert!(router.known_propagation_node(&server_hash).is_none());
+    assert!(router.known_propagation_node(&server_hash).is_some());
 
-    let second = router
-        .tick(&mut core)
-        .expect("removed metadata stays removed");
-    assert!(second.core.actions.is_empty(), "request remains one-shot");
+    let second = router.tick(&mut core).expect("still quiet");
+    assert!(second.core.actions.is_empty(), "and stays quiet");
+    assert!(router.known_propagation_node(&server_hash).is_some());
 }
 
 #[test]
@@ -2687,5 +2692,11 @@ fn a_mailbox_knowing_more_nodes_than_the_local_client_path_cap_goes_quiet() {
         "an idle mailbox with {PN_COUNT} known nodes asked {total} times in \
          {ROUNDS} s (allowed inside one 20 s cadence window: {bound}); per \
          tick: {per_tick:?}"
+    );
+    assert_eq!(
+        per_tick.last().copied(),
+        Some(0),
+        "an idle mailbox goes quiet: every identity is known, so no tick \
+         asks for anything; per tick: {per_tick:?}"
     );
 }
