@@ -645,3 +645,45 @@ pub fn write<W: Write>(
     out.flush()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leviculum_map::mercator::{lat_of_y, lon_of_x};
+
+    /// The header of an archive of `tiles`, as a reader parses it.
+    fn header_of(tiles: &[TileId]) -> Header {
+        let tiles: BTreeMap<TileId, Vec<u8>> = tiles.iter().map(|&t| (t, vec![1, 2, 3])).collect();
+        let mut out = Vec::new();
+        write(&tiles, NONE, &serde_json::json!({}), &mut out).expect("the archive");
+        parse_header(&out).expect("the header")
+    }
+
+    /// Order 1995 (the audit of 1933): the declared bounds are the exact
+    /// E7 union of the tiles' boxes, each edge from its own tile. The
+    /// loader tells a hole from the source's edge by them, so a union
+    /// that came out wider would make every empty box speak.
+    #[test]
+    fn the_written_bounds_are_the_exact_union_of_the_tiles() {
+        // z3 x=3 y=3 spans 3<<29..4<<29 both ways; z5 x=20 y=11 spans
+        // 20<<27..21<<27 across and 11<<27..12<<27 down: the first holds
+        // the west and the south edge, the second the east and the north.
+        let header = header_of(&[TileId { z: 3, x: 3, y: 3 }, TileId { z: 5, x: 20, y: 11 }]);
+        assert_eq!(header.bounds.west, lon_of_x(3 << 29), "west");
+        assert_eq!(header.bounds.east, lon_of_x(21 << 27), "east");
+        assert_eq!(header.bounds.north, lat_of_y(11 << 27), "north");
+        assert_eq!(header.bounds.south, lat_of_y(4 << 29), "south");
+        assert_eq!((header.min_zoom, header.max_zoom), (3, 5));
+    }
+
+    /// The tile at the world's far corner ends at 2^32, one past the
+    /// coordinate's range: its edge is held at the last one.
+    #[test]
+    fn the_written_bounds_reach_the_worlds_far_corner() {
+        let header = header_of(&[TileId { z: 1, x: 1, y: 1 }]);
+        assert_eq!(header.bounds.west, lon_of_x(1 << 31), "west");
+        assert_eq!(header.bounds.north, lat_of_y(1 << 31), "north");
+        assert_eq!(header.bounds.east, lon_of_x(u32::MAX), "east");
+        assert_eq!(header.bounds.south, lat_of_y(u32::MAX), "south");
+    }
+}
