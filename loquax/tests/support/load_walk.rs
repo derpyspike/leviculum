@@ -99,6 +99,7 @@ use loquax::mapload::{
 use loquax::picture::Maps;
 use loquax::ui::map::MapWant;
 use loquax::ui::maploading::{milli_of, Kind, Loads, STALL_MS as TREAT_STALL_MS};
+use loquax::ui::strings::Lang;
 use loquax::ui::viewload::{gaps, uncovered, GAP_SHARE, MIN_ZOOM};
 
 use super::first_tile;
@@ -244,6 +245,9 @@ pub struct FrameRec {
     /// Whether the frame drawn in this interval was blank
     /// ([`BLANK_SHARE`]); `None` when none was drawn (1821).
     pub blank: Option<bool>,
+    /// The view that frame was drawn for: during a wheel's glide the
+    /// target's, ahead of [`Self::zoom_milli`] (order 1995).
+    pub drawn_view: Option<(World, u32)>,
     /// The view lay inside the archive's box: past it the world is
     /// empty by design, and no picture rule judges the frame.
     pub inside: bool,
@@ -671,6 +675,7 @@ impl Walk {
         }
         let mut drew = false;
         let mut blank = None;
+        let mut drawn_view = None;
         let mut missing = self.frames.last().map_or(0, |f| f.missing);
         let mut treat = None;
         let mut idle_phase_draw = false;
@@ -730,6 +735,7 @@ impl Walk {
                     }
                 }
                 blank = Some(is_blank);
+                drawn_view = Some((shown.order.view.centre, shown.order.view.zoom_milli()));
                 self.app.apply(Message::Painted(shown));
             }
             Some(Job::Prefetch(now)) => {
@@ -844,25 +850,31 @@ impl Walk {
                 && shown.order.epoch == self.app.seen.maps
                 && shown.order.view == self.app.view;
             let settled = t.saturating_sub(self.last_input_ms) >= SETTLE_MS && !self.app.moving();
-            // A blending view draws the globe, which carries no flat
-            // treatment ([`loquax::ui::maploading::paint`] returns
-            // nothing there by design; the chip still says loading), so
-            // only flat frames are judged. Until 1933 MIN_ZOOM lay
-            // above the blend window and this case could not arise.
             if current
                 && settled
                 && self.app.view.tile_zoom() >= MIN_ZOOM
-                && !loquax::mapgesture::blends(&self.app.view)
                 && inside_archive(&self.area, &self.view_now().bounds())
             {
                 let lack = gaps(&self.view_now(), &self.maps.headers());
-                let bare = lack
-                    .iter()
-                    .filter(|&&p| {
-                        let (x, y) = shown.view.to_screen(p);
-                        !shown.painted.pieces.iter().any(|q| q.contains(x, y))
-                    })
-                    .count();
+                let bare = match loquax::mapgesture::blends(&self.app.view) {
+                    // The globe carries no flat treatment
+                    // ([`loquax::ui::maploading::paint`] returns nothing
+                    // there by design). Its indication is the line the
+                    // window's bar and the phone's chip show from the same
+                    // loads, so every point lacks it when that is silent
+                    // (order 1995, the audit of 1933).
+                    true => match loads.line(Lang::En) {
+                        Some(_) => 0,
+                        None => lack.len(),
+                    },
+                    false => lack
+                        .iter()
+                        .filter(|&&p| {
+                            let (x, y) = shown.view.to_screen(p);
+                            !shown.painted.pieces.iter().any(|q| q.contains(x, y))
+                        })
+                        .count(),
+                };
                 treat = Some((lack.len(), bare));
             }
         }
@@ -888,6 +900,7 @@ impl Walk {
             missing,
             drew,
             blank,
+            drawn_view,
             inside: inside_archive(&self.area, &self.view_now().bounds()),
             busy_wake,
             loads,
@@ -1704,6 +1717,76 @@ fn hash_of(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+/// What [`lost_pictures`] reads of a drawn frame.
+#[derive(Clone, Copy)]
+struct DrawnFrame {
+    t: u64,
+    /// The view the frame was drawn for, not the one on screen while a
+    /// glide runs towards it.
+    view: Option<(World, u32)>,
+    inside: bool,
+    blank: Option<bool>,
+    treated_px: u64,
+}
+
+/// `frame_never_blank`'s per-frame half (1821): a frame blank at the very
+/// view the last drawn frame showed a picture of is a lost picture, as
+/// `(t, treated pixels of the frame before)`. A frame drawn for another
+/// view is not judged, the wheel's target among them: it may lie on
+/// ground not loaded yet (order 1995).
+fn lost_pictures(frames: impl Iterator<Item = DrawnFrame>) -> Vec<(u64, u64)> {
+    let mut lost = Vec::new();
+    let mut last: Option<DrawnFrame> = None;
+    for f in frames {
+        if let Some(prev) = last {
+            let same_view = f.view.is_some() && f.view == prev.view;
+            if f.inside && f.blank == Some(true) && prev.blank == Some(false) && same_view {
+                lost.push((f.t, prev.treated_px));
+            }
+        }
+        last = Some(f);
+    }
+    lost
+}
+
+/// Order 1995: the rule on the frame the walk flagged (the glide's frame
+/// drawn for the wheel's target, whose ground is still to come) and on a
+/// real lost picture at one view.
+#[test]
+fn a_blank_frame_is_lost_only_at_the_view_that_had_the_picture() {
+    let at = |zoom: u32| {
+        Some((
+            World {
+                x: 1 << 23,
+                y: 1 << 23,
+            },
+            zoom,
+        ))
+    };
+    let frame = |t, view, blank| DrawnFrame {
+        t,
+        view,
+        inside: true,
+        blank: Some(blank),
+        treated_px: 7,
+    };
+    let glide = [frame(1, at(12_000), false), frame(2, at(11_000), true)];
+    assert!(lost_pictures(glide.into_iter()).is_empty(), "another view");
+    let lost = [frame(1, at(12_000), false), frame(2, at(12_000), true)];
+    assert_eq!(lost_pictures(lost.into_iter()), [(2, 7)], "the same view");
+    let outside = [
+        frame(1, at(12_000), false),
+        DrawnFrame {
+            inside: false,
+            ..frame(2, at(12_000), true)
+        },
+    ];
+    assert!(
+        lost_pictures(outside.into_iter()).is_empty(),
+        "past the archive"
+    );
+}
+
 /// The verdicts of one finished walk, every rule applied to its trace.
 pub fn rules(walk: &Walk) -> Vec<Verdict> {
     let mut out = Vec::new();
@@ -2036,21 +2119,13 @@ pub fn rules(walk: &Walk) -> Vec<Verdict> {
             blank_checks.push(i + 1);
         }
     }
-    let mut blank_frames = Vec::new();
-    let mut last_drawn: Option<&FrameRec> = None;
-    for f in walk.frames.iter().filter(|f| f.drew) {
-        if let (Some(prev), Some(blank)) = (last_drawn, f.blank) {
-            if f.inside
-                && blank
-                && prev.blank == Some(false)
-                && prev.centre == f.centre
-                && prev.zoom_milli == f.zoom_milli
-            {
-                blank_frames.push((f.t, prev.treated_px));
-            }
-        }
-        last_drawn = Some(f);
-    }
+    let blank_frames = lost_pictures(walk.frames.iter().filter(|f| f.drew).map(|f| DrawnFrame {
+        t: f.t,
+        view: f.drawn_view,
+        inside: f.inside,
+        blank: f.blank,
+        treated_px: f.treated_px,
+    }));
     // no_busy_wake: the loader, polled and idle, never names a wake of
     // 0 ms (1835): the wake it names is an instant something can start.
     let busy_wakes: Vec<u64> = walk
@@ -4052,17 +4127,7 @@ pub fn autoload_variant(out: &std::path::Path) -> Vec<String> {
     for walk in [zoom_out_from_visit(SLOW_RATE, 40), z6()] {
         let verdicts = rules(&walk);
         for v in &verdicts {
-            // `frame_never_blank` judges the compositor, not the loader:
-            // at a deep zoom over ground not yet loaded the coarse-fill
-            // treatment is sparse diagonal stripes, so one frame can
-            // cross the 99 %-one-colour blank threshold while the view
-            // fills. That is the render-walk frame class the audit of
-            // 1933 scoped to a separate order (the globe frame rules,
-            // the same on the base); this variant gates the loader's
-            // own rules — the view fills, nothing is lost, no regress,
-            // the loading is visible — and writes every row to the
-            // sheet, blank frames among them, for the eye.
-            if !v.pass && v.rule != "frame_never_blank" {
+            if !v.pass {
                 failed.push(format!(
                     "{} {} {}: {} (limit {}) {}",
                     v.session, v.image, v.rule, v.value, v.limit, v.note
@@ -4073,6 +4138,35 @@ pub fn autoload_variant(out: &std::path::Path) -> Vec<String> {
     }
     std::fs::write(out.join("rows-autoload.tsv"), rows).expect("the rows");
     failed
+}
+
+/// Order 1995: `loading_is_visible` judges a view on the globe by the
+/// line the window shows for it, and goes red when the loads are hidden.
+#[test]
+fn loading_is_visible_judges_a_globe_view_by_its_line() {
+    let globe = |inject| {
+        let mut walk = tiered_walk(
+            "globe-line",
+            &[(MOROCCO_BOX, 3..=6)],
+            MOROCCO_BOX,
+            (31.5, -14.0),
+            6,
+            SLOW_RATE,
+            40,
+        );
+        walk.inject = inject;
+        walk.rest_bounded("z6", 2_000, true);
+        assert!(loquax::mapgesture::blends(&walk.app.view), "a globe view");
+        rules(&walk)
+            .into_iter()
+            .find(|v| v.rule == "loading_is_visible")
+            .expect("the rule")
+    };
+    let shown = globe(Inject::None);
+    assert!(shown.pass, "{}", shown.value);
+    assert!(!shown.value.contains(" of 0 rested"), "{}", shown.value);
+    let hidden = globe(Inject::HideTreatment);
+    assert!(!hidden.pass, "the hidden line is red: {}", hidden.value);
 }
 
 /// The render walk's autoload scenes, written when `LOQUAX_RENDER_WALK`

@@ -8,7 +8,6 @@
 # "failing at", not "failing since". Every line is owned by order 1994 until
 # a repair order or an issue takes its rule over.
 walk	rule	subject	first_seen	ref
-render-walk	frame_never_blank	load:zoom-out-visit:1120x700	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-jump-street-to-z5-1080x2400-rest	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-jump-street-to-z5-1224x2197-rest	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-jump-street-to-z5-1600x2560-rest	4fa1fe818	order 1994
