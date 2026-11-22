@@ -3763,6 +3763,25 @@ pub const SHIFT_BLOCK: usize = 192;
 /// The least mean absolute profile gradient a tracked block carries.
 pub const SHIFT_ENERGY: f64 = 8.0;
 fn picture_shift(a: &[u8], b: &[u8], w: u32, h: u32, margin: (usize, usize)) -> (f64, f64) {
+    picture_shift_within(a, b, w, h, margin, SHIFT_RANGE)
+}
+
+/// [`picture_shift`] over a chosen search range: the release measure
+/// hunts a finger-width step over ±[`SHIFT_RANGE`] px, while the
+/// under-the-pointer measure (1982) knows the pointer's own 10 px step
+/// and searches near it — the walk's stores repeat one tile's picture,
+/// and on that doubly periodic ground a wide search can lock onto the
+/// pattern's period instead of the motion. A real deviation past the
+/// narrow range leaves every block unmatched and panics, never a quiet
+/// pass.
+fn picture_shift_within(
+    a: &[u8],
+    b: &[u8],
+    w: u32,
+    h: u32,
+    margin: (usize, usize),
+    range: i64,
+) -> (f64, f64) {
     // The same bytes moved by nothing, however flat the picture: a flat
     // pane has no block to track and would measure nothing (order 1995).
     if a == b {
@@ -3805,13 +3824,13 @@ fn picture_shift(a: &[u8], b: &[u8], w: u32, h: u32, margin: (usize, usize)) -> 
             sum / cnt.max(1.0)
         };
         let (mut at, mut low) = (0i64, f64::MAX);
-        for s in -SHIFT_RANGE..=SHIFT_RANGE {
+        for s in -range..=range {
             let v = score(s);
             if v < low {
                 (at, low) = (s, v);
             }
         }
-        if at.abs() > SHIFT_RANGE - 8 {
+        if at.abs() > range - 8 {
             return None;
         }
         let (l, c, r) = (score(at - 1), low, score(at + 1));
@@ -3903,6 +3922,14 @@ fn release_shift(
     // asked, 4.018 held at 1800x1320): the held zoom is the measured one.
     walk.app.view = ExactView::new(at, zoom_milli, w, h);
     walk.app.hold();
+    // The audit of 1982 (assert.weakened): the pane holds the asked
+    // zoom, or its own floor where the asked zoom lies below it — the
+    // sequence must measure at the zoom it names.
+    assert_eq!(
+        walk.app.view.zoom_milli(),
+        zoom_milli.max(leviculum_map::blend::world_floor_milli(w, h)),
+        "{label}: the pane holds the asked zoom, or its floor"
+    );
     until_rest_frame(walk);
     walk.drag_held(-10.0, 0.0, 30, 7);
     walk.shoot(&format!("{label}-moving"));
@@ -3933,6 +3960,153 @@ fn release_shift(
         picture_shift(moving, rest, w, h, (384, 128)),
         (held, rested),
     )
+}
+
+/// 1982, the order's second rule: while dragging, the picture under the
+/// pointer stays under the pointer. A 300 px drag west in 30 steps of
+/// 10 px at `zoom_milli` over `at`; after every step the shown frame is
+/// compared to the step before in a [`POINTER_WINDOW`] px window around
+/// the pointer, and the picture's shift there ([`picture_shift`]) is
+/// held against the pointer's own step over ±[`POINTER_RANGE`] px
+/// ([`picture_shift_within`]: the synthetic stores' doubly periodic
+/// picture aliases a wide search). Returns the largest deviation in px
+/// over the moving frames, the pairs measured, and the pairs of
+/// byte-equal frames — those show the window holding the last frame,
+/// not the mapping, and are counted apart.
+const POINTER_WINDOW: usize = 512;
+/// The under-the-pointer measure's search range in px: past the
+/// pointer's 10 px step and every deviation a frame could honestly
+/// show, short of the walk stores' repeated-tile period.
+const POINTER_RANGE: i64 = 32;
+fn drag_pointer_follow(
+    walk: &mut Walk,
+    at: (f64, f64),
+    zoom_milli: u32,
+    label: &str,
+) -> (f64, usize, usize) {
+    walk.last_input_ms = walk.now_ms();
+    walk.app.settle();
+    let at = project(LatLon::from_degrees(at.0, at.1));
+    let (w, h) = walk.app.view.size();
+    walk.app.view = ExactView::new(at, zoom_milli, w, h);
+    walk.app.hold();
+    for _ in 0..90 {
+        walk.step();
+        let landed = walk.frames.last().is_some_and(|f| f.drew && f.missing == 0);
+        if !walk.app.moving() && landed {
+            break;
+        }
+    }
+    let shot = |walk: &Walk| -> Option<Vec<u8>> {
+        walk.app.shown.as_ref().map(|s| present(s, &walk.app).0)
+    };
+    let crop = |frame: &[u8], cx: usize, cy: usize| -> Vec<u8> {
+        let mut out = vec![0u8; POINTER_WINDOW * POINTER_WINDOW * 4];
+        for row in 0..POINTER_WINDOW {
+            let src = ((cy + row) * w as usize + cx) * 4;
+            out[row * POINTER_WINDOW * 4..][..POINTER_WINDOW * 4]
+                .copy_from_slice(&frame[src..src + POINTER_WINDOW * 4]);
+        }
+        out
+    };
+    let (dx, dy) = (-10.0f32, 0.0f32);
+    let (mut x, mut y) = (w as f32 / 2.0, h as f32 / 2.0);
+    walk.dragging = true;
+    walk.app
+        .apply(Message::Pointer(Pointer::Down(Point::new(x, y))));
+    let mut last = shot(walk);
+    let (mut worst, mut pairs, mut held) = (0.0f64, 0usize, 0usize);
+    for _ in 0..30 {
+        walk.last_input_ms = walk.now_ms();
+        x += dx;
+        y += dy;
+        walk.app
+            .apply(Message::Pointer(Pointer::Move(Point::new(x, y))));
+        walk.step();
+        let now = shot(walk);
+        if let (Some(a), Some(b)) = (last.as_ref(), now.as_ref()) {
+            // The window around the pointer, the same screen cut of
+            // both frames: the midpoint of the pointer's step, clamped
+            // into the pane.
+            let mid_x = f64::from(x) - f64::from(dx) / 2.0;
+            let mid_y = f64::from(y) - f64::from(dy) / 2.0;
+            let cx = (mid_x as usize)
+                .saturating_sub(POINTER_WINDOW / 2)
+                .min(w as usize - POINTER_WINDOW);
+            let cy = (mid_y as usize)
+                .saturating_sub(POINTER_WINDOW / 2)
+                .min(h as usize - POINTER_WINDOW);
+            let (ca, cb) = (crop(a, cx, cy), crop(b, cx, cy));
+            if ca == cb {
+                held += 1;
+            } else {
+                let (sx, sy) = picture_shift_within(
+                    &ca,
+                    &cb,
+                    POINTER_WINDOW as u32,
+                    POINTER_WINDOW as u32,
+                    (0, 0),
+                    POINTER_RANGE,
+                );
+                let d = libm::hypot(sx - f64::from(dx), sy - f64::from(dy));
+                if d > 1.0 {
+                    eprintln!(
+                        "POINTER_PAIR store={label} zoom={:.1} pair={pairs} shift=({sx:.2}, {sy:.2})",
+                        f64::from(zoom_milli) / 1000.0
+                    );
+                }
+                worst = worst.max(d);
+                pairs += 1;
+            }
+        }
+        last = now;
+    }
+    walk.app.apply(Message::Pointer(Pointer::Up));
+    walk.dragging = false;
+    walk.settle_left = SETTLE_STEPS;
+    eprintln!(
+        "POINTER store={label} zoom={:.1} worst_px={worst:.2} pairs={pairs} held={held}",
+        f64::from(zoom_milli) / 1000.0
+    );
+    (worst, pairs, held)
+}
+
+/// 1982, the order's second rule measured (the audit's condition):
+/// while a 300 px drag runs at z9, z9.5 and z10 over the tiered store,
+/// the picture under the pointer moves with the pointer — each moving
+/// frame against the one before, in a window around the pointer, held
+/// to the pointer's own step. Measured on this walk: 0.00 px at z9.5
+/// and z10; at z9, the deepest warp, single frame pairs reach 1.25 px
+/// — the nearest-sampled ride snaps each region to whole memo pixels,
+/// and as the drag's offset crosses half-pixel lines, parts of the
+/// picture snap a frame apart, a breath of at most about a pixel that
+/// evens out on the next frame. The bound keeps that breath and no
+/// more; the bug this order calmed read tens of px. A pair of
+/// byte-equal frames is the window holding the last frame and measures
+/// nothing about the mapping; the drag must land fresh frames for most
+/// of its steps.
+#[test]
+fn the_picture_under_the_pointer_rides_with_it() {
+    let mut walk = release_walk("pointer-follow", 8);
+    let mut failed = Vec::new();
+    for zoom_milli in [9_000u32, 9_500, 10_000] {
+        let (worst, pairs, held) =
+            drag_pointer_follow(&mut walk, RELEASE_AT, zoom_milli, "pointer-follow");
+        assert!(
+            pairs >= 15,
+            "z{zoom_milli}: only {pairs} frame pairs measured ({held} held)"
+        );
+        if worst > 1.5 {
+            failed.push(format!(
+                "z{zoom_milli}: the picture under the pointer strayed {worst:.2} px from it"
+            ));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "while dragging, the picture left the pointer (1982):\n{}",
+        failed.join("\n")
+    );
 }
 
 /// The render walk's desktop `window` map variant (audit of 1943): the
@@ -4287,18 +4461,38 @@ fn release_stands_still_in_the_blend_window() {
             }
         }
     };
-    // The patchwork store of Lew's desktop sessions: z9.5 lies in the
-    // blend window, z4 (the globe, the disk visible) and z12 (Mercator,
-    // the tile path) are the controls that stand still either way.
+    // The patchwork store of Lew's desktop sessions: z9.5 and z10 lie
+    // in the blend window, z4 (the globe, the disk visible) and z12
+    // (Mercator, the tile path) are the controls that stand still
+    // either way. No z9 here: this store's ground starts at z10, so a
+    // z9 pane shows only a boundary line or two, and a nearly vertical
+    // line cannot anchor a vertical track (the aperture problem — the
+    // measure read a 120 px phantom from it).
     let mut patch = patchwork_store_at("release-patch", 6, Inject::None, (1800, 1320));
-    measure(&mut patch, "release-patch", AREA_A, &[4_000, 9_500, 12_000]);
-    // The tiered store, whose ground draws at z9 too: deep in the blend
-    // window (t about 0.5), where the twitch was largest — and once
-    // over a single-region store, so the patchwork is not the cause.
+    measure(
+        &mut patch,
+        "release-patch",
+        AREA_A,
+        &[4_000, 9_500, 10_000, 12_000],
+    );
+    // The tiered store, whose ground draws at z9 too: z9 deep in the
+    // blend window (t about 0.5), where the twitch was largest, z9.5
+    // and z10 up to its top — the many-cut store and the single-region
+    // store alike (the audit of 1982), so the cuts are not the cause.
     let mut deep = release_walk("release-deep", 8);
-    measure(&mut deep, "release-deep", RELEASE_AT, &[9_000, 9_500]);
+    measure(
+        &mut deep,
+        "release-deep",
+        RELEASE_AT,
+        &[9_000, 9_500, 10_000],
+    );
     let mut single = release_walk("release-single", 1);
-    measure(&mut single, "release-single", RELEASE_AT, &[9_000]);
+    measure(
+        &mut single,
+        "release-single",
+        RELEASE_AT,
+        &[9_000, 9_500, 10_000],
+    );
     assert!(
         failed.is_empty(),
         "after the mouse let go, the map moved (1982):\n{}",
