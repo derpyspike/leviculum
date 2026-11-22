@@ -1327,3 +1327,49 @@ fn initiator_refuses_to_adopt_the_hop_count_of_a_forged_proof() {
         o.logs
     );
 }
+
+/// Order 2002, terminus without a path entry: a client that connects
+/// without a path promises itself nothing about the hop count — the link
+/// carries the pathless default (`PATHFINDER_M`, the reference's
+/// `hops_to` for an unknown path) and the validated proof correcting it
+/// is the expected case, 2634 of 2645 terminus occurrences on miauhaus
+/// (`path_rebalance=NoEntry`, order 2002). No WARN, and no talk of a
+/// rebalance that never happened — only the link adopts the proof's
+/// count.
+#[test]
+fn a_pathless_initiator_adopts_the_proof_hop_count_without_a_warning() {
+    let mut established = false;
+    let mut link_hops_after = None;
+    let ((), logs) = with_captured_logs(|| {
+        let (mut responder, dest_r, signing_key, _long, _short, _heal) = make_responder();
+        let mut initiator = make_initiator();
+        let i_iface = add_iface(&mut initiator, "I_to_R", false);
+        let r_iface = add_iface(&mut responder, "R_to_I", false);
+
+        let (link, routed, out) = initiator.connect(dest_r, &signing_key).expect("connect");
+        assert!(!routed, "precondition: the initiator holds no path entry");
+        let request = one_packet(&out);
+        let out = responder.handle_packet(InterfaceId(r_iface), &request);
+        let proof = one_packet(&out);
+        let out = initiator.handle_packet(InterfaceId(i_iface), &proof);
+        established = has_link_established(&out);
+        link_hops_after = initiator.link(&link).map(|l| l.hops());
+    });
+    assert!(
+        established,
+        "the pathless link must establish.\n--- logs ---\n{logs}"
+    );
+    assert_eq!(
+        link_hops_after,
+        Some(1),
+        "the link must adopt the validated proof's hop count.\n--- logs ---\n{logs}"
+    );
+    assert!(
+        !logs.contains("LRPROOF hop asymmetry at link terminus"),
+        "correcting the pathless default is expected and must not WARN.\n--- logs ---\n{logs}"
+    );
+    assert!(
+        logs.contains("no path entry, link hops was the pathless default"),
+        "the adoption stays visible in the journal at debug.\n--- logs ---\n{logs}"
+    );
+}
