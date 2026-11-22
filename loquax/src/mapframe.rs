@@ -762,7 +762,15 @@ impl Frames {
             };
             if !(self.fading && self.rest_key.as_ref() == Some(&key)) {
                 let base = drawn.at_zoom(rest_zoom);
-                let labels = self.painter.labels(&base, true);
+                // Anchored with the frame's own `t` (the screen's,
+                // `blend_of`), not the painter's frame-size `t` (the
+                // audit of 1982): the carried names invert through the
+                // frame's blend, so a label placed under another warp
+                // than its picture stepped sideways when the mouse let
+                // go — 9 px at z10 on the 1440p pane after a 300 px
+                // drag, a finger's width deeper in the window.
+                let t = wblend.as_ref().map_or(1.0, |b| b.t());
+                let labels = self.painter.labels_blended(&base, Some(t), true);
                 let (bw, bh) = base.size();
                 let s = drawn.scale_at(rest_zoom);
                 let sub = SUBPIXEL as f64;

@@ -1139,13 +1139,38 @@ impl Painter {
     /// [`outline::NAMES_50M`] that the zoom shows, up to
     /// [`outline::MAX_ZOOM`], which is as deep as that view reaches.
     pub fn labels(&mut self, view: &Viewport, lines: bool) -> Vec<ViewLabel> {
+        self.labels_blended(view, None, lines)
+    }
+
+    /// [`labels`](Self::labels) anchored through a blend of the given
+    /// `t` in place of the view's own: the window's frame is drawn with
+    /// the screen's `t` ([`crate::tiles::TileCache::set_screen`]), not
+    /// the frame-with-margins' own, and a label warped with another `t`
+    /// than its picture stands beside its ground — and stepped sideways
+    /// when the mouse let go, since the carried names invert through
+    /// the screen-`t` blend (the audit of 1982: 9 px at z10 on the
+    /// 1440p pane). `t` at or past one anchors flat, as such a picture
+    /// is drawn.
+    pub fn labels_blended(
+        &mut self,
+        view: &Viewport,
+        t: Option<f64>,
+        lines: bool,
+    ) -> Vec<ViewLabel> {
         if self.names_off {
             return Vec::new();
         }
         // The blended world view's names and clocks anchor through the
         // blend (1710), the same condition as the picture's, so a name
         // sits on its blended ground.
-        let blend = self.world_blend(view);
+        let blend = match t {
+            Some(t) if t >= 1.0 => None,
+            Some(t) if self.world_blend => {
+                let (w, h) = view.size();
+                Some(Blend::with_t(view.centre, f64::from(view.zoom()), w, h, t))
+            }
+            _ => self.world_blend(view),
+        };
         if let Some(unix) = self.time_zones {
             return match &blend {
                 Some(b) => crate::zoneclock::labels_view(b, unix),
@@ -2867,6 +2892,48 @@ pub(crate) mod tests {
         assert!(
             labels.iter().all(|l| !matches!(l.kind, LabelKind::Country)),
             "a region's view took the world's country names: {labels:?}"
+        );
+    }
+
+    /// The audit of 1982: a label anchors through the `t` it is given —
+    /// the frame's, whose picture carries the screen's `t` — not the
+    /// view's own. With the view's own `t` passed, the anchors are the
+    /// view's own; with a flat `t`, they are the flat ones, which
+    /// disagree away from the centre on a curved view.
+    #[test]
+    fn labels_anchor_with_the_t_they_are_given() {
+        use leviculum_map::mercator::{project, LatLon};
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut painter = Painter::new(Maps::new(Some(dir.path().to_path_buf())));
+        painter.set_world_blend(true);
+        let at = project(LatLon::from_degrees(50.0, 10.0));
+        let view = Viewport::new(at, 4, 1800, 1320);
+        let own = painter.labels(&view, false);
+        assert!(!own.is_empty(), "the world view names itself");
+        let t = Blend::new(at, 4.0, 1800, 1320).t();
+        let same = painter.labels_blended(&view, Some(t), false);
+        let anchors = |ls: &[ViewLabel]| -> Vec<(String, (i64, i64))> {
+            ls.iter().map(|l| (l.text.clone(), l.anchor)).collect()
+        };
+        assert_eq!(
+            anchors(&own),
+            anchors(&same),
+            "the view's own t anchors as the view does"
+        );
+        let flat = painter.labels_blended(&view, Some(1.0), false);
+        assert!(!flat.is_empty(), "a flat t still names the view");
+        let moved = flat
+            .iter()
+            .filter_map(|f| {
+                own.iter()
+                    .find(|o| o.text == f.text)
+                    .map(|o| (f.anchor.0 - o.anchor.0, f.anchor.1 - o.anchor.1))
+            })
+            .filter(|&(dx, dy)| dx.abs() + dy.abs() > i64::from(leviculum_mapfill::SUBPIXEL))
+            .count();
+        assert!(
+            moved > 0,
+            "a flat t and the curved view agree everywhere: t was not used"
         );
     }
 
