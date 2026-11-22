@@ -569,6 +569,13 @@ impl Frames {
         self.motion = motion;
     }
 
+    /// Whether the view's data is still on its way, which the frontend
+    /// knows from its loads: a held picture then stays on the bare ground
+    /// (order 1995, [`TileCache::set_awaiting`]).
+    pub fn set_awaiting(&mut self, on: bool) {
+        self.tiles.set_awaiting(on);
+    }
+
     /// One frame for `ask`.
     pub fn frame(&mut self, ask: &Ask<'_>) -> Shot {
         let mut rgba = Vec::new();

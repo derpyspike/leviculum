@@ -896,6 +896,7 @@ pub fn draw(frames: &Mutex<Frames>, order: Order) -> Arc<Shown> {
     let start = Instant::now();
     let mut frames = frames.lock().unwrap_or_else(PoisonError::into_inner);
     frames.set_motion(order.motion);
+    frames.set_awaiting(!order.loads.areas.is_empty());
     let now_ms = frames.clock_ms();
     let shot = frames.frame(&Ask {
         view: order.view,

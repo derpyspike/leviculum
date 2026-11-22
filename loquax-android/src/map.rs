@@ -805,6 +805,7 @@ impl Renderer {
             },
             loads,
         };
+        self.frames.set_awaiting(!treat.loads.areas.is_empty());
         let shot = match draw(&mut self.frames, &ask, &treat) {
             Ok(shot) => shot,
             Err(error) => return failed(error),

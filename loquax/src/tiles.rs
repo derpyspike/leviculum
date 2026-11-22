@@ -164,6 +164,13 @@ struct Entry {
     /// Drawn while a region in it was still arriving (1291): dropped on
     /// the next progress.
     provisional: bool,
+    /// The outline alone, no region's tile (order 1995): it stands in for
+    /// no other step.
+    bare: bool,
+    /// Provisional and passed by a progress since: drawn again for its
+    /// own step, and until then still a picture to stand in with
+    /// (order 1995).
+    stale: bool,
     /// Drawn without its edges smoothed, while the view moved at a rung
     /// that leaves them out (1422): a frame that smooths draws it again.
     draft: bool,
@@ -321,6 +328,8 @@ pub struct TileCache {
     /// A frame's buffer handed back ([`recycle`](Self::recycle)), composed
     /// into next.
     spare: Vec<u8>,
+    /// The view's data is on its way ([`Self::set_awaiting`]).
+    awaiting: bool,
     /// Compose as before 1154, no buffer reused and no fast path: the
     /// reference a test holds the fast path to.
     #[cfg(test)]
@@ -351,6 +360,7 @@ impl TileCache {
             curved: None,
             memo_on: true,
             spare: Vec::new(),
+            awaiting: false,
             #[cfg(test)]
             reference: false,
         }
@@ -451,7 +461,13 @@ impl TileCache {
 
     /// Whether the tile of `key` is held.
     pub fn holds(&self, key: &TileKey) -> bool {
-        self.entries.contains_key(key)
+        self.entries.get(key).is_some_and(|e| !e.stale)
+    }
+
+    /// Whether the view's data is still on its way (order 1995): bare
+    /// tiles then give way to a held picture of another step.
+    pub fn set_awaiting(&mut self, on: bool) {
+        self.awaiting = on;
     }
 
     /// Tiles the last frame showed that were drawn while a region in them
@@ -477,9 +493,18 @@ impl TileCache {
         if progress != self.progress {
             self.progress = progress;
             let before = self.entries.len();
-            self.entries.retain(|_, e| !e.provisional);
+            // A bare tile goes too: it may have been drawn before the
+            // region now arriving over it was there. The outline is cheap
+            // to draw again. A provisional tile with data is drawn again
+            // for its own step but stays a stand-in until then, or the
+            // picture on screen would go with it (order 1995).
+            self.entries.retain(|_, e| !e.bare);
+            for e in self.entries.values_mut() {
+                e.stale |= e.provisional;
+            }
             self.bytes = self.entries.values().map(|e| e.rgba.len()).sum();
-            self.stats.redrawn += (before - self.entries.len()) as u64;
+            let stale = self.entries.values().filter(|e| e.stale).count();
+            self.stats.redrawn += (before - self.entries.len() + stale) as u64;
             // A curved memo that owed anything stays: it serves no frame
             // at rest anyway, which is drawn again as the regions gain
             // tiles, and a moving frame rides it instead of a whole draw
@@ -656,9 +681,9 @@ impl TileCache {
         let drawn = self.render(&wanted, smooth);
         self.stats.rendered += draw.len() as u64;
         self.stats.smoothed += redraw.len() as u64;
-        for (&i, (key, rgba, attribution, provisional)) in draw.iter().chain(redraw).zip(drawn) {
+        for (&i, (key, rgba, attribution, drew)) in draw.iter().chain(redraw).zip(drawn) {
             let tile = (Arc::new(rgba), Arc::<str>::from(attribution));
-            self.put(key, tile.0.clone(), tile.1.clone(), provisional, !smooth);
+            self.put(key, tile.0.clone(), tile.1.clone(), drew, !smooth);
             got[i] = Some(tile);
         }
         self.filling = keys
@@ -668,6 +693,26 @@ impl TileCache {
             .count();
         // Every tile there: the grid writes every pixel, so the buffer
         // need not start blank and nothing is left to cover after.
+        // A tile with only the outline in it (a region still arriving
+        // holds nothing there yet) gives way to a held step that has a
+        // picture: the frame at rest keeps what the moving frames showed
+        // (order 1995). It is owed nothing: the next progress redraws it.
+        let through = self.show_through(frame, percent, &keys, &mut got);
+        // A stale tile not drawn again in this frame stays on screen, and
+        // stays owed.
+        let owed_tiles = left.len();
+        for &i in left {
+            if let Some(k) = keys[i].filter(|k| self.entries.get(k).is_some_and(|e| e.stale)) {
+                got[i] = self.touch(&k);
+            }
+        }
+        let uncovered: Vec<usize> = left
+            .iter()
+            .filter(|&&i| got[i].is_none())
+            .chain(&through)
+            .copied()
+            .collect();
+        let left = uncovered.as_slice();
         let whole = got.iter().all(Option::is_some);
         #[cfg(test)]
         let whole = whole && !self.reference;
@@ -683,9 +728,9 @@ impl TileCache {
             .map(|(_, a)| a)
             .find(|a| a.as_ref() != outline::ATTRIBUTION)
             .map_or_else(|| outline::ATTRIBUTION.to_string(), |a| a.to_string());
-        let owed = left.len() + drafts_left.len();
+        let owed = owed_tiles + drafts_left.len();
         // At rest and whole, no tile of another step stands in any more.
-        if !frame.moving && owed == 0 {
+        if !frame.moving && owed == 0 && through.is_empty() {
             self.keep_near(frame.zoom);
         }
         Some((attribution, owed))
@@ -722,11 +767,13 @@ impl TileCache {
                 }
                 let under = Grid::of(&frame.view, z);
                 let keys = under.keys(frame.style, percent);
-                if !keys.iter().flatten().any(|k| self.holds(k)) {
+                if !keys.iter().flatten().any(|k| self.pictures(k)) {
                     continue;
                 }
-                let tiles: Vec<Option<Held>> =
-                    keys.iter().map(|k| k.and_then(|k| self.get(&k))).collect();
+                let tiles: Vec<Option<Held>> = keys
+                    .iter()
+                    .map(|k| k.and_then(|k| self.stand_in_tile(&k)))
+                    .collect();
                 under.sample(&frame.view, &tiles, rgba, self.workers, Fill::Under);
             }
         }
@@ -813,7 +860,7 @@ impl TileCache {
                     for col in c0..=c1 {
                         let i = row * under.cols + col;
                         if tiles[i].is_none() {
-                            tiles[i] = keys[i].and_then(|k| self.get(&k));
+                            tiles[i] = keys[i].and_then(|k| self.stand_in_tile(&k));
                             any |= tiles[i].is_some();
                         }
                     }
@@ -834,7 +881,68 @@ impl TileCache {
         }
     }
 
+    /// While the view's data is on its way ([`Self::set_awaiting`]), the
+    /// tiles of `got` that are [`Entry::bare`] where a step [`stand_ins`]
+    /// names holds a picture in the view: taken out of `got`, their
+    /// indices returned, for the stand-ins to cover.
+    fn show_through(
+        &self,
+        frame: &Frame,
+        percent: u32,
+        keys: &[Option<TileKey>],
+        got: &mut [Option<Held>],
+    ) -> Vec<usize> {
+        if !self.awaiting {
+            return Vec::new();
+        }
+        let thin: Vec<usize> = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| {
+                got[*i].is_some() && k.is_some_and(|k| self.entries.get(&k).is_some_and(|e| e.bare))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if thin.is_empty() {
+            return thin;
+        }
+        let pictured = stand_ins(frame).into_iter().any(|z| {
+            let under = Grid::of(&frame.view, z);
+            let keys = under.keys(frame.style, percent);
+            keys.iter().flatten().any(|k| self.pictures(k))
+        });
+        if !pictured {
+            return Vec::new();
+        }
+        for &i in &thin {
+            got[i] = None;
+        }
+        thin
+    }
+
+    /// Whether `key` is held with a picture to stand in with.
+    fn pictures(&self, key: &TileKey) -> bool {
+        self.entries.get(key).is_some_and(|e| !e.bare)
+    }
+
+    /// The tile of `key` to stand in with: none for a bare one, a stale
+    /// one still.
+    fn stand_in_tile(&mut self, key: &TileKey) -> Option<Held> {
+        match self.pictures(key) {
+            true => self.touch(key),
+            false => None,
+        }
+    }
+
+    /// The tile of `key` for its own step: a stale one is drawn again.
     fn get(&mut self, key: &TileKey) -> Option<Held> {
+        match self.entries.get(key) {
+            Some(e) if !e.stale => self.touch(key),
+            _ => None,
+        }
+    }
+
+    fn touch(&mut self, key: &TileKey) -> Option<Held> {
         self.tick += 1;
         let tick = self.tick;
         let entry = self.entries.get_mut(key)?;
@@ -851,7 +959,7 @@ impl TileCache {
         key: TileKey,
         rgba: Arc<Vec<u8>>,
         attribution: Arc<str>,
-        provisional: bool,
+        drew: Drew,
         draft: bool,
     ) {
         self.tick += 1;
@@ -863,7 +971,9 @@ impl TileCache {
                 attribution,
                 used: self.tick,
                 prefetched: false,
-                provisional,
+                provisional: drew.provisional,
+                bare: drew.bare,
+                stale: false,
                 draft,
             },
         );
@@ -921,7 +1031,7 @@ impl TileCache {
         key: TileKey,
         rgba: Vec<u8>,
         attribution: String,
-        provisional: bool,
+        drew: Drew,
     ) -> bool {
         let shown_from = self.shown_from;
         while self.bytes + rgba.len() > self.budget {
@@ -938,7 +1048,9 @@ impl TileCache {
                 attribution: Arc::from(attribution),
                 used: self.tick,
                 prefetched: true,
-                provisional,
+                provisional: drew.provisional,
+                bare: drew.bare,
+                stale: false,
                 draft: false,
             },
         );
@@ -975,8 +1087,8 @@ impl TileCache {
             batch.push(want.key);
         }
         let mut stored = 0;
-        for (key, rgba, attribution, provisional) in self.render(&batch, true) {
-            if !self.put_prefetched(key, rgba, attribution, provisional) {
+        for (key, rgba, attribution, drew) in self.render(&batch, true) {
+            if !self.put_prefetched(key, rgba, attribution, drew) {
                 plan.next = plan.wants.len();
                 break;
             }
@@ -1374,9 +1486,17 @@ fn outline_under(
     by_rows(rgba, w, workers, one_row);
 }
 
-/// A tile drawn: its key, RGBA, its credit, and whether a region in it
-/// was still arriving.
-type Rendered = (TileKey, Vec<u8>, String, bool);
+/// What a drawn tile is, beyond its pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Drew {
+    /// A region in it was still arriving.
+    provisional: bool,
+    /// The outline alone ([`DrawnRgba::bare`]).
+    bare: bool,
+}
+
+/// A tile drawn: its key, RGBA, its credit, and what it is.
+type Rendered = (TileKey, Vec<u8>, String, Drew);
 
 /// The tile of `key` drawn: RGBA, its credit, and whether a region in it
 /// was still arriving (1291).
@@ -1397,7 +1517,11 @@ fn draw_tile(painter: &mut Painter, key: &TileKey, smooth: bool) -> Rendered {
     // A region that could not be read keeps the tile provisional too
     // (order 1942 item 5): drawn again rather than cached incomplete.
     let provisional = drawn.pending > 0 || drawn.unreadable > 0;
-    (*key, drawn.rgba, drawn.attribution, provisional)
+    let drew = Drew {
+        provisional,
+        bare: drawn.bare,
+    };
+    (*key, drawn.rgba, drawn.attribution, drew)
 }
 
 /// The pan's velocity, a moving average in screen pixels a second that
@@ -2661,6 +2785,112 @@ mod tests {
             stood_in += usize::from(in_owed);
         }
         assert!(stood_in > 0 && stood_in < 500 * 400);
+    }
+
+    /// Order 1995: after a zoom out the view rests at a step whose region
+    /// is still arriving and holds no tile there yet. The tile drawn for
+    /// it is the bare outline, and it took the place of the finer picture
+    /// that stood in while the view moved: the map went blank at a steady
+    /// view (`frame_never_blank`, zoom-out-visit) until the coarse data
+    /// landed. Such a tile hides nothing a held step can show.
+    #[test]
+    fn a_tile_with_no_data_yet_keeps_the_stand_in_at_rest() {
+        use crate::picture::tests::oltrarno_region;
+        let dir = tempfile::tempdir().expect("tmp");
+        oltrarno_region(&dir.path().join("auto-detail.lmr"), 15..=15, usize::MAX);
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let centre = on_pixel(project(LatLon::from_degrees(43.7475, 11.272)), 15);
+        let detail = ExactView::new(centre, 15 * MILLI, 200, 200);
+        let mut cache = TileCache::new(maps.clone(), BUDGET_MB << 20);
+        assert_eq!(cache.compose(&frame(detail, 15)).missing, 0);
+        // The coarse box of the zoom out begins to arrive: no tile yet.
+        // A file that grows says so by progress, which keeps the cache.
+        oltrarno_region(&dir.path().join("auto-coarse.lmr"), 14..=14, 0);
+        maps.arrived();
+        cache.set_awaiting(true);
+        let view = ExactView::new(on_pixel(centre, 14), 14 * MILLI, 200, 200);
+        let shown = cache.compose(&frame(view, 14));
+        assert_eq!(shown.missing, 0, "the frame owes the window nothing");
+        let empty = tempfile::tempdir().expect("tmp");
+        let bare = Maps::new(Some(empty.path().to_path_buf()));
+        let outline = TileCache::new(bare, BUDGET_MB << 20).compose(&frame(view, 14));
+        let kept = shown
+            .rgba
+            .chunks_exact(4)
+            .zip(outline.rgba.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        // The z15 view's 200 pixels are 100 at z14: at least that square.
+        assert!(
+            kept >= 100 * 100,
+            "the finer picture still stands in: {kept} of {} pixels differ from the outline",
+            200 * 200
+        );
+        // And it is still there on the next frame at rest: nothing evicted it.
+        let again = cache.compose(&frame(view, 14));
+        assert!(again.rgba == shown.rgba, "the next frame at rest keeps it");
+    }
+
+    /// Order 1995: the progress that makes a provisional tile due again
+    /// does not take its picture off the screen. It is drawn again for
+    /// its own step and stands in for another until then.
+    #[test]
+    fn a_provisional_tile_passed_by_progress_still_stands_in() {
+        use crate::picture::tests::oltrarno_region;
+        let dir = tempfile::tempdir().expect("tmp");
+        // One round: the z14 tiles are there, z15 draws them as stand-ins
+        // and still owes its own.
+        oltrarno_region(&dir.path().join("auto-arriving.lmr"), 14..=15, 1);
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let centre = on_pixel(project(LatLon::from_degrees(43.7475, 11.272)), 15);
+        let detail = ExactView::new(centre, 15 * MILLI, 200, 200);
+        let mut cache = TileCache::new(maps.clone(), BUDGET_MB << 20);
+        cache.compose(&frame(detail, 15));
+        let keys: Vec<TileKey> = cache.entries.keys().copied().collect();
+        assert!(
+            keys.iter()
+                .any(|k| !cache.entries[k].bare && cache.entries[k].provisional),
+            "a provisional tile with data"
+        );
+        maps.arrived();
+        cache.set_awaiting(true);
+        let view = ExactView::new(on_pixel(centre, 13), 13 * MILLI, 200, 200);
+        let shown = cache.compose(&frame(view, 13));
+        let empty = tempfile::tempdir().expect("tmp");
+        let bare = Maps::new(Some(empty.path().to_path_buf()));
+        let outline = TileCache::new(bare, BUDGET_MB << 20).compose(&frame(view, 13));
+        assert!(
+            shown.rgba != outline.rgba,
+            "the passed tile still stands in"
+        );
+        let due = keys
+            .iter()
+            .find(|k| cache.entries.get(k).is_some_and(|e| e.stale));
+        assert!(
+            due.is_some_and(|k| !cache.holds(k)),
+            "and is due for its own step"
+        );
+    }
+
+    /// Order 1995, the other side: with nothing arriving a bare tile is
+    /// the map's answer there. A complete region's finer tiles held from
+    /// an earlier view do not patch it at rest.
+    #[test]
+    fn a_bare_tile_with_nothing_arriving_shows_no_stand_in() {
+        use crate::picture::tests::oltrarno_region;
+        let dir = tempfile::tempdir().expect("tmp");
+        oltrarno_region(&dir.path().join("auto-detail.lmr"), 15..=15, usize::MAX);
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let centre = on_pixel(project(LatLon::from_degrees(43.7475, 11.272)), 15);
+        let detail = ExactView::new(centre, 15 * MILLI, 200, 200);
+        let mut cache = TileCache::new(maps, BUDGET_MB << 20);
+        assert_eq!(cache.compose(&frame(detail, 15)).missing, 0);
+        let view = ExactView::new(on_pixel(centre, 14), 14 * MILLI, 200, 200);
+        let shown = cache.compose(&frame(view, 14));
+        let empty = tempfile::tempdir().expect("tmp");
+        let bare = Maps::new(Some(empty.path().to_path_buf()));
+        let outline = TileCache::new(bare, BUDGET_MB << 20).compose(&frame(view, 14));
+        assert!(shown.rgba == outline.rgba, "the outline, unpatched");
     }
 
     /// 1163: a tile wholly outside the pixels a frontend shows is neither
