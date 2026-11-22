@@ -3263,7 +3263,13 @@ mod tests {
             evicted.iter().any(|n| auto_bounds(n) == Some(a.bounds)),
             "the paused load's file went first: {evicted:?}"
         );
-        assert!(!a_file(), "and it is gone");
+        // No look at the directory here: the dropped want is queued
+        // again, due at once, and a worker may already have begun a
+        // fresh file of the same name — the moment between the unlink
+        // and that restart is not observable from outside without
+        // racing it (one lost workspace run under full host load,
+        // order 2000). The eviction is asserted by its list above, the
+        // restart by the landing below.
         assert!(!landed(&steps, &a), "{steps:?}");
         // Nothing for the screen is left: a loads again and lands.
         loader.schedule(Vec::new(), Vec::new(), 30);
