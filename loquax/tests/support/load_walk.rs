@@ -3763,6 +3763,11 @@ pub const SHIFT_BLOCK: usize = 192;
 /// The least mean absolute profile gradient a tracked block carries.
 pub const SHIFT_ENERGY: f64 = 8.0;
 fn picture_shift(a: &[u8], b: &[u8], w: u32, h: u32, margin: (usize, usize)) -> (f64, f64) {
+    // The same bytes moved by nothing, however flat the picture: a flat
+    // pane has no block to track and would measure nothing (order 1995).
+    if a == b {
+        return (0.0, 0.0);
+    }
     let (w, h) = (w as usize, h as usize);
     assert_eq!(a.len(), w * h * 4);
     assert_eq!(b.len(), w * h * 4);
@@ -3847,6 +3852,23 @@ fn picture_shift(a: &[u8], b: &[u8], w: u32, h: u32, margin: (usize, usize)) -> 
         "no textured block to track between the two frames"
     );
     (median(&mut dxs), median(&mut dys))
+}
+
+/// Order 1995: two equal frames did not move, even with no texture to
+/// track (the z12 forest of the window variant, which panicked the full
+/// render walk since 1982). A flat pair that differs still measures
+/// nothing and says so.
+#[test]
+fn equal_frames_have_no_shift_and_a_flat_pair_that_differs_panics() {
+    let flat = vec![0x80u8; 400 * 400 * 4];
+    assert_eq!(picture_shift(&flat, &flat, 400, 400, (0, 0)), (0.0, 0.0));
+    let mut other = flat.clone();
+    other[0] = 0x81;
+    let differs = std::panic::catch_unwind(|| picture_shift(&flat, &other, 400, 400, (0, 0)));
+    assert!(
+        differs.is_err(),
+        "a flat pair that differs measures nothing"
+    );
 }
 
 /// 1982 (P0): the release sequence at `zoom_milli`, on the window's own
