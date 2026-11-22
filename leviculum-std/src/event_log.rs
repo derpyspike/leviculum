@@ -602,6 +602,9 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
             // a pending discovery withheld because the window's requesting
             // interface is not in a DISCOVER_PATHS_FOR mode.
             "path_request_retry_withheld",
+            // Not a drop reason and outside `total` (order 2002): answers
+            // withheld by the per-interface path-request answer budget.
+            "path_request_answers_withheld",
         ],
     },
     // RNode CMD_READY flow control under the firmware duty lock.
