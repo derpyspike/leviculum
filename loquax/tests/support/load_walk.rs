@@ -564,6 +564,33 @@ pub struct Walk {
     /// The curved count at the last press: [`Walk::release`] books the
     /// whole curved draws of the drag between them.
     press_curved: u64,
+    /// A played way's virtual clock ([`Walk::go_virtual`]); `None` runs
+    /// on the host's.
+    virt: Option<Virtual>,
+}
+
+/// The virtual clock of a played way (order 2028): time advances one
+/// step interval a step and never otherwise, the loader's threads are
+/// waited for before every poll, and a throttled source's bytes are
+/// charged to a modelled link, so the frames do not depend on the host.
+struct Virtual {
+    /// The instant the clock's zero stands for.
+    base: Instant,
+    ms: u64,
+    /// The source's bytes already charged to the link.
+    charged: u64,
+    /// The modelled link is busy until this time: results wait for it.
+    link_free: u64,
+    /// A `source fault stall` holds the source at this many bytes.
+    held_at: Option<u64>,
+}
+
+impl Drop for Walk {
+    fn drop(&mut self) {
+        if let Some(v) = &self.virt {
+            super::walk_clock::clear(v.base);
+        }
+    }
 }
 
 impl Walk {
@@ -668,6 +695,7 @@ impl Walk {
             size,
             maps,
         } = ground;
+        super::walk_clock::reset();
         let dir = tempfile::tempdir().expect("home");
         let path = maps.unwrap_or_else(|| dir.path().join("maps"));
         std::fs::create_dir_all(&path).expect("maps");
@@ -753,11 +781,89 @@ impl Walk {
             },
             strip: None,
             press_curved: 0,
+            virt: None,
         }
     }
 
     pub fn now_ms(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        match &self.virt {
+            Some(v) => v.ms,
+            None => u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// The time the window's timers read on this walk's clock.
+    fn instant(&self) -> Instant {
+        match &self.virt {
+            Some(v) => v.base + Duration::from_millis(v.ms),
+            None => Instant::now(),
+        }
+    }
+
+    /// Run on a virtual clock from here (order 2028): the source goes to
+    /// full speed, its rate and latency charged to a modelled link
+    /// instead, so a way's frames are the same on any host.
+    pub fn go_virtual(&mut self) {
+        assert!(
+            self.frames.is_empty() && self.tape.is_empty(),
+            "the clock only turns virtual before the session starts"
+        );
+        self.serve.throttle(0, Duration::ZERO);
+        // The frame budget's ladder picks its rung from measured draw
+        // times: held at the full rung, what a frame draws is the way's.
+        self.app
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hold_rung(Some(0));
+        let base = Instant::now();
+        self.app.origin = base;
+        super::walk_clock::set(base, 0);
+        self.virt = Some(Virtual {
+            base,
+            ms: 0,
+            charged: self.serve.sent(),
+            link_free: 0,
+            held_at: None,
+        });
+    }
+
+    /// On a virtual clock: wait until every load's thread has ended or
+    /// stands at the source's hold, so what the next poll sees does not
+    /// depend on how the host scheduled them.
+    fn await_loader(&self) {
+        let Some(v) = &self.virt else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.loader.threads_settled() && !v.held_at.is_some_and(|at| self.serve.sent() >= at)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the loader's threads never settled"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// On a virtual clock: charge the bytes sent since the last call to
+    /// the modelled link. Whether the loader's results may be taken now.
+    fn link_ready(&mut self, t: u64) -> bool {
+        let (rate, latency) = (self.head.rate, self.head.latency_ms);
+        let sent = self.serve.sent();
+        let Some(v) = &mut self.virt else {
+            return true;
+        };
+        let fresh = sent.saturating_sub(v.charged);
+        v.charged = sent;
+        if fresh > 0 && (rate > 0 || latency > 0) {
+            let wire = match rate {
+                0 => 0,
+                rate => fresh.saturating_mul(1000) / rate,
+            };
+            v.link_free = v.link_free.max(t) + latency + wire;
+        }
+        t >= v.link_free
     }
 
     /// The walk's clock starts now (stage 0a): a builder that cuts a
@@ -785,6 +891,9 @@ impl Walk {
     /// prefetch batch), the shell's half (the wants to the loader, the
     /// loads polled, a landing seen), and the trace's row.
     pub fn step(&mut self) {
+        if let Some(v) = &self.virt {
+            super::walk_clock::set(v.base, v.ms);
+        }
         let t = self.now_ms();
         let began = Instant::now();
         if self.dragging {
@@ -798,11 +907,11 @@ impl Walk {
             self.maps.changed();
             self.maps.arrived();
         }
-        self.app.tick(Instant::now());
-        if self
-            .last_wheel
-            .is_some_and(|at| at.elapsed() >= Duration::from_millis(super::WHEEL_REST_MS))
-        {
+        let now = self.instant();
+        self.app.tick(now);
+        if self.last_wheel.is_some_and(|at| {
+            now.saturating_duration_since(at) >= Duration::from_millis(super::WHEEL_REST_MS)
+        }) {
             self.last_wheel = None;
             self.app.apply(Message::WheelRest);
         }
@@ -899,6 +1008,7 @@ impl Walk {
             self.double_ask(t);
         }
         let mut steps = Vec::new();
+        self.await_loader();
         while let Ok(want) = self.rx.try_recv() {
             match want {
                 Want::MapView(mut w) => {
@@ -923,7 +1033,10 @@ impl Walk {
                 _ => {}
             }
         }
-        steps.extend(self.loader.poll(t));
+        self.await_loader();
+        if self.link_ready(t) {
+            steps.extend(self.loader.poll(t));
+        }
         let mut landed = false;
         for step in &steps {
             let b = step.want().bounds;
@@ -1113,6 +1226,11 @@ impl Walk {
             self.settle_gap_max = self.settle_gap_max.max(ms);
         }
         let next = t + 16;
+        if let Some(v) = &mut self.virt {
+            v.ms = next;
+            super::walk_clock::set(v.base, next);
+            return;
+        }
         let now = self.now_ms();
         if next > now {
             std::thread::sleep(Duration::from_millis(next - now));
@@ -1171,7 +1289,7 @@ impl Walk {
         self.last_input_ms = self.now_ms();
         self.app
             .apply(Message::Pointer(Pointer::Wheel(Point::new(x, y), milli)));
-        self.last_wheel = Some(Instant::now());
+        self.last_wheel = Some(self.instant());
         self.wheeling = true;
     }
 
@@ -1380,6 +1498,9 @@ impl Walk {
         self.serve.drop_at(None);
         self.serve.fail(false);
         self.serve.release();
+        if let Some(v) = &mut self.virt {
+            v.held_at = None;
+        }
         self.fault_cleared();
     }
 
@@ -1393,7 +1514,11 @@ impl Walk {
             }
             "stall" => {
                 self.tape_line(format!("source fault stall {bytes}"));
-                self.serve.hold_at(self.serve.sent() + bytes);
+                let at = self.serve.sent() + bytes;
+                self.serve.hold_at(at);
+                if let Some(v) = &mut self.virt {
+                    v.held_at = Some(at);
+                }
             }
             other => return Err(format!("no source fault named {other}")),
         }
@@ -1925,9 +2050,10 @@ pub fn walk_for_way(
     if head.dark {
         walk.app.system_dark = true;
     }
-    // A way's times count from the session's start: the cut above cost
-    // whatever this host made of it, never the timeline.
-    walk.rebase_clock();
+    // A way's times count from the session's start, on a clock of its
+    // own (order 2028): the cut above cost whatever this host made of
+    // it, never the timeline.
+    walk.go_virtual();
     Ok(walk)
 }
 

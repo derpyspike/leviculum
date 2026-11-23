@@ -387,6 +387,8 @@ struct Running {
     rank: Rank,
     started: Instant,
     done: Receiver<Result<Landed, Failure>>,
+    /// The thread has handed its result over ([`Loader::threads_settled`]).
+    ended: Arc<AtomicBool>,
     /// How far the load came, as its rounds report it
     /// ([`LoadState::Running`]).
     progress: Arc<Mutex<LoadProgress>>,
@@ -790,6 +792,16 @@ impl Loader {
             }
         }
         false
+    }
+
+    /// Whether every load's thread has handed its result over, a paused
+    /// one aside (it waits at its gate by design). A player on a virtual
+    /// clock waits for this before it polls, so a landing falls on the
+    /// same frame however the host schedules the threads (order 2028).
+    pub fn threads_settled(&self) -> bool {
+        self.running
+            .iter()
+            .all(|r| r.hold == Hold::Pause || r.ended.load(AtomicOrdering::Acquire))
     }
 
     /// Whether a load runs or waits for what the user looks at: a box
@@ -1588,10 +1600,13 @@ impl Loader {
             gate: Arc::clone(&gate),
             writing: Arc::clone(&self.writing),
         };
+        let ended = Arc::new(AtomicBool::new(false));
+        let thread_ended = Arc::clone(&ended);
         let spawned = std::thread::Builder::new()
             .name("map-load".to_string())
             .spawn(move || {
                 let _ = tx.send(job.run());
+                thread_ended.store(true, AtomicOrdering::Release);
             });
         if let Err(error) = spawned {
             return vec![Step::Failed {
@@ -1607,6 +1622,7 @@ impl Loader {
             rank,
             started: Instant::now(),
             done: rx,
+            ended,
             progress,
             gate,
             hold: Hold::Run,

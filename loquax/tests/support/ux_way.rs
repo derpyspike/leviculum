@@ -602,18 +602,10 @@ pub fn play_committed(name: &str) -> Walk {
         .walk
 }
 
-/// Write a played way's outputs under `out`: `frames.tsv` (one line a
-/// presented frame: when, the view it shows, its draw time, what it
-/// drew — tiles, memo rides, whole curved draws), `inputs.tsv` (each
-/// input and the presented frame that first reflected it), the rest
-/// pictures and per-frame trace as the load walk writes them, and the
-/// verdict rows.
-pub fn write_play(played: &Played, verdicts: &[Verdict], out: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(out)?;
-    let walk = &played.walk;
-    let mut rows = String::new();
-    write_out(walk, verdicts, Some(out), &mut rows);
-    std::fs::write(out.join(format!("rows-ux-{}.tsv", walk.name)), rows)?;
+/// `frames.tsv` of a walk: one line a presented frame, and each presented
+/// frame's index into [`Walk::frames`] with its time. `draw_ms` is the one
+/// measured column; every other column is the way's own.
+pub fn frames_tsv(walk: &Walk) -> (String, Vec<(usize, u64)>) {
     let strip_files = walk.strip.as_ref().map_or(0, |s| s.files);
     let mut frames = String::from(
         "frame\tt_ms\tcentre_x\tcentre_y\tzoom_milli\tdraw_ms\ttiles\tmemo\twhole\tmissing\timage\n",
@@ -643,6 +635,42 @@ pub fn write_play(played: &Played, verdicts: &[Verdict], out: &Path) -> std::io:
             f.missing
         ));
     }
+    (frames, presented)
+}
+
+/// `frames.tsv` without its one measured column, `draw_ms`: what two plays
+/// of one way must agree on byte for byte.
+pub fn frames_identity(tsv: &str) -> String {
+    let mut out = String::with_capacity(tsv.len());
+    for line in tsv.lines() {
+        let cells: Vec<&str> = line.split('\t').collect();
+        for (i, cell) in cells.iter().enumerate() {
+            if i == 5 {
+                continue;
+            }
+            if i > 0 {
+                out.push('\t');
+            }
+            out.push_str(cell);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Write a played way's outputs under `out`: `frames.tsv` (one line a
+/// presented frame: when, the view it shows, its draw time, what it
+/// drew — tiles, memo rides, whole curved draws), `inputs.tsv` (each
+/// input and the presented frame that first reflected it), the rest
+/// pictures and per-frame trace as the load walk writes them, and the
+/// verdict rows.
+pub fn write_play(played: &Played, verdicts: &[Verdict], out: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(out)?;
+    let walk = &played.walk;
+    let mut rows = String::new();
+    write_out(walk, verdicts, Some(out), &mut rows);
+    std::fs::write(out.join(format!("rows-ux-{}.tsv", walk.name)), rows)?;
+    let (frames, presented) = frames_tsv(walk);
     std::fs::write(out.join("frames.tsv"), frames)?;
     let mut inputs = String::from("t_ms\trecord\tframe\tframe_t_ms\n");
     for (t, line, at) in &played.inputs {
@@ -922,4 +950,45 @@ fn a_way_played_twice_matches_and_a_shifted_time_does_not() {
         what.contains("ms"),
         "the failure does not name the time: {what}"
     );
+}
+
+/// Order 2028, condition 1: the same way played twice writes the same
+/// `frames.tsv` file, byte for byte, but for the measured `draw_ms`.
+#[test]
+fn a_way_played_twice_writes_the_same_frames() {
+    let way = parse_way("tiny", TINY_WAY).expect("parses");
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut files = Vec::new();
+    for side in ["a", "b"] {
+        let played = play(&way, None, None).expect("plays");
+        let verdicts = rules(&played.walk);
+        let out = dir.path().join(side);
+        write_play(&played, &verdicts, &out).expect("the outputs");
+        files.push(std::fs::read_to_string(out.join("frames.tsv")).expect("frames.tsv"));
+    }
+    let (ia, ib) = (frames_identity(&files[0]), frames_identity(&files[1]));
+    assert!(ia.lines().count() > 1, "the way presented no frame");
+    if ia != ib {
+        let at = ia.lines().zip(ib.lines()).position(|(x, y)| x != y);
+        panic!(
+            "two plays differ at line {at:?} ({} against {} lines):\n{:?}\n{:?}",
+            ia.lines().count(),
+            ib.lines().count(),
+            at.and_then(|n| ia.lines().nth(n)),
+            at.and_then(|n| ib.lines().nth(n)),
+        );
+    }
+}
+
+/// The committed ways are as repeatable as the small one.
+#[test]
+fn a_committed_way_played_twice_writes_the_same_frames() {
+    for name in ["patchwork", "settle-ladder"] {
+        let a = play_committed(name);
+        let b = play_committed(name);
+        let (fa, _) = frames_tsv(&a);
+        let (fb, _) = frames_tsv(&b);
+        assert!(fa.lines().count() > 1, "{name} presented no frame");
+        assert_eq!(frames_identity(&fa), frames_identity(&fb), "{name}");
+    }
 }
