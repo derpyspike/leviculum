@@ -48,7 +48,8 @@ autoload off
 | `window <w>x<h>` | the map pane in physical pixels, at any `scale`; each side 1 to 8192 |
 | `scale <f>` | screen pixels a logical one, 0.25 to 8 (optional, default 1) |
 | `view <lat> <lon> z<milli> [rot <deg>]` | the start view: centre in degrees, zoom in thousandths of a step; `rot` is reserved for the globe's turn and must be 0 until a view carries one |
-| `store <name>` | the store by NAME, never a path: `fresh` (empty over the two-area archive), `patchwork-<n>` (n overlapping mixed-span cuts), `ladder-<n>` (n wide cuts of the tiered archive), n from 1 to 64; `outside` — the lived store of a flight dump (stage 0b), which only plays with `--store` |
+| `store <name>` | the store by NAME, never a path: `fresh` (empty over the two-area archive), `patchwork-<n>` (n overlapping mixed-span cuts), `ladder-<n>` (n wide cuts of the tiered archive), n from 1 to 64; `outside` — the lived store of a flight dump (stage 0b), which only plays with `--store`; `grown-small` or `grown-<seed>-<minutes>` (a seeded wander's store, 1 to 240 minutes); `lived:<name>` (a directory under `LOQUAX_UX_STORES`) |
+| `stores <word>…` | the stores of this way's matrix (optional, default `default`): `own` (the `store` line), `empty` (`fresh`), `default` (`fresh`, `grown-small`, every store present under `LOQUAX_UX_STORES`), or a store name |
 | `source local` \| `source throttle <kB/s> <latency_ms>` | the range server at full speed, or throttled |
 | `theme light\|dark` | optional, default light |
 | `autoload on\|off` | optional, default on |
@@ -174,6 +175,31 @@ LOQUAX_UX_WALK_DUMP="<set>:<file>" cargo test --release -p loquax \
 
 A walk whose ground the format cannot say (no named store, a cache cap,
 prefilled regions) is refused rather than dumped.
+
+## Lived-in stores and the matrix
+
+Stage 0c (order 1991). `just ux-walk` with no mode plays every way of
+the book on each store its `stores` line declares and writes one
+directory a cell, `cells.tsv` and `summary.tsv`. A store under
+`LOQUAX_UX_STORES` runs at 2560x1377 and 3840x2097, both at scale 1;
+any other store runs at the way's own window. Pointer coordinates are
+not rescaled. `--only-way A,B` and `--only-store S,T` narrow the run.
+
+A way never writes into a fixture: the player copies the store into its
+scratch directory, read-only files included. A declared store that is
+absent **fails the run with its name**, after the cells that could play
+have played, and the summary counts the stores run. Plain `cargo test`
+plays no matrix and needs no external directory.
+
+`just ux-walk --grow <seed> --minutes <n> --out <dir>` plays a seeded
+wander (pans, zoom ladders, jumps between five places) through the real
+loader over a throttled local source and leaves its regions in `<dir>`,
+which must be empty or absent. One seed and length give the same names,
+bytes and file times. A grown store has the **shape** of a lived-in one
+(overlapping regions, mixed spans, low zooms) but not its **weight**:
+its tiles are one repeated fixture tile, so 20 minutes leave about 1 MB
+where a real store of 170 regions holds 580 MB. A bug that depends on
+bytes or real geometry needs a store under `LOQUAX_UX_STORES`.
 
 ## The flight recorder
 

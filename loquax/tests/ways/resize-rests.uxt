@@ -5,6 +5,7 @@ window 480x360
 scale 1
 view 52.4715 13.3 z13000
 store fresh
+stores own default lived:lew-2026-11-16 lived:lew-2026-11-17
 source local
 theme light
 autoload on
