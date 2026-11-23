@@ -41,11 +41,12 @@ pub(super) struct LinkRetryState {
     /// (Codeberg #327: a field log that showed one request and a death, with
     /// no way to tell that two more requests had gone out unlogged).
     pub attempt: u8,
+    /// When attempt 1 left, on the transport clock. Carried across the
+    /// re-key: a pathless link's overall deadline (its unknown-hops
+    /// window) counts from here, while each attempt retransmits on the
+    /// one-hop cadence (order 2022, audit of 2002 finding 3).
+    pub first_attempt_at_ms: u64,
 }
-
-// The boards' heap budget does not book this map beyond two bytes a value:
-// the clock of a pathless link lives in `LinkPhase`, in padding (order 2025).
-const _: () = assert!(core::mem::size_of::<LinkRetryState>() == 2);
 
 /// The state of split request and response bodies (Codeberg #666), boxed
 /// on `NodeCore::split_internal` and allocated only while one is in flight:
@@ -483,20 +484,22 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         }
         link.set_phase(LinkPhase::PendingOutgoing {
             created_at_ms: now_ms,
-            earlier_attempts_ms: 0,
-            pathless: known_hops.is_none(),
         });
         self.links.insert(link_id, Box::new(link));
 
         // Register retry state so check_timeouts() can re-attempt on failure.
-        // The budget is the same for every path: the hop count comes from an
-        // announce byte no signature covers, so scaling retries with it let
-        // a relay buy link requests by rewriting that byte (order 2025).
+        // Retry count is hop-aware: multi-hop paths need more attempts because
+        // each hop is an independent loss opportunity. A 3-hop path has 3×
+        // the chance of losing the request or proof compared to 1-hop. Only a
+        // KNOWN count scales it — the unknown-hops pricing figure above would
+        // otherwise buy a pathless link 128 retries.
+        let retries = core::cmp::max(LINK_REQUEST_MAX_RETRIES, known_hops.unwrap_or(0));
         self.link_retry_state.insert(
             link_id,
             LinkRetryState {
-                remaining: LINK_REQUEST_MAX_RETRIES,
+                remaining: retries,
                 attempt: 1,
+                first_attempt_at_ms: now_ms,
             },
         );
 
@@ -527,7 +530,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             now_ms,
             hops,
             was_routed,
-            LINK_REQUEST_MAX_RETRIES,
+            retries,
         );
 
         let output = self.process_events_and_actions();
@@ -1467,9 +1470,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         // Proof verified! Calculate RTT and transition to established
         let measured_rtt_ms = match link.phase() {
-            LinkPhase::PendingOutgoing { created_at_ms, .. } => {
-                now_ms.saturating_sub(created_at_ms)
-            }
+            LinkPhase::PendingOutgoing { created_at_ms } => now_ms.saturating_sub(created_at_ms),
             _ => 0,
         };
 
@@ -4107,21 +4108,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     }
 
     // Internal: Timeout / Polling
-    /// A pending link's handshake schedule with the retries it has left, the
-    /// one reading of the timer for `check_timeouts` and `link_next_deadline`.
-    fn handshake_schedule_of(
-        &self,
-        link_id: &LinkId,
-        link: &Link,
-        timeout_override: Option<core::num::NonZeroU32>,
-    ) -> Option<crate::link::HandshakeSchedule> {
-        let retries_left = self
-            .link_retry_state
-            .get(link_id)
-            .map_or(0, |retry| retry.remaining);
-        link.handshake_schedule(retries_left, timeout_override)
-    }
-
     /// Check for handshake timeouts on pending links
     pub(super) fn check_timeouts(&mut self, now_ms: u64) {
         let timeout_override = self.transport_config().link_establishment_timeout_ms;
@@ -4129,8 +4115,34 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .links
             .iter()
             .filter(|(id, link)| {
-                self.handshake_schedule_of(id, link, timeout_override)
-                    .is_some_and(|schedule| now_ms > schedule.acts_after_ms)
+                let Some(started_at) = link.pending_since_ms() else {
+                    return false;
+                };
+                let elapsed = now_ms.saturating_sub(started_at);
+                let window = link.establishment_timeout_ms_with(timeout_override);
+                // A pathless initiator link separates its two clocks (order
+                // 2022, audit of 2002 finding 3): the unknown-hops window is
+                // the OVERALL deadline, counted from attempt 1, so a distant
+                // peer's slow proof is waited for — but a request lost on
+                // the air is retransmitted on the one-hop cadence inside it,
+                // not after it. The test-only override keeps its old single-
+                // threshold meaning.
+                if timeout_override.is_none()
+                    && link.is_initiator()
+                    && link.hops() == crate::constants::PATHFINDER_MAX_HOPS
+                {
+                    if let Some(retry) = self.link_retry_state.get(*id) {
+                        if now_ms.saturating_sub(retry.first_attempt_at_ms) > window {
+                            return true;
+                        }
+                        if retry.remaining > 0 {
+                            return elapsed > link.pathless_retransmit_interval_ms();
+                        }
+                        // The last attempt waits out the deadline above.
+                        return false;
+                    }
+                }
+                elapsed > window
             })
             .map(|(id, _)| *id)
             .collect();
@@ -4144,12 +4156,16 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
             // Past the overall deadline nothing is retransmitted: the
             // cull below runs even with retries in hand (order 2022).
-            let deadline_passed = self
-                .links
-                .get(&link_id)
-                .and_then(|link| self.handshake_schedule_of(&link_id, link, timeout_override))
-                .and_then(|schedule| schedule.overall_deadline_ms)
-                .is_some_and(|deadline| now_ms > deadline);
+            let deadline_passed = timeout_override.is_none()
+                && self
+                    .links
+                    .get(&link_id)
+                    .zip(self.link_retry_state.get(&link_id))
+                    .is_some_and(|(link, retry)| {
+                        link.hops() == crate::constants::PATHFINDER_MAX_HOPS
+                            && now_ms.saturating_sub(retry.first_attempt_at_ms)
+                                > link.establishment_timeout_ms_with(timeout_override)
+                    });
 
             // Link request retry: if this is an initiator link and
             // retries remain, resend the link request and reset the timeout.
@@ -4195,7 +4211,9 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         let packet =
                             link.build_link_request_packet_with_transport(next_hop, hops, hw_mtu);
                         let new_link_id = *link.id();
-                        link.begin_retransmitted_attempt(now_ms);
+                        link.set_phase(LinkPhase::PendingOutgoing {
+                            created_at_ms: now_ms,
+                        });
                         crate::tracing::debug!(
                             "Link <{}> establishment timed out, retrying with fresh keys as <{}> ({} retries left)",
                             HexShort(link_id.as_bytes()),
@@ -4789,10 +4807,11 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         // Pending handshake timeouts
         let timeout_override = self.transport_config().link_establishment_timeout_ms;
-        for (link_id, link) in self.links.iter() {
-            if let Some(schedule) = self.handshake_schedule_of(link_id, link, timeout_override) {
-                // The timer acts once the clock is PAST this instant.
-                update(schedule.acts_after_ms.saturating_add(1));
+        for link in self.links.values() {
+            if let Some(started_at) = link.pending_since_ms() {
+                update(
+                    started_at.saturating_add(link.establishment_timeout_ms_with(timeout_override)),
+                );
             }
         }
 

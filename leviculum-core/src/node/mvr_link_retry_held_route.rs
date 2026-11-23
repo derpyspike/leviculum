@@ -281,7 +281,7 @@ fn every_link_request_retry_leaves_on_the_held_direct_route() {
     assert!(died, "persistent loss must end in LinkClosed(Timeout)");
     assert_eq!(
         attempts_on_direct, 3,
-        "the whole budget (1 + LINK_REQUEST_MAX_RETRIES = 3 attempts) \
+        "the whole budget (1 + max(LINK_REQUEST_MAX_RETRIES, hops=1) = 3 attempts) \
          is spent on the one lossy route — the periculum pass-305 log shape"
     );
 

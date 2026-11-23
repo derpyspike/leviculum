@@ -168,42 +168,16 @@ fn build_proof_signed_data(
     (signed_data, len)
 }
 
-/// The largest first-hop term a link accepts from a shared instance's
-/// `first_hop_timeout` answer: one hour, far beyond any real carrier. The
-/// answer crosses a process boundary, and an absurd one must not stall an
-/// establishment for longer than this.
-const MAX_FIRST_HOP_TIMEOUT_MS: u64 = 3_600_000;
-
 /// Handshake phase, tracks which side we're on and when we started waiting.
 /// Consumed by `check_timeouts()` to detect stalled handshakes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkPhase {
     /// Initiator: LINK_REQUEST sent, waiting for PROOF
-    PendingOutgoing {
-        /// When the current attempt left.
-        created_at_ms: u64,
-        /// How long before the current attempt the first one left, carried
-        /// across re-keys. A u32 beside the discriminant fits the padding
-        /// of the u64, so neither this enum nor `Link` grows on the boards.
-        earlier_attempts_ms: u32,
-        /// `connect` knew no path. Recorded from that fact and never from
-        /// the hop count, which a relay can rewrite on an announce.
-        pathless: bool,
-    },
+    PendingOutgoing { created_at_ms: u64 },
     /// Responder: PROOF sent, waiting for RTT packet
     PendingIncoming { proof_sent_at_ms: u64 },
     /// Handshake complete (Active, Stale, or Closed)
     Established,
-}
-
-/// When a pending link's handshake timer next acts, the one answer both
-/// `check_timeouts` and the wake-up schedule read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HandshakeSchedule {
-    /// The timer acts once the clock is past this instant.
-    pub acts_after_ms: u64,
-    /// A pathless link's overall deadline: past it nothing is retransmitted.
-    pub overall_deadline_ms: Option<u64>,
 }
 
 /// Link state
@@ -1252,7 +1226,8 @@ impl Link {
     /// which production never sets.
     pub fn establishment_timeout_ms_with(&self, base_override_ms: Option<NonZeroU32>) -> u64 {
         if let Some(ms) = base_override_ms {
-            return self.with_establishment_jitter(u64::from(ms.get()));
+            let base = u64::from(ms.get());
+            return base + base * self.establishment_jitter_permille as u64 / 1000;
         }
         let hops = core::cmp::max(1, self.hops as u64);
         let base = if self.initiator {
@@ -1260,91 +1235,24 @@ impl Link {
             // first_hop_timeout = MTU * per_byte_latency + DEFAULT_PER_HOP_TIMEOUT
             // We split it: first_hop_timeout_extra_ms carries the MTU*latency part,
             // and the base per_hop_timeout is folded into the hops term.
-            self.first_hop_timeout_extra_ms
-                .saturating_add(ESTABLISHMENT_TIMEOUT_PER_HOP_MS * (hops + 1))
+            self.first_hop_timeout_extra_ms + ESTABLISHMENT_TIMEOUT_PER_HOP_MS * (hops + 1)
         } else {
             ESTABLISHMENT_TIMEOUT_PER_HOP_MS * hops + ESTABLISHMENT_RESPONDER_BONUS_MS
         };
-        self.with_establishment_jitter(base)
-    }
-
-    /// `base` plus this link's jitter. Saturating, because the first-hop
-    /// term can come from a shared instance's answer.
-    fn with_establishment_jitter(&self, base: u64) -> u64 {
-        base.saturating_add(base.saturating_mul(self.establishment_jitter_permille as u64) / 1000)
+        base + base * self.establishment_jitter_permille as u64 / 1000
     }
 
     /// The cadence a pathless initiator retransmits its request at: the
-    /// one-hop window over this link's first-hop term (order 2022, audit of
-    /// 2002 finding 3). With no known bitrate that term is the assumed
-    /// 300 bps, 13 333 ms, so the interval is 25.3 s, up to 31.7 s with
-    /// jitter. The unknown-hops figure of
-    /// [`Self::establishment_timeout_ms`] is the OVERALL deadline a distant
-    /// peer's proof gets. Pricing the retransmission with it too left a
-    /// request lost on the air unrepeated for that whole window (~787 s).
-    /// The retransmissions ride inside the deadline; they do not extend it.
+    /// one-hop window (order 2022, audit of 2002 finding 3). The
+    /// unknown-hops figure of [`Self::establishment_timeout_ms`] is the
+    /// OVERALL deadline a distant peer's proof gets — pricing the
+    /// retransmission with it too left a request lost on the air unrepeated
+    /// for that whole window (~787 s), where the one-hop guess had repeated
+    /// it in ~13 s. The retransmissions ride inside the deadline; they do
+    /// not extend it.
     pub fn pathless_retransmit_interval_ms(&self) -> u64 {
-        self.with_establishment_jitter(
-            self.first_hop_timeout_extra_ms
-                .saturating_add(ESTABLISHMENT_TIMEOUT_PER_HOP_MS * 2),
-        )
-    }
-
-    /// When this link's handshake timer next acts, given the retries it has
-    /// left; `None` once established. The test-only override keeps its
-    /// single-threshold meaning, also for a pathless link.
-    pub(crate) fn handshake_schedule(
-        &self,
-        retries_left: u8,
-        timeout_override: Option<NonZeroU32>,
-    ) -> Option<HandshakeSchedule> {
-        let started_at = self.pending_since_ms()?;
-        let window = self.establishment_timeout_ms_with(timeout_override);
-        let first_attempt_at = match self.phase {
-            LinkPhase::PendingOutgoing {
-                created_at_ms,
-                earlier_attempts_ms,
-                pathless: true,
-            } if timeout_override.is_none() => {
-                Some(created_at_ms.saturating_sub(u64::from(earlier_attempts_ms)))
-            }
-            _ => None,
-        };
-        let Some(first_attempt_at) = first_attempt_at else {
-            return Some(HandshakeSchedule {
-                acts_after_ms: started_at.saturating_add(window),
-                overall_deadline_ms: None,
-            });
-        };
-        let overall = first_attempt_at.saturating_add(window);
-        let acts_after_ms = if retries_left > 0 {
-            overall.min(started_at.saturating_add(self.pathless_retransmit_interval_ms()))
-        } else {
-            overall
-        };
-        Some(HandshakeSchedule {
-            acts_after_ms,
-            overall_deadline_ms: Some(overall),
-        })
-    }
-
-    /// Start the next attempt of a pending initiator link, carrying how long
-    /// ago the first one left.
-    pub(crate) fn begin_retransmitted_attempt(&mut self, now_ms: u64) {
-        if let LinkPhase::PendingOutgoing {
-            created_at_ms,
-            earlier_attempts_ms,
-            pathless,
-        } = self.phase
-        {
-            let carried =
-                u64::from(earlier_attempts_ms).saturating_add(now_ms.saturating_sub(created_at_ms));
-            self.phase = LinkPhase::PendingOutgoing {
-                created_at_ms: now_ms,
-                earlier_attempts_ms: u32::try_from(carried).unwrap_or(u32::MAX),
-                pathless,
-            };
-        }
+        let base = self.first_hop_timeout_extra_ms + ESTABLISHMENT_TIMEOUT_PER_HOP_MS * 2;
+        base + base * self.establishment_jitter_permille as u64 / 1000
     }
 
     /// Re-draw the establishment jitter (Codeberg #129). Called on every
@@ -1379,9 +1287,8 @@ impl Link {
     /// stored extra is the answer minus one per-hop timeout: an answer of
     /// exactly the per-hop default (the daemon knows no bitrate) adds nothing.
     pub(crate) fn set_first_hop_timeout_ms(&mut self, first_hop_timeout_ms: u64) {
-        self.first_hop_timeout_extra_ms = first_hop_timeout_ms
-            .saturating_sub(ESTABLISHMENT_TIMEOUT_PER_HOP_MS)
-            .min(MAX_FIRST_HOP_TIMEOUT_MS);
+        self.first_hop_timeout_extra_ms =
+            first_hop_timeout_ms.saturating_sub(ESTABLISHMENT_TIMEOUT_PER_HOP_MS);
     }
 
     /// The establishment jitter this link drew, in permille of the base
@@ -1836,7 +1743,7 @@ impl Link {
     /// threshold.
     pub(crate) fn pending_since_ms(&self) -> Option<u64> {
         match self.phase {
-            LinkPhase::PendingOutgoing { created_at_ms, .. } => Some(created_at_ms),
+            LinkPhase::PendingOutgoing { created_at_ms } => Some(created_at_ms),
             LinkPhase::PendingIncoming { proof_sent_at_ms } => Some(proof_sent_at_ms),
             LinkPhase::Established => None,
         }
