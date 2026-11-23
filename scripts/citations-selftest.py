@@ -22,9 +22,12 @@ scripts/check-citations-by-name.py (the guard) on a scratch repository:
   repository and a marked fixture line pass. A cited line outside any item
   (blank, past the end, any line of a markdown file) is no item (order
   1965): a citation renumbered between two such lines is refused unless
-  it follows its line's non-blank text and its file holds that text once
-  (order 1971: a code fence or a repeated comment line names none of its
-  copies), and a rewritten line's citation
+  it follows its line's non-blank text and its file holds that text once,
+  at head and at the base (order 1971: a code fence or a repeated comment
+  line names none of its copies; order 1973 pins each half: a move onto a
+  new copy of a unique line, a move off a deleted copy onto the one left,
+  and a citation standing on a repeated line whose file changed are
+  refused), and a rewritten line's citation
   of a host, which the census never holds, is not judged.
 scripts/citation-census.py (the drift census) on the same repository:
   agree, drift, nolabel, each foreign reason, a shortened path the page spells
@@ -569,6 +572,43 @@ def repeated_line_controls(repo):
     rc, out = run(GUARD, repo, "--base", "HEAD")
     control("guard: a label-less citation that follows a unique line of a file with "
             "repeated lines passes", rc == 0, out)
+    reset(repo)
+    git(repo, "reset", "-q", "--hard", "HEAD~1")
+
+    # Each half of the rule alone (order 1973). "// note." is outside any
+    # item in all of these, so the citations are label-less no-item lines.
+    one = "pub fn a() {}\n\n// note.\n\npub fn b() {}\n"
+    two = one + "\n// note.\n"
+    # Unique at the base, a second copy at head: only `head_once` refuses.
+    repeated_text_control(
+        repo, "guard: a label-less citation moved from a unique line onto a new copy "
+        "of its text is refused", "copy_added", one, 3,
+        "// note.\n\npub fn a() {}\n\n// note.\n\npub fn b() {}\n", 1)
+    # Two copies at the base, the cited one deleted: only `base_once` refuses.
+    repeated_text_control(
+        repo, "guard: a label-less citation moved from a deleted copy onto the one "
+        "that remains is refused", "copy_deleted", two, 3,
+        "pub fn a() {}\n\npub fn b() {}\n\n// note.\n", 5)
+    # The citation stays on line 3 and its file changes below both copies.
+    repeated_text_control(
+        repo, "guard: a label-less citation standing on a repeated line is refused "
+        "when its file changes", "copy_stands", two, 3,
+        two + "\npub fn c() {}\n", 3)
+
+
+def repeated_text_control(repo, name, stem, base_src, base_line, head_src, head_line):
+    """One control in its own scratch file: `stem`'s source holds `base_src`
+    with its page citing `base_line`; at head it holds `head_src` and the
+    page cites `head_line`. The guard must refuse the page's citation."""
+    src, doc = f"crate/src/{stem}.rs", f"docs/src/{stem}.md"
+    write(repo, src, base_src)
+    write(repo, doc, page(f"Noted (`{L(src, base_line)}`)."))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", f"base of {stem}")
+    write(repo, src, head_src)
+    write(repo, doc, page(f"Noted (`{L(src, head_line)}`)."))
+    rc, out = run(GUARD, repo, "--base", "HEAD")
+    control(name, rc == 1 and f"{doc}:3" in out, out)
     reset(repo)
     git(repo, "reset", "-q", "--hard", "HEAD~1")
 
