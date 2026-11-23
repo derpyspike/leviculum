@@ -370,12 +370,15 @@ impl PropagationTransport {
             .retain(|destination, _| destinations.contains(destination));
     }
 
+    /// A restored node stays known even while the core holds no path,
+    /// cached announce or identity for it (order 2034, the fifth round of
+    /// #232): it is known-but-unreachable, costs the network nothing, and
+    /// becomes reachable again with its next announce — the way every
+    /// other destination is learned. A path is asked for only when the
+    /// node is about to be used (the sync's `ensure_link`), never from a
+    /// background walk over this list.
     pub fn restore_known_node(&mut self, known: KnownPropagationNode) {
         self.known_nodes.insert(known.destination, known);
-    }
-
-    pub(crate) fn forget_known_node(&mut self, destination: &DestinationHash) -> bool {
-        self.known_nodes.remove(destination).is_some()
     }
 
     /// Restore or update a propagation node from a previously validated

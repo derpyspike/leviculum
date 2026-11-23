@@ -500,82 +500,10 @@ fn configured_propagation_node_without_a_path_is_selected_and_requested() {
     );
 }
 
-#[test]
-fn orphaned_propagation_metadata_requests_once_then_is_recreated_by_announce() {
-    let client_identity = identity(5);
-    let client_identity_hash = *client_identity.hash();
-    let delivery =
-        LxmfNode::delivery_destination(identity_copy(&client_identity)).expect("delivery");
-    let propagation = PropagationTransport::destination(identity_copy(&client_identity))
-        .expect("propagation client");
-    let mut client_node = node();
-    let lxmf = LxmfNode::register(&mut client_node, delivery, LxmfNodeConfig::default())
-        .expect("register delivery");
-    let propagation = PropagationTransport::register(&mut client_node, propagation)
-        .expect("register propagation client");
-    let mut router = LxmfRouter::new(lxmf, client_identity_hash, RouterConfig::default());
-    router
-        .enable_propagation_client(propagation, PropagationClientConfig::default())
-        .expect("matching propagation identity");
-
-    let mut server_node = node();
-    let server_destination = Destination::new(
-        Some(identity(6)),
-        Direction::In,
-        DestinationType::Single,
-        APP_NAME,
-        &[PROPAGATION_ASPECT],
-    )
-    .expect("server propagation destination");
-    let server_hash = *server_destination.hash();
-    server_node.register_destination(server_destination);
-
-    assert!(router.restore_known_propagation_node(KnownPropagationNode {
-        destination: server_hash,
-        announce: PropagationNodeAnnounce::decode(&propagation_announce())
-            .expect("propagation metadata"),
-    }));
-    assert!(client_node
-        .storage()
-        .get_identity(server_hash.as_bytes())
-        .is_none());
-
-    let first = router
-        .tick(&mut client_node)
-        .expect("request orphan refresh");
-    assert!(
-        !first.core.actions.is_empty(),
-        "orphan emits a path request"
-    );
-    assert!(router.known_propagation_node(&server_hash).is_none());
-
-    let second = router
-        .tick(&mut client_node)
-        .expect("orphan is not requested again");
-    assert!(second.core.actions.is_empty(), "orphan request is one-shot");
-
-    let mut client = ClientHarness {
-        node: client_node,
-        router,
-        events: Vec::new(),
-    };
-    let announced = server_node
-        .announce_destination(&server_hash, Some(&propagation_announce()))
-        .expect("fresh propagation announce");
-    client.receive(take_packets(announced.actions));
-
-    assert!(client.router.known_propagation_node(&server_hash).is_some());
-    assert!(client
-        .node
-        .storage()
-        .get_identity(server_hash.as_bytes())
-        .is_some());
-}
-
 /// Until order 2002 a missing cached announce made an orphan even with the
-/// identity present, which on a path-capped client became the request ring
-/// of `an_idle_client_with_fewer_path_slots_than_known_nodes_asks_within_
-/// the_cadence`. The metadata is whole without the cached announce — the
+/// identity present, which on a path-capped client became a request ring
+/// (now `order2034_an_idle_capped_client_sends_no_path_requests`). The
+/// metadata is whole without the cached announce — the
 /// [`KnownPropagationNode`] holds the decoded announce itself — so the node
 /// stays known and nothing is asked.
 #[test]
@@ -2534,10 +2462,13 @@ fn pn_fleet(count: usize) -> PnFleet {
     }
 }
 
-/// Order 2002: a mailbox client whose path table holds `path_cap` slots,
-/// otherwise the desktop profile.
-fn capped_mailbox_client(path_cap: usize) -> (ClientHarness, Rc<Cell<u64>>) {
-    use leviculum_core::memory_storage::TableCaps;
+/// Order 2002: a mailbox client whose tables hold the given ceilings,
+/// otherwise the desktop profile (order 2034: the idle-quiet test caps the
+/// identity table too, so known nodes really lose their identities while
+/// the client is idle).
+fn capped_mailbox_client_with(
+    caps: leviculum_core::memory_storage::TableCaps,
+) -> (ClientHarness, Rc<Cell<u64>>) {
     let client_identity = identity(1);
     let client_identity_hash = *client_identity.hash();
     let delivery =
@@ -2548,10 +2479,7 @@ fn capped_mailbox_client(path_cap: usize) -> (ClientHarness, Rc<Cell<u64>>) {
     let mut client_node = NodeCoreBuilder::new().build(
         OsRng,
         TestClock(Rc::clone(&clock)),
-        MemoryStorage::with_caps(TableCaps {
-            path_cap,
-            ..TableCaps::desktop()
-        }),
+        MemoryStorage::with_caps(caps),
     );
     let lxmf = LxmfNode::register(&mut client_node, delivery, LxmfNodeConfig::default())
         .expect("register delivery");
@@ -2573,14 +2501,18 @@ fn capped_mailbox_client(path_cap: usize) -> (ClientHarness, Rc<Cell<u64>>) {
 
 /// Order 2002, the measured miauhaus mechanism on the bench: an idle
 /// mailbox client knows `pn_count` propagation nodes but holds only
-/// `path_cap` path slots. Every announce answering a path request evicts
-/// another node's path, the next announce-cache sweep drops that node's
-/// cached announce, and `refresh_orphaned_nodes` asks for it again — a
-/// ring that never ends. Returns the path requests the client put on the
-/// wire per one-second tick.
-fn idle_client_path_requests(pn_count: usize, path_cap: usize, rounds: usize) -> Vec<usize> {
+/// `path_cap` path slots. Under the proactive orphan refresh (removed by
+/// order 2034) every announce answering a path request evicted another
+/// node's path or identity, and the refresh asked for the evicted node
+/// again — a ring that never ended. Returns the path requests the client
+/// put on the wire per one-second tick.
+fn idle_client_path_requests_with_caps(
+    pn_count: usize,
+    caps: leviculum_core::memory_storage::TableCaps,
+    rounds: usize,
+) -> Vec<usize> {
     let mut fleet = pn_fleet(pn_count);
-    let (mut client, client_clock) = capped_mailbox_client(path_cap);
+    let (mut client, client_clock) = capped_mailbox_client_with(caps);
     // The well-known plain destination every path request is addressed to
     // (`Transport::compute_path_request_hash`).
     let path_request_hash = leviculum_core::crypto::truncated_hash(
@@ -2650,30 +2582,6 @@ fn idle_client_path_requests(pn_count: usize, path_cap: usize, rounds: usize) ->
     per_tick
 }
 
-/// Order 2002 (P0, measured on miauhaus 2026-11-22): a propagation client
-/// with fewer path slots than known propagation nodes asked lnsd for paths
-/// at 765 requests per second, forever, over a fixed set of destinations.
-/// An idle client must ask the network for a destination at most at the
-/// reference's automated cadence, `PATH_REQUEST_MI = 20 s`
-/// (`reference/Reticulum/RNS/Transport.py:83`).
-#[test]
-fn an_idle_client_with_fewer_path_slots_than_known_nodes_asks_within_the_cadence() {
-    const PN_COUNT: usize = 20;
-    const PATH_CAP: usize = 8;
-    const ROUNDS: usize = 60;
-    let per_tick = idle_client_path_requests(PN_COUNT, PATH_CAP, ROUNDS);
-    let total: usize = per_tick.iter().sum();
-    // One automated request per destination per 20 s: over 60 s that is at
-    // most 4 emissions per destination (0, 20, 40, 60 s).
-    let bound = PN_COUNT * (ROUNDS / 20 + 1);
-    assert!(
-        total <= bound,
-        "an idle client asked the network {total} times in {ROUNDS} s for \
-         {PN_COUNT} known nodes (allowed at the reference cadence: {bound}); \
-         per tick: {per_tick:?}"
-    );
-}
-
 /// Order 2002: the miauhaus shape — more known propagation nodes than the
 /// local-client profile's 1,024 path slots. The absolute numbers for the
 /// report come from this run's failure message (before) and from the
@@ -2683,7 +2591,14 @@ fn a_mailbox_knowing_more_nodes_than_the_local_client_path_cap_goes_quiet() {
     use leviculum_core::memory_storage::TableCaps;
     const PN_COUNT: usize = 2_000;
     const ROUNDS: usize = 6;
-    let per_tick = idle_client_path_requests(PN_COUNT, TableCaps::local_client().path_cap, ROUNDS);
+    let per_tick = idle_client_path_requests_with_caps(
+        PN_COUNT,
+        TableCaps {
+            path_cap: TableCaps::local_client().path_cap,
+            ..TableCaps::desktop()
+        },
+        ROUNDS,
+    );
     let total: usize = per_tick.iter().sum();
     let bound = PN_COUNT; // one automated request per destination inside 20 s
     assert!(
@@ -2700,13 +2615,149 @@ fn a_mailbox_knowing_more_nodes_than_the_local_client_path_cap_goes_quiet() {
     );
 }
 
-/// Order 2022 (audit of 2002 finding 7): an orphaned propagation node whose
-/// path request the 20 s throttle held back is NOT forgotten — nothing went
-/// out, so nothing can answer and recreate it. It stays known until the
-/// interval opens, is asked then, and only that real request forgets it
-/// (the one-shot recovery a verified announce completes).
+/// The well-known plain destination every path request is addressed to
+/// (`Transport::compute_path_request_hash`).
+fn path_request_hash() -> [u8; 16] {
+    leviculum_core::crypto::truncated_hash(&Destination::compute_name_hash(
+        "rnstransport",
+        &["path", "request"],
+    ))
+}
+
+fn count_path_requests(packets: &[Vec<u8>], hash: &[u8; 16]) -> usize {
+    packets
+        .iter()
+        .filter(|packet| {
+            leviculum_core::packet::Packet::unpack(packet)
+                .is_ok_and(|parsed| &parsed.destination_hash == hash)
+        })
+        .count()
+}
+
+/// Order 2034 (the reviewer's design, round five of #232): the proactive
+/// orphan refresh is gone. A client whose path and identity tables hold
+/// fewer slots than the propagation nodes it knows (cap 8, 20 nodes) is
+/// COMPLETELY quiet while idle — zero path requests over the equivalent of
+/// an hour of ticks. A known node whose path, cached announce or identity
+/// was evicted stays known-but-unreachable and costs the network nothing;
+/// its next announce makes it reachable again, which is how every other
+/// destination is learned. Under the refresh design this setup was a ring:
+/// the announce answering an orphan's request evicted another node's
+/// identity, whose refresh request recovered an announce that evicted the
+/// next.
 #[test]
-fn audit2002_a_throttled_orphan_is_not_forgotten_unasked() {
+fn order2034_an_idle_capped_client_sends_no_path_requests() {
+    use leviculum_core::memory_storage::TableCaps;
+    const PN_COUNT: usize = 20;
+    const CAP: usize = 8;
+    const ROUNDS: usize = 3_600;
+    let per_tick = idle_client_path_requests_with_caps(
+        PN_COUNT,
+        TableCaps {
+            path_cap: CAP,
+            identity_cap: CAP,
+            ..TableCaps::desktop()
+        },
+        ROUNDS,
+    );
+    let total: usize = per_tick.iter().sum();
+    let nonzero: Vec<(usize, usize)> = per_tick
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, count)| *count != 0)
+        .take(16)
+        .collect();
+    assert_eq!(
+        total, 0,
+        "an idle client asked the network {total} times in {ROUNDS} s for \
+         {PN_COUNT} known nodes at table cap {CAP}; first asking ticks: \
+         {nonzero:?}"
+    );
+}
+
+/// Order 2034: the one situation that sends a path request — the client is
+/// about to USE the selected node (the sync opens) and has no path. Exactly
+/// one request goes out, and the sync proceeds as soon as the path arrives.
+#[test]
+fn order2034_a_sync_to_a_pathless_selected_node_asks_once_then_proceeds() {
+    let MailboxPair {
+        mut client,
+        mut server,
+        client_clock,
+        server_clock,
+        ..
+    } = mailbox_pair();
+    let request_hash = path_request_hash();
+    // The node has announced before, so it can answer a path request for
+    // itself, but the client has never heard that announce.
+    let _ = server
+        .node
+        .announce_destination(
+            &server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    assert!(!client.node.has_path(&server.propagation_destination));
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(server.propagation_destination))
+        .expect("select propagation node");
+    let mut sent = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("request mailbox");
+    sent.extend(client.absorb_router(requested));
+    let mut requests = count_path_requests(&sent, &request_hash);
+    assert_eq!(requests, 1, "the sync opens with exactly one path request");
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested)
+    );
+
+    // Deliver the request and run both event loops until the deferred
+    // announce answers it, counting every further path request on the air.
+    let mut to_server = core::mem::take(&mut sent);
+    let start = client_clock.get();
+    while !client.node.has_path(&server.propagation_destination) {
+        assert!(
+            client_clock.get() < start + PROPAGATION_PATH_TIMEOUT_MS,
+            "the path answer never arrived"
+        );
+        client_clock.set(client_clock.get() + 250);
+        server_clock.set(server_clock.get() + 250);
+        let ticked = client.router.tick(&mut client.node).expect("router tick");
+        let from_tick = client.absorb_router(ticked);
+        requests += count_path_requests(&from_tick, &request_hash);
+        to_server.extend(from_tick);
+        let mut to_client = server.receive(core::mem::take(&mut to_server));
+        to_client.extend(take_packets(server.node.handle_timeout().actions));
+        to_server.extend(client.receive(to_client));
+    }
+    assert_eq!(
+        requests, 1,
+        "one request was enough; the wait sent no second one"
+    );
+
+    // The path arrived: the next tick enters the link phase and the round
+    // runs to completion against the mailbox.
+    let ticked = client.router.tick(&mut client.node).expect("router tick");
+    to_server.extend(client.absorb_router(ticked));
+    pump(&mut client, &mut server, to_server, Vec::new());
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(server.list_requests, 1);
+}
+
+/// Order 2034: a known propagation node whose identity was evicted is never
+/// forgotten for that reason and never asked for while idle. Its next
+/// announce recreates the identity, and the node is used again.
+#[test]
+fn order2034_an_evicted_node_stays_known_and_returns_with_its_announce() {
     let client_identity = identity(5);
     let client_identity_hash = *client_identity.hash();
     let delivery =
@@ -2723,6 +2774,7 @@ fn audit2002_a_throttled_orphan_is_not_forgotten_unasked() {
         .enable_propagation_client(propagation, PropagationClientConfig::default())
         .expect("matching propagation identity");
 
+    let mut server_node = node();
     let server_destination = Destination::new(
         Some(identity(6)),
         Direction::In,
@@ -2732,9 +2784,9 @@ fn audit2002_a_throttled_orphan_is_not_forgotten_unasked() {
     )
     .expect("server propagation destination");
     let server_hash = *server_destination.hash();
+    server_node.register_destination(server_destination);
 
-    // The last request for this destination is inside the 20 s interval.
-    let _ = client_node.request_path(&server_hash);
+    // The known node with no stored identity: the state an eviction leaves.
     assert!(router.restore_known_propagation_node(KnownPropagationNode {
         destination: server_hash,
         announce: PropagationNodeAnnounce::decode(&propagation_announce())
@@ -2745,24 +2797,41 @@ fn audit2002_a_throttled_orphan_is_not_forgotten_unasked() {
         .get_identity(server_hash.as_bytes())
         .is_none());
 
-    let _ = router.tick(&mut client_node).expect("tick");
-    assert!(
-        router.known_propagation_node(&server_hash).is_some(),
-        "an orphan may be forgotten only after a request for it really went out"
-    );
+    // Idle ticks, including one past the 20 s request throttle: the node
+    // stays known and nothing is asked for it.
+    for step in [1_000u64, 20_001, 60_000] {
+        clock.set(clock.get() + step);
+        let ticked = router.tick(&mut client_node).expect("idle tick");
+        assert!(
+            ticked.core.actions.is_empty(),
+            "an idle client asks the network for nothing"
+        );
+        assert!(
+            router.known_propagation_node(&server_hash).is_some(),
+            "a node is never forgotten because something about it was evicted"
+        );
+    }
 
-    // The interval opens: the refresh really asks now, and only then runs
-    // the one-shot forget a verified announce recovers from.
-    clock.set(clock.get() + 20_001);
-    let ticked = router
-        .tick(&mut client_node)
-        .expect("tick past the interval");
-    assert!(
-        !ticked.core.actions.is_empty(),
-        "once the throttle allows, the refresh puts the request on the wire"
-    );
-    assert!(
-        router.known_propagation_node(&server_hash).is_none(),
-        "with the request out, recovery is one-shot as before"
-    );
+    // Its next announce arrives: the identity is back and the node is used.
+    let mut client = ClientHarness {
+        node: client_node,
+        router,
+        events: Vec::new(),
+    };
+    let announced = server_node
+        .announce_destination(&server_hash, Some(&propagation_announce()))
+        .expect("fresh propagation announce");
+    client.receive(take_packets(announced.actions));
+    assert!(client.router.known_propagation_node(&server_hash).is_some());
+    assert!(client
+        .node
+        .storage()
+        .get_identity(server_hash.as_bytes())
+        .is_some());
+    let selected = client
+        .router
+        .select_outbound_propagation_node(&mut client.node, Some(server_hash))
+        .expect("the returned node is selectable");
+    let _ = client.absorb_router(selected);
+    assert_eq!(client.router.outbound_propagation_node(), Some(server_hash));
 }

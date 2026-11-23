@@ -3932,15 +3932,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.transport.has_path(dest_hash.as_bytes())
     }
 
-    /// Whether [`request_path`](Self::request_path) would transmit now
-    /// instead of holding the request under the per-destination minimum
-    /// interval. See [`Transport::path_request_due`].
-    ///
-    /// [`Transport::path_request_due`]: crate::transport::Transport::path_request_due
-    pub fn path_request_due(&self, dest_hash: &DestinationHash) -> bool {
-        self.transport.path_request_due(dest_hash.as_bytes())
-    }
-
     /// Request a path to a destination.
     ///
     /// Sends a PATH_REQUEST packet to all interfaces. The path response

@@ -10202,11 +10202,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
     /// Whether [`Self::request_path`] would transmit now, or hold the
     /// request under the per-destination minimum interval
-    /// ([`PATH_REQUEST_MIN_INTERVAL_MS`]). The throttled call returns `Ok`
-    /// either way, so a caller whose follow-up work is only correct after
-    /// a request really left (the orphan refresh forgetting a propagation
-    /// node, order 2022, audit of 2002 finding 7) asks this first.
-    pub fn path_request_due(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
+    /// ([`PATH_REQUEST_MIN_INTERVAL_MS`]).
+    fn path_request_due(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
         match self.storage.get_path_request_time(dest_hash) {
             Some(last_request) => {
                 self.clock.now_ms().saturating_sub(last_request) >= PATH_REQUEST_MIN_INTERVAL_MS

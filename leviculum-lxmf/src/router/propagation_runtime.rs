@@ -894,69 +894,9 @@ impl PropagationRuntime {
         S: Storage,
     {
         let mut output = RouterOutput::default();
-        output.core.merge(self.refresh_orphaned_nodes(node));
         output.merge(self.tick_client(node)?);
         output.merge(self.tick_outbound(router, node, now_unix)?);
         Ok(output)
-    }
-
-    /// Request a fresh announce for propagation metadata whose corresponding
-    /// Core identity is missing, then forget the orphan — but only once the
-    /// request really transmitted: inside the 20 s throttle the node stays
-    /// known and a later tick asks (order 2022). Python's
-    /// `Identity.known_destinations` stores the key and app-data atomically,
-    /// so it cannot retain this inconsistent state. Removing it after emitting
-    /// the request restores that invariant and makes recovery one-shot; a
-    /// later verified propagation announce recreates the entry through
-    /// `PropagationTransport::remember_announce`.
-    ///
-    /// Only a missing identity makes an orphan. A node without a cached core
-    /// announce or a path slot is still whole: [`KnownPropagationNode`] holds
-    /// the decoded propagation metadata itself, and a path is asked for when
-    /// the node is actually used (`tick_client`). Until order 2002 an evicted
-    /// cached announce counted as orphaned too, and on a client whose path
-    /// table is smaller than the set of known nodes that was a ring — the
-    /// answering announce evicted another node's path, the next
-    /// announce-cache sweep (`Transport::clean_path_states`) dropped that
-    /// node's cached announce, and this refresh asked for it again, at 765
-    /// requests per second on miauhaus.
-    ///
-    /// The request is the throttled [`NodeCore::request_path`]: the core
-    /// remembers per destination when it last asked and holds automated
-    /// repeats to one per `PATH_REQUEST_MIN_INTERVAL_MS` (20 s), the
-    /// reference's `PATH_REQUEST_MI` for requests a stack raises on its own
-    /// (`reference/Reticulum/RNS/Transport.py:83`).
-    fn refresh_orphaned_nodes<R, C, S>(&mut self, node: &mut NodeCore<R, C, S>) -> TickOutput
-    where
-        R: CryptoRngCore,
-        C: Clock,
-        S: Storage,
-    {
-        let orphaned = self
-            .transport
-            .known_nodes()
-            .filter(|known| {
-                node.storage()
-                    .get_identity(known.destination.as_bytes())
-                    .is_none()
-            })
-            .map(|known| known.destination)
-            .collect::<Vec<_>>();
-        let mut output = TickOutput::default();
-        for destination in orphaned {
-            // The throttle may hold the request entirely (one automated
-            // request per destination per 20 s): then nothing is on the
-            // air, nothing can answer, and forgetting the node here would
-            // lose it for good (order 2022, audit of 2002 finding 7). The
-            // node stays known until a tick in an open interval really
-            // asks; only that request runs the one-shot forget.
-            if !node.path_request_due(&destination) {
-                continue;
-            }
-            output.merge(node.request_path(&destination));
-            self.transport.forget_known_node(&destination);
-        }
-        output
     }
 
     fn tick_outbound<R, C, S>(
