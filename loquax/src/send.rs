@@ -916,6 +916,28 @@ mod tests {
         assert_eq!(queued.state, MessageState::Delivered);
     }
 
+    /// Another address's give-up asks nothing of this run.
+    #[tokio::test(start_paused = true)]
+    async fn another_addresss_give_up_asks_nothing() {
+        let mut outbox = FakeOutbox::new(vec![
+            OutboxEvent::Ready { address: [1; 16] },
+            OutboxEvent::Unresolved {
+                destination: [0x99; 16],
+            },
+            OutboxEvent::Resolved { destination: DST },
+            OutboxEvent::Queued { message_id: ID },
+            OutboxEvent::State {
+                message_id: ID,
+                state: MessageState::Sent,
+            },
+        ]);
+        run_send(&mut outbox, request(), &options(), &Tokio::new())
+            .await
+            .expect("the path came");
+        let commands = outbox.commands.borrow();
+        assert_eq!(commands.len(), 2, "resolve, send: {commands:?}");
+    }
+
     /// A refusal ends a run that is still waiting on its resolve, and the
     /// engine hears that this run no longer asks.
     #[tokio::test(start_paused = true)]

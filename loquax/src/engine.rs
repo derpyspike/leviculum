@@ -5249,6 +5249,31 @@ mod tests {
         assert_eq!(engine.held_bytes, held_total(&engine));
     }
 
+    /// The census counts each of the held lists, by exactly its size.
+    #[test]
+    fn the_census_counts_the_spill_and_its_companions() {
+        use leviculum_core::heap_census::vec_deque_bytes;
+        let mut engine = engine();
+        let empty = engine.census(1, 0).engine_bytes;
+        engine.spill([1; 32], [2; 16], vec![0; 100]);
+        engine.spill([3; 32], [2; 16], vec![0; 50]);
+        engine.kept_due.insert([4; 16]);
+        engine.kept_due.insert([5; 16]);
+        engine.kept_due.insert([6; 16]);
+        engine.settled_recently.push_back([7; 32]);
+        let expected = empty
+            + vec_deque_bytes(&engine.spilled)
+            + engine
+                .spilled
+                .iter()
+                .map(|held| held.packed.capacity())
+                .sum::<usize>()
+            + 2 * 32
+            + 3 * 16
+            + vec_deque_bytes(&engine.settled_recently);
+        assert_eq!(engine.census(1, 0).engine_bytes, expected);
+    }
+
     /// A store that keeps handing the same page back (its write failed)
     /// costs one verdict per message and then ends.
     #[test]
