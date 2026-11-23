@@ -27,7 +27,7 @@ The budget frame every price below moves in, from the boot plan
 (`budget_total`, `leviculum-nrf/heap-budget/src/lib.rs:454`): heap
 96 KiB (`HEAP_SIZE`, `leviculum-nrf/heap-budget/src/lib.rs:49`), node
 box 31 704 B (`NODE_BOX_BYTES`,
-`leviculum-nrf/heap-budget/src/lib.rs:902`, 31 744 B and slack 16 B since 867 and again since 1380, 31 760 B and slack 0 B since order 2002;
+`leviculum-nrf/heap-budget/src/lib.rs:906`, 31 744 B and slack 16 B since 867 and again since 1380, 31 760 B and slack 0 B since order 2002, 31 752 B and slack 8 B since order 2022;
 31 712 B and slack 48 B since #852, 31 736 B and slack 24 B since 860),
 role budget 21 120 B
 (`ROLE_BUDGET_BYTES`, `leviculum-nrf/heap-budget/src/lib.rs:344` =
@@ -621,7 +621,7 @@ without payload after `PROPAGATION_LINK_MAX_INACTIVITY_SECS` = 180 s
 `reference/LXMF/LXMF/LXMRouter.py:968-974`). The board has no such
 pass; its inbound links fall to the core's generic stale rule,
 keepalive 360 s × 2 + 5 s grace
-(`leviculum-core/src/constants.rs:283-289`).
+(`leviculum-core/src/constants.rs:272-278`).
 What a phone sees: nothing directly. What the *next* phone sees: the
 board holds exactly four links
 (`max_endpoint_links`, `leviculum-nrf/heap-budget/src/lib.rs:440`),
