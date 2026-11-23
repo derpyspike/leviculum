@@ -147,8 +147,38 @@ async fn start_waiting_still_fails_when_no_daemon_ever_appears() {
     );
 }
 
+/// The fail-fast start does no disk work before it asks for the daemon
+/// (order 1998). "At once" used to be false on a loaded disk: the build
+/// minted a transport identity and fsynced it durably before the first
+/// connect, and on the forge's shared runner that one fsync was measured at
+/// over a second (4 s under an io.max throttle; strace: fsync, fsync, then
+/// the refused connect). An untouched data dir is the deterministic form of
+/// the same contract — no clock, no load sensitivity.
+#[tokio::test]
+async fn plain_start_touches_no_disk_when_the_daemon_is_absent() {
+    let instance_name = format!("lblogd-1998-notrace-{}", std::process::id());
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let (content, _posts) = empty_content();
+
+    let result = BlogNode::start(blog_config(&instance_name, data_dir.path()), content).await;
+
+    assert!(result.is_err(), "no daemon means no node");
+    let leftovers: Vec<_> = std::fs::read_dir(data_dir.path())
+        .expect("read data dir")
+        .map(|entry| entry.expect("dir entry").file_name())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a start that failed on the absent daemon must not have written \
+         anything first, found {leftovers:?}"
+    );
+}
+
 /// The plain `start` keeps its fail-fast contract: `lncp`, `lnstatus` and
 /// `--print-hash` want an absent daemon reported at once, not waited on.
+/// Since order 1998 the window this clocks holds one refused connect and no
+/// disk work (the test above pins that), so the one-second bound is a loose
+/// backstop, not a budget the build has to fit.
 #[tokio::test]
 async fn plain_start_still_fails_fast() {
     let instance_name = format!("lblogd-311-fast-{}", std::process::id());
