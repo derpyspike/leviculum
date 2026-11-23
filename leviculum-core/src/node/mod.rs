@@ -6222,6 +6222,36 @@ mod tests {
         assert_eq!(link.pathless_retransmit_interval_ms(), 31_666);
     }
 
+    /// Order 2025 (audit of 2022): a path request can leave only with the
+    /// interval open and a named interface online.
+    #[test]
+    fn audit2022_a_path_request_needs_an_online_interface_and_an_open_interval() {
+        let clock = MockClock::new(TEST_TIME_MS);
+        let mut node = NodeCoreBuilder::new().build(OsRng, clock, MemoryStorage::with_defaults());
+        let dest = DestinationHash::new([0x49; 16]);
+
+        assert!(!node.path_request_can_leave(&dest), "no interface");
+        node.set_interface_name(0, "mesh0".into());
+        assert!(node.path_request_can_leave(&dest), "one online interface");
+        node.set_interface_online(0, false);
+        assert!(
+            !node.path_request_can_leave(&dest),
+            "offline carries nothing"
+        );
+        node.set_interface_online(0, true);
+
+        let _ = node.request_path(&dest);
+        assert!(!node.path_request_can_leave(&dest), "inside the interval");
+        let now = node.transport().clock().now_ms();
+        node.transport()
+            .clock()
+            .set(now + crate::constants::PATH_REQUEST_MIN_INTERVAL_MS);
+        assert!(
+            node.path_request_can_leave(&dest),
+            "the interval has passed"
+        );
+    }
+
     /// Order 2025 (audit of 2022): the deadline is the last instant still
     /// inside the window, so a retransmit that falls due exactly there
     /// leaves, and the link dies only past it.
