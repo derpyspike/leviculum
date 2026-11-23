@@ -28,7 +28,8 @@ use super::load_walk::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct WayHead {
     /// The store by NAME ([`store_recipe`]), never a path: `fresh`,
-    /// `patchwork-<n>`, `ladder-<n>`.
+    /// `patchwork-<n>`, `ladder-<n>`, or `outside` — the lived store of
+    /// a flight dump (order 1990), which only plays with `--store`.
     pub store: String,
     /// The source's rate in bytes a second (0 for full speed) and the
     /// latency to each first byte. In the file: `source local` or
@@ -269,7 +270,7 @@ fn store_of(line: usize, word: Option<&str>) -> Result<String, WayError> {
         return err(line, "the store's name is missing");
     };
     let count = match store_recipe(name) {
-        Ok(StoreRecipe::Fresh) => 1,
+        Ok(StoreRecipe::Fresh | StoreRecipe::Outside) => 1,
         Ok(StoreRecipe::Patchwork(n) | StoreRecipe::Ladder(n)) => n,
         Err(e) => return err(line, e),
     };
@@ -1724,4 +1725,161 @@ fn a_measured_rule_does_not_decide_the_equivalence() {
     v.pass = !v.pass;
     let what = equivalent(&a.walk, &va, &b.walk, &vb, 0).expect_err("a judged rule differs");
     assert!(what.contains("no_spin"), "{what}");
+}
+
+/// Deliverable 4 of order 1990: a session recorded by the production
+/// flight recorder, in the real window path (the walk drives the App,
+/// the ring runs in the App exactly as the window runs it), dumps and
+/// replays on the same store as the same walk — the same presented
+/// frames (so the same views at every rest) and the same rule results.
+#[test]
+fn a_recorded_session_replays_on_the_same_store() {
+    use super::flight;
+    use loquax::keys::MapCmd;
+
+    let head = WayHead {
+        store: "patchwork-4".into(),
+        rate: 0,
+        latency_ms: 0,
+        deg: (52.4715, 13.3),
+        zoom_milli: 12_000,
+        size: (480, 360),
+        scale: 1.0,
+        dark: false,
+        // Off, so the replay's ground is byte for byte the recording's:
+        // nothing lands during the session.
+        autoload: false,
+    };
+    let mut walk = walk_for_way("flight-rec", &head, None, Inject::None).expect("the walk");
+    walk.run(8);
+    walk.key("zoom-in").expect("the key");
+    walk.run(24);
+    walk.press(240.0, 180.0);
+    for step in 1..=6 {
+        walk.pointer_move(240.0 - 8.0 * step as f32, 180.0);
+        walk.step();
+    }
+    walk.release();
+    walk.run(24);
+    walk.wheel_input(-1000, 200.0, 160.0);
+    walk.run(40);
+    walk.resize(520, 380);
+    walk.run(12);
+
+    // The key: "that was bad" through the window's own command path.
+    walk.app.map_cmd(MapCmd::FlightSave);
+    let reason = walk
+        .app
+        .flight
+        .as_mut()
+        .and_then(|f| f.due())
+        .expect("the key put a dump due");
+    assert_eq!(reason, "key");
+    let dump = walk.app.flight_take(reason).expect("the dump gathers");
+    assert!(
+        dump.pics.iter().any(|(name, _)| *name == "trigger.png"),
+        "the frame at the trigger is in the dump"
+    );
+    assert!(
+        dump.store.lines().count() > 1 && dump.store.contains("12-"),
+        "the store's listing carries the regions' zooms:\n{}",
+        dump.store
+    );
+    let out = tempfile::tempdir().expect("a directory");
+    let dir = flight::write(&dump, out.path(), 1_764_000_000, 0).expect("written");
+    for file in ["session.uxt", "store.tsv", "log.txt"] {
+        assert!(dir.join(file).is_file(), "{file} is missing");
+    }
+
+    // The dump is a way over the outside store: without --store it is
+    // refused, with the recording's store it plays.
+    let text = std::fs::read_to_string(dir.join("session.uxt")).expect("the way");
+    let way = parse_way("flight", &text).expect("the dump parses");
+    assert_eq!(way.head.store, "outside");
+    assert_eq!(way.head.size, (480, 360), "the ring's start size");
+    let refused = match play(&way, None, None) {
+        Err(why) => why,
+        Ok(_) => panic!("the outside store needs --store"),
+    };
+    assert!(refused.contains("--store"), "{refused}");
+    let store = walk.maps.dir().expect("the maps directory").to_path_buf();
+    let replay = play(&way, Some(&store), None).expect("the replay");
+
+    // The same walk: the same presented frames (views at rest included)
+    // and the same rule results, the measured rules excepted.
+    if let Err(what) = same_frames(&walk, &replay.walk) {
+        panic!("the replay is not the recording: {what}");
+    }
+    let (va, vb) = (rules(&walk), rules(&replay.walk));
+    assert_eq!(va.len(), vb.len(), "the rule count");
+    for (a, b) in va.iter().zip(&vb) {
+        assert_eq!(a.rule, b.rule);
+        if !MEASURED_RULES.contains(&a.rule) {
+            assert_eq!(
+                a.pass, b.pass,
+                "rule {}: {} against {} ({} / {})",
+                a.rule, a.pass, b.pass, a.value, b.value
+            );
+        }
+    }
+
+    // The window's own drain: the keymap's intent produces the dump
+    // task (the write path is proven above), and the toast says where
+    // the dump went.
+    walk.app.flight_dir = Some(out.path().to_path_buf());
+    let _task = walk
+        .app
+        .update(super::Message::Intent(loquax::ui::intent::Intent::Map(
+            MapCmd::FlightSave,
+        )));
+    let _ = walk
+        .app
+        .update(super::Message::FlightSaved(Ok("somewhere".into())));
+    assert_eq!(
+        walk.app.seen.notice.as_deref(),
+        Some("Flight saved: somewhere")
+    );
+}
+
+/// The whole loop's positive control (order 1990): a stall injected
+/// into the draw under a test switch trips the automatic trigger, the
+/// dump is written, and the dump played with the same switch shows the
+/// same stall in its measured draw times.
+#[test]
+fn an_injected_stall_trips_the_dump_and_replays() {
+    use super::flight;
+
+    flight::set_draw_stall_ms(Some(400));
+    // The host's clock, as the window runs on it: the stall must show
+    // as real waiting between an input and its frame.
+    let mut walk = Walk::new("flight-stall", 0, 0, 12, Inject::None);
+    walk.drag(6.0, 0.0, 6);
+    let reason = walk
+        .app
+        .flight
+        .as_mut()
+        .and_then(|f| f.due())
+        .expect("the stall tripped an automatic dump");
+    assert!(
+        reason == "input_wait" || reason == "frame_gap",
+        "an automatic reason, not {reason}"
+    );
+    let dump = walk.app.flight_take(reason).expect("the dump gathers");
+    let out = tempfile::tempdir().expect("a directory");
+    let dir = flight::write(&dump, out.path(), 1_764_000_001, 0).expect("written");
+    let text = std::fs::read_to_string(dir.join("session.uxt")).expect("the way");
+    let way = parse_way("flight-stall", &text).expect("the dump parses");
+    let store = walk.maps.dir().expect("the maps directory").to_path_buf();
+    let replay = play(&way, Some(&store), None).expect("the replay");
+    let slowest = replay
+        .walk
+        .frames
+        .iter()
+        .filter_map(|f| f.draw_ms)
+        .fold(0.0f64, f64::max);
+    flight::set_draw_stall_ms(None);
+    assert!(
+        slowest >= 400.0,
+        "the replay does not show the stall: slowest draw {slowest} ms"
+    );
 }

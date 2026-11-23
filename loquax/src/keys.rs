@@ -186,6 +186,10 @@ pub enum MapCmd {
     /// The time zone view on or off (1684): the zones' borders and each
     /// one's clock over the map.
     TimeZones,
+    /// "That was bad" (1990): the flight recorder saves the map's last
+    /// minute. Only the window records yet; elsewhere the key does
+    /// nothing.
+    FlightSave,
 }
 
 const fn key(code: KeyCode, mods: Mods, action: Action, panes: Panes) -> Chord<Action> {
@@ -774,6 +778,14 @@ pub const ROWS: &[Row<Action>] = {
             MAP_GROUP,
             &[&[key(Char('g'), Mods::Plain, Map(MapCmd::GlyphTest), MAP)]],
         ),
+        // 1990: "that was bad" — the flight recorder saves the map's
+        // last minute for replay. F9 because no frontend used it.
+        Row::new(
+            "that was bad: save the map's last minute (flight recorder)",
+            MAP_GROUP,
+            &[&[key(F(9), Mods::Any, Map(MapCmd::FlightSave), MAP)]],
+        )
+        .note("a dump holds the places looked at and the map store's listing, and stays in the state directory"),
         Row::new(
             "every pin in view again",
             MAP_GROUP,

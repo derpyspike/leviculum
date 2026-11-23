@@ -33,7 +33,7 @@ the two telemetry fields into positions (`telemetry::read`,
 `loquax/src/telemetry.rs:198`; a group's copy books its position under
 the writer, not the group, only where the signature was verified and a
 group the reader joined itself lists that writer at the copy's epoch,
-`copy_writer`, `loquax/src/ui.rs:7102` — a named writer the rule does
+`copy_writer`, `loquax/src/ui.rs:7106` — a named writer the rule does
 not credit makes the reading nobody's (Lew 2026-11-13,
 [the expedition map](loquax-expedition-map.md); the chat draws a copy's
 writer by the same rule, `groups::copy_writer`, 1696, 1702, 1728); a collector's

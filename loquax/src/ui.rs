@@ -5103,6 +5103,10 @@ fn map_key<B: InputBuffer>(model: &mut UiModel<B>, cmd: keys::MapCmd) -> Vec<UiE
             let word = model.track_window.word();
             model.toast(ToastKind::Info, format!("tracks: {word}"));
         }
+        // The flight recorder (1990) records only in the window so far;
+        // the terminal's recorder is a later order, and until it lands
+        // the key does nothing here.
+        MapCmd::FlightSave => {}
     }
     Vec::new()
 }

@@ -48,7 +48,7 @@ autoload off
 | `window <w>x<h>` | the map pane in physical pixels, at any `scale`; each side 1 to 8192 |
 | `scale <f>` | screen pixels a logical one, 0.25 to 8 (optional, default 1) |
 | `view <lat> <lon> z<milli> [rot <deg>]` | the start view: centre in degrees, zoom in thousandths of a step; `rot` is reserved for the globe's turn and must be 0 until a view carries one |
-| `store <name>` | the store by NAME, never a path: `fresh` (empty over the two-area archive), `patchwork-<n>` (n overlapping mixed-span cuts), `ladder-<n>` (n wide cuts of the tiered archive), n from 1 to 64 |
+| `store <name>` | the store by NAME, never a path: `fresh` (empty over the two-area archive), `patchwork-<n>` (n overlapping mixed-span cuts), `ladder-<n>` (n wide cuts of the tiered archive), n from 1 to 64; `outside` — the lived store of a flight dump (stage 0b), which only plays with `--store` |
 | `source local` \| `source throttle <kB/s> <latency_ms>` | the range server at full speed, or throttled |
 | `theme light\|dark` | optional, default light |
 | `autoload on\|off` | optional, default on |
@@ -173,5 +173,51 @@ LOQUAX_UX_WALK_DUMP="<set>:<file>" cargo test --release -p loquax \
 ```
 
 A walk whose ground the format cannot say (no named store, a cache cap,
-prefilled regions) is refused rather than dumped. This is also what the
-flight recorder (the next order) writes.
+prefilled regions) is refused rather than dumped.
+
+## The flight recorder
+
+Stage 0b (order 1990): while the window's map pane is shown, the window
+keeps the last 60 seconds in memory — every input as the way format's
+records, per presented frame the view shown and its draw time, the
+loader's `MAPLOAD` lines, and since the ring's start the window size,
+scale, theme and start view — so the ring is a complete way. Memory is
+bounded (`loquax/src/gui/flight.rs`, `MEMORY_BOUND`, tested), and a
+frame's note is a push on a bounded ring (measured in
+`a_frame_note_is_cheap`), so the recorder does not show in `frame_p95`.
+
+**Triggers.** `F9` on the map ("that was bad") saves the last minute and
+a toast names the dump's path. Automatically, each at most once per
+30 s: an input that waited longer than 250 ms for its frame, and a gap
+between presented frames longer than 500 ms while the pointer moves
+with a frame outstanding. Every dump says
+`FLIGHT_SAVED reason=<key|input_wait|frame_gap> dir=<path>` at INFO.
+The watchdog of order 1983 joins by calling `Flight::trip` with its own
+reason word when it lands.
+
+**The dump.** `<state dir>/flight/<utc-stamp>/` holds `session.uxt`
+(the ring as a way, the frames and loader lines as `#` comments),
+`store.tsv` (the map directory's listing: name, size, mtime, each
+region's bounds and zooms — never file contents), `log.txt` (the last
+500 lines the app logged) and three pictures: the frame at the trigger,
+one second before, and the last rest frame. Old dumps are pruned to the
+newest 20.
+
+**Replay.** A dump's way says `store outside`, so it plays only against
+the dumped ground:
+
+```sh
+just ux-walk --play <dump>/session.uxt --store <maps dir>
+```
+
+**Privacy.** A dump holds the places looked at and the map store's
+listing; it stays in the state directory and nothing leaves the
+machine. The help overlay's `F9` row says the same.
+
+**The terminal and the phone** do not record yet. The terminal would
+hook the same `MapCmd` dispatch (`loquax/src/ui.rs`) and note frames
+where `screenmap` draws; its keymap row already resolves `F9`, today a
+no-op. The phone's inputs arrive in Java (`MapView.java`): recording
+there means forwarding each gesture through the JNI boundary into a
+ring beside the facade's `render()`, with the dump in the app's files
+directory — the way records themselves are the same.
