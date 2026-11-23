@@ -106,6 +106,10 @@ pub enum Command {
         source: [u8; 16],
         packed: Vec<u8>,
     },
+    /// The send that asked [`Command::Resolve`] for `destination` has ended
+    /// without an answer. When it was the last one asking, the engine stops
+    /// asking the mesh.
+    EndResolve { destination: [u8; 16] },
     /// The senders of the messages the store keeps unverified, read at
     /// start instead of the messages themselves. The engine answers
     /// [`OutboxEvent::KeptReadable`] for every sender whose key it knows,
