@@ -3020,11 +3020,28 @@ render-walk *ARGS:
 load-walk *ARGS:
     python3 -I scripts/load-walk.py {{ARGS}}
 
+# Stage 0a (1989): a way is a file, and the walk plays it. A way is one
+# recorded or scripted user session as a `.uxt` text file (format:
+# docs/src/developer/ux-walk.md; committed ways: loquax/tests/ways/).
+# `--play WAY [--store DIR] [--out DIR]` plays it on the window's real
+# path and writes frames.tsv, inputs.tsv, the rest pictures, every
+# presented frame small (the film strip's food) and the verdict rows,
+# judged against the known-failures ratchet (1994). `--selftest` runs
+# the format's controls: a malformed way refused with its line number,
+# a way played twice gives the same walk, a shifted input time fails
+# the equivalence. The load walk's quick and full sets play the
+# committed ways (patchwork, settle-ladder), so they run there too.
+# Parser, player, recorder: loquax/tests/support/ux_way.rs. A measuring
+# tool, never in `guards`.
+[doc('Play a way (.uxt) on the window real path and judge it (1989)')]
+ux-walk *ARGS:
+    python3 -I scripts/ux-walk.py {{ARGS}}
+
 # Order 1994: the walks' known-failures ratchet. The render walk failed 1145
 # verdicts at 4fa1fe818, all older than any pass, so a new one was invisible.
 # scripts/walk-known-failures.tsv lists the known ones (walk and set, rule,
 # picture or session, first seen, the issue or order that owns the repair);
-# `render-walk`, `load-walk` and (once it exists) `ux-walk` count a listed
+# `render-walk`, `load-walk` and `ux-walk` count a listed
 # failure and fail on a new one, on a listed one that passes (the list only
 # shrinks) and on a listed one no longer walked. This selftest is the
 # positive and negative controls over synthetic rows (a new failure fails, a
@@ -3040,8 +3057,9 @@ walk-ratchet-selftest:
 # failed on framed red with the rule's line, and with a second run the two
 # strips above each other over a difference strip that marks a move or a
 # change. Thinned to one screen (failures, inputs and their neighbours kept,
-# the rest sampled). Until stage 0a writes a way's frames.tsv, `--load-walk
-# OUT --session NAME` reads the load walk's pause pictures and trace. Needs
+# the rest sampled). Stage 0a (1989) writes a way's frames.tsv (`just
+# ux-walk --play`); until the film reads it, `--load-walk OUT --session
+# NAME` reads the load walk's pause pictures and trace. Needs
 # Pillow (python3-pil). A looking tool, never in `guards`.
 [doc('Draw a way as a film strip, before and after with a diff (1994)')]
 ux-film *ARGS:

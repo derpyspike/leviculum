@@ -57,6 +57,11 @@ mod select;
 #[cfg(test)]
 mod smooth;
 pub mod trace;
+/// Stage 0a (1989): a way is a file — the `.uxt` format, its player on
+/// the load walk's path, and the recorder that dumps a session.
+#[cfg(test)]
+#[path = "../tests/support/ux_way.rs"]
+mod ux_way;
 pub mod viewer;
 
 use std::process::ExitCode;

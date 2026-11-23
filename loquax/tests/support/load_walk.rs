@@ -93,16 +93,17 @@ use leviculum_map::mercator::{project, LatLon, World};
 use leviculum_map::region::Bounds;
 use leviculum_map::viewport::{ExactView, MILLI};
 use leviculum_mapcut::serve::Serve;
+use loquax::keys::MapCmd;
 use loquax::mapload::{
     Held, LoadState, Loader, Rank, Source, Step, Watch, MAX_AWAY, SCREEN_RETRY_MAX_MS,
 };
 use loquax::picture::Maps;
 use loquax::ui::map::MapWant;
 use loquax::ui::maploading::{milli_of, Kind, Loads, STALL_MS as TREAT_STALL_MS};
-use loquax::ui::strings::Lang;
 use loquax::ui::viewload::{gaps, uncovered, GAP_SHARE, MIN_ZOOM};
 
 use super::first_tile;
+use super::ux_way::WayHead;
 use super::{draw, prefetch, App, Frames, Job, Message, Order, Pointer, Screen, Want};
 
 /// The window's map pane the walk drives, in pixels.
@@ -166,6 +167,10 @@ pub const SETTLE_STEPS: u32 = 20;
 struct Ground {
     /// The view's middle and zoom.
     at: World,
+    /// The middle in degrees, for the way's header (stage 0a): the file
+    /// carries degrees, and reprojecting them must give [`Self::at`]
+    /// exactly, so the degrees travel beside the projection.
+    deg: (f64, f64),
     zoom: u8,
     /// The autoload cache's cap.
     cache_bytes: u64,
@@ -174,6 +179,9 @@ struct Ground {
     /// The pane, [`WALK_SIZE`] but for the patchwork session (order
     /// 1943), whose desktop pane puts zoom 10 in the blend window.
     size: (u32, u32),
+    /// A maps directory to use in place of the walk's own temporary one
+    /// (stage 0a): a lived-in store a way plays over.
+    maps: Option<PathBuf>,
 }
 
 /// A desert place of the height sessions (1868): its name and the
@@ -203,13 +211,19 @@ impl Desert {
         leviculum_mapcut::heights::block_bounds(dir.block_zoom(), x, y)
     }
 
-    /// The place, the block's middle.
-    pub fn at(&self) -> World {
+    /// The place in degrees, the block's middle.
+    pub fn at_deg(&self) -> (f64, f64) {
         let b = self.block();
-        project(LatLon::from_degrees(
+        (
             (f64::from(b.south) + f64::from(b.north)) / 2e7,
             (f64::from(b.west) + f64::from(b.east)) / 2e7,
-        ))
+        )
+    }
+
+    /// The place, the block's middle.
+    pub fn at(&self) -> World {
+        let (lat, lon) = self.at_deg();
+        project(LatLon::from_degrees(lat, lon))
     }
 
     /// The archive's box: the place and 0.2 degrees east and west, 0.12
@@ -271,6 +285,12 @@ pub struct FrameRec {
     pub idle_phase_draw: bool,
     /// Pixels of the drawn frame the loads' treatment changed.
     pub treated_px: u64,
+    /// What the drawn frame drew (stage 0a, `frames.tsv`): tiles
+    /// rendered, memo rides (at rest and blitted moving), and whole
+    /// curved draws, each this frame's own.
+    pub tiles: u64,
+    pub memo: u64,
+    pub whole: u64,
 }
 
 /// A loader event on the walk's clock.
@@ -391,6 +411,63 @@ pub struct Verdict {
     pub zoom: String,
 }
 
+/// The film strip's state (stage 0a): every presented frame written as
+/// a small numbered image (`f00000.png` on) under `dir`, for the film
+/// strip a later order builds, until [`STRIP_CAP_BYTES`].
+pub struct Strip {
+    pub dir: PathBuf,
+    /// Presented frames seen, the next image's number.
+    pub seen: u64,
+    /// Images written: past the cap, fewer than seen.
+    pub files: u64,
+    pub bytes: u64,
+    pub capped: bool,
+}
+
+impl Strip {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            seen: 0,
+            files: 0,
+            bytes: 0,
+            capped: false,
+        }
+    }
+}
+
+/// A strip frame's largest width, pixels: a 1800 px pane lands at 257.
+pub const STRIP_WIDTH: u32 = 280;
+/// The strip stops writing past this many bytes a way. Measured on the
+/// patchwork way (1800x1320 pane, 41 presented frames in 13 s): 93 kB,
+/// about 0.8 MB a minute of session, so the cap holds over an hour; a
+/// motion-heavy way at 60 presented frames a second costs about 8 MB a
+/// minute and still fits a release's long sessions.
+pub const STRIP_CAP_BYTES: u64 = 64 << 20;
+
+/// `rgba` of `w` x `h` averaged down to at most [`STRIP_WIDTH`] across.
+fn shrink(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let k = w.div_ceil(STRIP_WIDTH).max(1);
+    let (sw, sh) = ((w / k).max(1), (h / k).max(1));
+    let mut out = Vec::with_capacity((sw * sh * 4) as usize);
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let mut sum = [0u64; 4];
+            for y in sy * k..(sy + 1) * k {
+                for x in sx * k..(sx + 1) * k {
+                    let i = ((y * w + x) * 4) as usize;
+                    for (c, s) in sum.iter_mut().enumerate() {
+                        *s += u64::from(rgba[i + c]);
+                    }
+                }
+            }
+            let n = u64::from(k * k);
+            out.extend(sum.iter().map(|s| (s / n) as u8));
+        }
+    }
+    (out, sw, sh)
+}
+
 pub struct Walk {
     pub serve: Serve,
     _dir: tempfile::TempDir,
@@ -466,11 +543,27 @@ pub struct Walk {
     /// Keep every n-th drag step's frame as a picture named after the
     /// prefix ([`Walk::shoot`]).
     pub shoot_every: Option<(u32, String)>,
-    /// The settle draws of [`settle_ladder`]: zoom and milliseconds.
+    /// The settle draws ([`Walk::settle_measure`]): zoom and
+    /// milliseconds.
     pub settles: Vec<(u8, u64)>,
     /// Whole curved frames drawn while a finger dragged: a moving frame
     /// rides the memo instead (order 1943).
     pub drag_curved_drawn: u64,
+    /// The way's tape (stage 0a): every input applied, with its time on
+    /// the walk's clock. [`Walk::way`] writes it out.
+    pub tape: Vec<(u64, String)>,
+    /// The player's scheduled time for the record it applies now: the
+    /// tape keeps the way's own times, not the step grid's jitter, so a
+    /// way played twice tapes identically.
+    pub(super) tape_clock: Option<u64>,
+    /// The way header this walk would dump ([`Walk::way`]).
+    pub head: WayHead,
+    /// Every presented frame written small ([`Strip`]), when playing
+    /// with an output directory.
+    pub strip: Option<Strip>,
+    /// The curved count at the last press: [`Walk::release`] books the
+    /// whole curved draws of the drag between them.
+    press_curved: u64,
 }
 
 impl Walk {
@@ -497,10 +590,12 @@ impl Walk {
         let at = project(LatLon::from_degrees(AREA_A.0, AREA_A.1));
         let ground = Ground {
             at,
+            deg: AREA_A,
             zoom,
             cache_bytes,
             prefill,
             size: WALK_SIZE,
+            maps: None,
         };
         Self::over(serve, name, rate, latency_ms, ground, inject)
     }
@@ -524,10 +619,12 @@ impl Walk {
         .expect("serve");
         let ground = Ground {
             at: place.at(),
+            deg: place.at_deg(),
             zoom,
             cache_bytes: 1 << 30,
             prefill: 0,
             size: WALK_SIZE,
+            maps: None,
         };
         let tag = if rate == 0 { "" } else { "-slow" };
         let name = format!("desert-{}{tag}", place.name);
@@ -564,13 +661,15 @@ impl Walk {
     ) -> Self {
         let Ground {
             at,
+            deg,
             zoom,
             cache_bytes,
             prefill,
             size,
+            maps,
         } = ground;
         let dir = tempfile::tempdir().expect("home");
-        let path = dir.path().join("maps");
+        let path = maps.unwrap_or_else(|| dir.path().join("maps"));
         std::fs::create_dir_all(&path).expect("maps");
         let url = serve.url("w.pmtiles");
         if prefill > 0 {
@@ -639,11 +738,38 @@ impl Walk {
             settles: Vec::new(),
             step_us: Vec::new(),
             shoot_every: None,
+            tape: Vec::new(),
+            tape_clock: None,
+            head: WayHead {
+                store: "fresh".into(),
+                rate,
+                latency_ms,
+                deg,
+                zoom_milli: u32::from(zoom) * MILLI,
+                size,
+                scale: 1.0,
+                dark: false,
+                autoload: true,
+            },
+            strip: None,
+            press_curved: 0,
         }
     }
 
     pub fn now_ms(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The walk's clock starts now (stage 0a): a builder that cuts a
+    /// store calls this once the store stands, so a way's times count
+    /// from the session's start, not from however long the cut took on
+    /// this host. Only safe before the first step.
+    pub fn rebase_clock(&mut self) {
+        assert!(
+            self.frames.is_empty() && self.tape.is_empty(),
+            "the clock only rebases before the session starts"
+        );
+        self.start = Instant::now();
     }
 
     fn view_now(&self) -> leviculum_map::viewport::Viewport {
@@ -688,6 +814,7 @@ impl Walk {
         let mut treat = None;
         let mut idle_phase_draw = false;
         let mut treated_px = 0;
+        let (mut tiles, mut memo, mut whole) = (0, 0, 0);
         let job = match (self.inject, self.app.next_job()) {
             // The positive control (1812): once a pause filled, a frame is
             // asked for the stripes' next step though nothing loads, as a
@@ -709,7 +836,22 @@ impl Walk {
                         .iter()
                         .any(|p| matches!(p.kind, Kind::Loading { .. }))
                 });
+                let s0 = self.tile_stats_now();
                 let shown = draw(&self.app.frames, *order);
+                // What the frame drew (stage 0a): the cache's counters
+                // across this one draw.
+                let s1 = self.tile_stats_now();
+                tiles = s1.rendered - s0.rendered;
+                memo = (s1.curved_memo + s1.curved_blit) - (s0.curved_memo + s0.curved_blit);
+                whole = s1.curved_drawn - s0.curved_drawn;
+                if self.strip.is_some() {
+                    // The screen as the window presents this frame over
+                    // the view now: a glide's frame is scaled, so the
+                    // strip takes the presented pixels, not the crop.
+                    let (crop, _) = present(&shown, &self.app);
+                    let (w, h) = self.app.view.size();
+                    self.strip_write(&crop, w, h);
+                }
                 // 1812: a frame drawn only for the stripes' next step must
                 // show stripes that move.
                 let phase_only = before.is_some_and(|b| {
@@ -948,6 +1090,9 @@ impl Walk {
             treat,
             idle_phase_draw,
             treated_px,
+            tiles,
+            memo,
+            whole,
         });
         // A drag, wheel or settle step, drawing included (order 1943 and
         // its audit): input never waits on drawing, so the longest such
@@ -1001,18 +1146,42 @@ impl Walk {
         }
     }
 
+    /// The tape's next line (stage 0a): the input applied now, at the
+    /// player's scheduled time when one is set, else the walk's clock.
+    fn tape_line(&mut self, line: String) {
+        let t = self.tape_clock.unwrap_or_else(|| self.now_ms());
+        self.tape.push((t, line));
+    }
+
     /// One wheel notch of `milli` thousandths of a step at the middle,
     /// then the glide's frames.
     pub fn wheel(&mut self, milli: i32, settle_frames: u32) {
-        self.last_input_ms = self.now_ms();
         let (w, h) = self.app.view.size();
-        self.app.apply(Message::Pointer(Pointer::Wheel(
-            Point::new(w as f32 / 2.0, h as f32 / 2.0),
-            milli,
-        )));
+        self.wheel_input(milli, w as f32 / 2.0, h as f32 / 2.0);
+        self.run(settle_frames);
+        self.wheeling = false;
+    }
+
+    /// The wheel's notch alone (stage 0a, the `wheel` record): `milli`
+    /// thousandths of a step at `(x, y)`. The glide's frames are the
+    /// steps that follow; the player ends them with [`Walk::end_wheel`]
+    /// once [`Walk::wheel_rested`] says the rest timer fired.
+    pub fn wheel_input(&mut self, milli: i32, x: f32, y: f32) {
+        self.tape_line(format!("wheel {milli} {x} {y}"));
+        self.last_input_ms = self.now_ms();
+        self.app
+            .apply(Message::Pointer(Pointer::Wheel(Point::new(x, y), milli)));
         self.last_wheel = Some(Instant::now());
         self.wheeling = true;
-        self.run(settle_frames);
+    }
+
+    /// The wheel's rest timer has fired: the glide's steps are over.
+    pub fn wheel_rested(&self) -> bool {
+        self.last_wheel.is_none()
+    }
+
+    /// The glide's steps no longer count as wheel steps.
+    pub fn end_wheel(&mut self) {
         self.wheeling = false;
     }
 
@@ -1021,6 +1190,33 @@ impl Walk {
         self.wheeling = true;
         self.run(frames);
         self.wheeling = false;
+    }
+
+    /// The presented frame's pixels written small (stage 0a): the
+    /// strip's next numbered image, until the byte cap.
+    fn strip_write(&mut self, crop: &[u8], w: u32, h: u32) {
+        let Some(strip) = &mut self.strip else {
+            return;
+        };
+        let n = strip.seen;
+        strip.seen += 1;
+        if strip.capped {
+            return;
+        }
+        let (small, sw, sh) = shrink(crop, w, h);
+        let mut png = Vec::new();
+        let mut e = png::Encoder::new(&mut png, sw, sh);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        let mut writer = e.write_header().expect("header");
+        writer.write_image_data(&small).expect("data");
+        writer.finish().expect("finish");
+        strip.bytes += png.len() as u64;
+        std::fs::write(strip.dir.join(format!("f{n:05}.png")), png).expect("the strip frame");
+        strip.files += 1;
+        if strip.bytes > STRIP_CAP_BYTES {
+            strip.capped = true;
+        }
     }
 
     /// The screen's pixels of the frame shown now, kept as `label`
@@ -1032,20 +1228,35 @@ impl Walk {
         }
     }
 
-    /// A drag by `dx, dy` a frame for `frames` frames, pointer held.
-    pub fn drag(&mut self, dx: f32, dy: f32, frames: u32) {
+    /// A pointer press at `(x, y)` (stage 0a, the `press` record): a
+    /// drag begins, and its whole curved draws are booked from here
+    /// ([`Walk::release`]).
+    pub fn press(&mut self, x: f32, y: f32) {
+        self.tape_line(format!("press {x} {y}"));
         self.dragging = true;
-        let curved = self.curved_drawn_now();
-        let (w, h) = self.app.view.size();
-        let (mut x, mut y) = (w as f32 / 2.0, h as f32 / 2.0);
+        self.press_curved = self.curved_drawn_now();
+        self.last_input_ms = self.now_ms();
         self.app
             .apply(Message::Pointer(Pointer::Down(Point::new(x, y))));
+    }
+
+    /// The pointer moved to `(x, y)` while pressed (the `move` record).
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        self.tape_line(format!("move {x} {y}"));
+        self.last_input_ms = self.now_ms();
+        self.app
+            .apply(Message::Pointer(Pointer::Move(Point::new(x, y))));
+    }
+
+    /// A drag by `dx, dy` a frame for `frames` frames, pointer held.
+    pub fn drag(&mut self, dx: f32, dy: f32, frames: u32) {
+        let (w, h) = self.app.view.size();
+        let (mut x, mut y) = (w as f32 / 2.0, h as f32 / 2.0);
+        self.press(x, y);
         for k in 0..frames {
-            self.last_input_ms = self.now_ms();
             x += dx;
             y += dy;
-            self.app
-                .apply(Message::Pointer(Pointer::Move(Point::new(x, y))));
+            self.pointer_move(x, y);
             self.step();
             if let Some((n, prefix)) = self.shoot_every.clone() {
                 if k % n.max(1) == 0 {
@@ -1055,16 +1266,12 @@ impl Walk {
             // The pointer stays inside the pane: lift and press again.
             let out = x < 10.0 || y < 10.0 || x > w as f32 - 10.0 || y > h as f32 - 10.0;
             if out && k + 1 < frames {
-                self.app.apply(Message::Pointer(Pointer::Up));
+                self.release();
                 (x, y) = (w as f32 / 2.0, h as f32 / 2.0);
-                self.app
-                    .apply(Message::Pointer(Pointer::Down(Point::new(x, y))));
+                self.press(x, y);
             }
         }
-        self.app.apply(Message::Pointer(Pointer::Up));
-        self.drag_curved_drawn += self.curved_drawn_now().saturating_sub(curved);
-        self.dragging = false;
-        self.settle_left = SETTLE_STEPS;
+        self.release();
     }
 
     /// [`Walk::drag`] without the release (1982): the pointer stops
@@ -1073,21 +1280,17 @@ impl Walk {
     /// frame, with the input fully drawn, before the mouse lets go.
     /// The caller releases with [`Walk::release`].
     pub fn drag_held(&mut self, dx: f32, dy: f32, frames: u32, hold: u32) {
-        self.dragging = true;
         let (w, h) = self.app.view.size();
         let (mut x, mut y) = (w as f32 / 2.0, h as f32 / 2.0);
-        self.app
-            .apply(Message::Pointer(Pointer::Down(Point::new(x, y))));
+        self.press(x, y);
         for _ in 0..frames {
-            self.last_input_ms = self.now_ms();
             x += dx;
             y += dy;
             assert!(
                 x >= 10.0 && y >= 10.0 && x <= w as f32 - 10.0 && y <= h as f32 - 10.0,
                 "a held drag stays inside the pane"
             );
-            self.app
-                .apply(Message::Pointer(Pointer::Move(Point::new(x, y))));
+            self.pointer_move(x, y);
             self.step();
         }
         for _ in 0..hold {
@@ -1096,32 +1299,126 @@ impl Walk {
         self.dragging = false;
     }
 
-    /// The pointer of a [`Walk::drag_held`] let go where it is (1982);
-    /// the steps after it are the settle, as after a drag.
+    /// The pointer let go where it is (the `release` record): a drag's
+    /// end, or after a [`Walk::drag_held`] (1982); the steps after it
+    /// are the settle.
     pub fn release(&mut self) {
+        self.tape_line("release".into());
         self.app.apply(Message::Pointer(Pointer::Up));
+        self.drag_curved_drawn += self.curved_drawn_now().saturating_sub(self.press_curved);
+        self.press_curved = self.curved_drawn_now();
+        self.dragging = false;
         self.settle_left = SETTLE_STEPS;
     }
 
-    /// Whole curved frames the tile cache has drawn so far (1943).
-    fn curved_drawn_now(&self) -> u64 {
+    /// The tile cache's counters now (stage 0a).
+    fn tile_stats_now(&self) -> loquax::tiles::Stats {
         let frames = self
             .app
             .frames
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        frames.tile_stats().curved_drawn
+        frames.tile_stats()
+    }
+
+    /// Whole curved frames the tile cache has drawn so far (1943).
+    fn curved_drawn_now(&self) -> u64 {
+        self.tile_stats_now().curved_drawn
     }
 
     /// The view jumped to `(lat, lon)` at `zoom`, as "show where I am"
-    /// moves it.
+    /// moves it (the `jump` record).
     pub fn jump(&mut self, to: (f64, f64), zoom: u8) {
+        self.tape_line(format!("jump {} {} {zoom}", to.0, to.1));
         self.last_input_ms = self.now_ms();
         self.app.settle();
         let at = project(LatLon::from_degrees(to.0, to.1));
         let (w, h) = self.app.view.size();
         self.app.view = ExactView::new(at, u32::from(zoom) * MILLI, w, h);
         self.app.hold();
+    }
+
+    /// The map's pane resized (the `resize` record).
+    pub fn resize(&mut self, w: u32, h: u32) {
+        self.tape_line(format!("resize {w}x{h}"));
+        self.last_input_ms = self.now_ms();
+        self.head.size = (w, h);
+        self.app
+            .apply(Message::MapSize(iced::Size::new(w as f32, h as f32)));
+    }
+
+    /// A named key of the map's keymap (the `key` record): the same
+    /// command the window's key would raise.
+    pub fn key(&mut self, name: &str) -> Result<(), String> {
+        let cmd = match name {
+            "zoom-in" => MapCmd::ZoomIn,
+            "zoom-out" => MapCmd::ZoomOut,
+            "left" => MapCmd::Pan(-1, 0),
+            "right" => MapCmd::Pan(1, 0),
+            "up" => MapCmd::Pan(0, -1),
+            "down" => MapCmd::Pan(0, 1),
+            "fit" => MapCmd::Fit,
+            other => return Err(format!("no key named {other}")),
+        };
+        self.tape_line(format!("key {name}"));
+        self.last_input_ms = self.now_ms();
+        self.app.map_cmd(cmd);
+        Ok(())
+    }
+
+    /// The link breaks now (the `net down` record): the source stops
+    /// mid-answer and refuses from here.
+    pub fn net_down(&mut self) {
+        self.tape_line("net down".into());
+        self.serve.drop_at(Some(self.serve.sent()));
+    }
+
+    /// The link is back (the `net up` record): every injected fault
+    /// ends, and the recovery clock starts ([`Walk::fault_cleared`]).
+    pub fn net_up(&mut self) {
+        self.tape_line("net up".into());
+        self.serve.drop_at(None);
+        self.serve.fail(false);
+        self.serve.release();
+        self.fault_cleared();
+    }
+
+    /// An injected source fault (the `source fault` record): `503`, or
+    /// `stall` after `bytes` more bytes.
+    pub fn source_fault(&mut self, kind: &str, bytes: u64) -> Result<(), String> {
+        match kind {
+            "503" => {
+                self.tape_line("source fault 503".into());
+                self.serve.fail(true);
+            }
+            "stall" => {
+                self.tape_line(format!("source fault stall {bytes}"));
+                self.serve.hold_at(self.serve.sent() + bytes);
+            }
+            other => return Err(format!("no source fault named {other}")),
+        }
+        Ok(())
+    }
+
+    /// Hands off until the view fills after a fault ended (the
+    /// `recover` record): [`Walk::await_recovery`], taped.
+    pub fn recover(&mut self) {
+        self.tape_line("recover".into());
+        self.await_recovery();
+    }
+
+    /// The settle measurement (stage 0a, the `settle` record): the
+    /// longest of the next `steps` steps — the draw at rest, inside the
+    /// step as the window's worker draws — kept in [`Walk::settles`] as
+    /// zoom `zoom`'s settle for `settle_draw_in_bound`.
+    pub fn settle_measure(&mut self, zoom: u8, steps: u32) {
+        self.tape_line(format!("settle {zoom} {steps}"));
+        let mut longest = 0u64;
+        for _ in 0..steps {
+            self.step();
+            longest = longest.max(self.last_step_ms);
+        }
+        self.settles.push((zoom, longest));
     }
 
     /// At rest until the view is filled at its zoom and the frame owes
@@ -1136,6 +1433,11 @@ impl Walk {
     /// pause, which expects no fill. `expects` says the rule holds the
     /// rest to its bound (a reachable source).
     pub fn rest_bounded(&mut self, label: &str, bound_ms: u64, expects: bool) {
+        self.tape_line(format!(
+            "rest {} {bound_ms} {}",
+            label.replace(char::is_whitespace, "_"),
+            if expects { "fill" } else { "free" }
+        ));
         // Below the autoload's floor nothing is asked and nothing fills:
         // a short pause and its picture, no bound waited out.
         if self.app.view.tile_zoom() < MIN_ZOOM {
@@ -1498,14 +1800,135 @@ pub fn tiered_walk(
     let serve = Serve::start(vec![("w.pmtiles".into(), tiered(tiers))]).expect("serve");
     let ground = Ground {
         at: project(LatLon::from_degrees(at.0, at.1)),
+        deg: at,
         zoom,
         cache_bytes: 1 << 30,
         prefill: 0,
         size: WALK_SIZE,
+        maps: None,
     };
     let mut walk = Walk::over(serve, name, rate, latency_ms, ground, Inject::None);
     walk.area = area;
     walk
+}
+
+/// A named store recipe of the ways (stage 0a): the header's `store`
+/// names one of these, never a path.
+pub enum StoreRecipe {
+    /// An empty maps directory over the two-area archive.
+    Fresh,
+    /// `n` overlapping cuts with mixed zoom spans over [`WIDE_BOX`]
+    /// ([`cut_patchwork`]), as the patchwork sessions stand on.
+    Patchwork(usize),
+    /// `n` wide overlapping cuts over [`BIG_BOX`] of the tiered archive
+    /// ([`ladder_tiers`]), as the settle ladder stands on.
+    Ladder(usize),
+}
+
+/// Parse a store's name: `fresh`, `patchwork-<n>` or `ladder-<n>`.
+pub fn store_recipe(name: &str) -> Result<StoreRecipe, String> {
+    if name == "fresh" {
+        return Ok(StoreRecipe::Fresh);
+    }
+    if let Some(n) = name.strip_prefix("patchwork-") {
+        return match n.parse() {
+            Ok(n) => Ok(StoreRecipe::Patchwork(n)),
+            Err(_) => Err(format!("no store recipe named {name}")),
+        };
+    }
+    if let Some(n) = name.strip_prefix("ladder-") {
+        return match n.parse() {
+            Ok(n) => Ok(StoreRecipe::Ladder(n)),
+            Err(_) => Err(format!("no store recipe named {name}")),
+        };
+    }
+    Err(format!("no store recipe named {name}"))
+}
+
+/// The settle ladder's archive tiers: coarse over [`BIG_BOX`], street
+/// detail over [`WIDE_BOX`].
+pub fn ladder_tiers() -> [(Bounds, core::ops::RangeInclusive<u8>); 2] {
+    [(BIG_BOX, 7..=11), (WIDE_BOX, 12..=15)]
+}
+
+/// The walk a way's header asks for (stage 0a): the named store's
+/// archive and cuts, the start view, the source's throttle, the theme —
+/// built exactly as the coded sessions built theirs, so a dumped
+/// session plays as the same walk. `store_dir` plays the way over a
+/// lived-in store instead of cutting the named recipe.
+pub fn walk_for_way(
+    name: &str,
+    head: &WayHead,
+    store_dir: Option<&std::path::Path>,
+) -> Result<Walk, String> {
+    let recipe = store_recipe(&head.store)?;
+    let archive = match recipe {
+        StoreRecipe::Fresh | StoreRecipe::Patchwork(_) => wide_archive(),
+        StoreRecipe::Ladder(_) => tiered(&ladder_tiers()),
+    };
+    let serve =
+        Serve::start(vec![("w.pmtiles".into(), archive)]).map_err(|e| format!("serve: {e}"));
+    let serve = serve?;
+    let at = project(LatLon::from_degrees(head.deg.0, head.deg.1));
+    let whole = (head.zoom_milli / MILLI).min(u32::from(u8::MAX)) as u8;
+    let ground = Ground {
+        at,
+        deg: head.deg,
+        zoom: whole,
+        cache_bytes: 1 << 30,
+        prefill: 0,
+        size: head.size,
+        maps: store_dir.map(std::path::Path::to_path_buf),
+    };
+    let mut walk = Walk::over(
+        serve,
+        name,
+        head.rate,
+        head.latency_ms,
+        ground,
+        Inject::None,
+    );
+    walk.head = head.clone();
+    if !head.zoom_milli.is_multiple_of(MILLI) {
+        walk.app.view = ExactView::new(at, head.zoom_milli, head.size.0, head.size.1);
+        walk.app.hold();
+    }
+    if store_dir.is_none() {
+        let dir = walk.maps.dir().expect("the maps directory").to_path_buf();
+        match recipe {
+            StoreRecipe::Fresh => {}
+            StoreRecipe::Patchwork(n) => {
+                cut_patchwork(&dir, n);
+                walk.maps.changed();
+            }
+            StoreRecipe::Ladder(n) => {
+                cut_store(
+                    &dir,
+                    n,
+                    &tiered(&ladder_tiers()),
+                    &[(7, 11), (8, 12), (9, 13), (10, 15)],
+                    &BIG_BOX,
+                    3,
+                );
+                walk.maps.changed();
+            }
+        }
+    }
+    if !head.autoload {
+        let mut seen = walk.app.seen.clone();
+        seen.autoload = false;
+        walk.app.apply(Message::Seen(Box::new(seen)));
+    }
+    if (head.scale - 1.0).abs() > f32::EPSILON {
+        walk.app.apply(Message::Scale(head.scale));
+    }
+    if head.dark {
+        walk.app.system_dark = true;
+    }
+    // A way's times count from the session's start: the cut above cost
+    // whatever this host made of it, never the timeline.
+    walk.rebase_clock();
+    Ok(walk)
 }
 
 /// Install `copies` old autoloaded regions of a far corner of the
@@ -1751,7 +2174,7 @@ pub fn blank_share(rgba: &[u8]) -> f64 {
     f64::from(hits) / f64::from(total.max(1))
 }
 
-fn hash_of(bytes: &[u8]) -> u64 {
+pub(super) fn hash_of(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
@@ -3039,10 +3462,12 @@ fn a_real_morocco_cut_fills_the_view_at_every_zoom() {
     };
     let ground = Ground {
         at: project(LatLon::from_degrees(32.0, -6.0)),
+        deg: (32.0, -6.0),
         zoom: 6,
         cache_bytes: 1 << 30,
         prefill: 0,
         size: WALK_SIZE,
+        maps: None,
     };
     let mut walk = Walk::over(serve, "morocco-real", SLOW_RATE, 40, ground, Inject::None);
     walk.area = morocco;
@@ -3222,12 +3647,16 @@ fn patchwork_store_at(name: &str, count: usize, inject: Inject, size: (u32, u32)
     let at = project(LatLon::from_degrees(AREA_A.0, AREA_A.1));
     let ground = Ground {
         at,
+        deg: AREA_A,
         zoom: 10,
         cache_bytes: 1 << 30,
         prefill: 0,
         size,
+        maps: None,
     };
     let mut walk = Walk::over(serve, name, 0, 0, ground, inject);
+    walk.head.store = format!("patchwork-{count}");
+    walk.head.autoload = false;
     let dir = walk.maps.dir().expect("the maps directory").to_path_buf();
     cut_patchwork(&dir, count);
     walk.maps.changed();
@@ -3241,6 +3670,7 @@ fn patchwork_store_at(name: &str, count: usize, inject: Inject, size: (u32, u32)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_curved_memo(false);
     }
+    walk.rebase_clock();
     walk.rest_bounded("settled-z10", 1_500, false);
     walk
 }
@@ -3255,67 +3685,14 @@ fn patchwork_store_at(name: &str, count: usize, inject: Inject, size: (u32, u32)
 /// keeps about six times that for a shared, loaded test host.
 pub const SETTLE_DRAW_MS_PER_MP: f64 = 40.0;
 
-/// A settled view at each of z8, z9, z10 and z11 over a store of
-/// overlapping regions whose spans reach those zooms (audit of 1943):
-/// each zoom is visited once to warm the caches, then a view 64 px
-/// east at the same zoom rests, and its longest step — the draw at
-/// rest, inside the step as the window's worker draws — is kept in
-/// [`Walk::settles`] for `settle_draw_in_bound`.
-pub fn settle_ladder() -> Walk {
-    let tiers = [(BIG_BOX, 7..=11), (WIDE_BOX, 12..=15)];
-    let serve = Serve::start(vec![("w.pmtiles".into(), tiered(&tiers))]).expect("serve");
-    // The store's middle: its cuts lie about 12.0 to 13.6 E, 51.7 to
-    // 52.2 N.
-    let at = (51.95, 12.8);
-    let ground = Ground {
-        at: project(LatLon::from_degrees(at.0, at.1)),
-        zoom: 8,
-        cache_bytes: 1 << 30,
-        prefill: 0,
-        size: (1800, 1320),
-    };
-    let mut walk = Walk::over(serve, "settle-ladder", 0, 0, ground, Inject::None);
-    let dir = walk.maps.dir().expect("the maps directory").to_path_buf();
-    cut_store(
-        &dir,
-        16,
-        &tiered(&tiers),
-        &[(7, 11), (8, 12), (9, 13), (10, 15)],
-        &BIG_BOX,
-        3,
-    );
-    walk.maps.changed();
-    let mut seen = walk.app.seen.clone();
-    seen.autoload = false;
-    walk.app.apply(Message::Seen(Box::new(seen)));
-    for zoom in 8..=11u8 {
-        walk.jump(at, zoom);
-        walk.rest_bounded(&format!("warm-z{zoom}"), 3_000, false);
-    }
-    for zoom in 8..=11u8 {
-        // 64 px east at this zoom: a view no memo holds, over regions
-        // every cache has read.
-        let middle = project(LatLon::from_degrees(at.0, at.1));
-        let east = leviculum_map::mercator::unproject(World {
-            x: middle.x + (64u32 << (24 - u32::from(zoom))),
-            y: middle.y,
-        });
-        let to = (f64::from(east.lat_e7) / 1e7, f64::from(east.lon_e7) / 1e7);
-        walk.jump(to, zoom);
-        let mut longest = 0u64;
-        for _ in 0..60 {
-            walk.step();
-            longest = longest.max(walk.last_step_ms);
-        }
-        walk.settles.push((zoom, longest));
-        walk.rest_bounded(&format!("settled-z{zoom}"), 3_000, false);
-    }
+/// The patchwork session of the quick and full sets, played from its
+/// way (`loquax/tests/ways/patchwork.uxt`, stage 0a): the file is the
+/// one source; the curved assertion stays here because it is about
+/// what the session must exercise, not about what it judges.
+fn played_patchwork() -> Walk {
+    let walk = super::ux_way::play_committed("patchwork");
+    assert_curved(&walk, Inject::None);
     walk
-}
-
-/// The patchwork session of the quick and full sets.
-pub fn patchwork() -> Walk {
-    patchwork_sized("patchwork", 16, Inject::None)
 }
 
 /// A walk for 1982's release sequences deep in the blend window: the
@@ -3324,15 +3701,17 @@ pub fn patchwork() -> Walk {
 /// z10 up, cannot give), `count` overlapping cuts, the autoload off,
 /// on the desktop pane whose blend window is about z7.8 to z10.
 pub fn release_walk(name: &str, count: usize) -> Walk {
-    let tiers = [(BIG_BOX, 7..=11), (WIDE_BOX, 12..=15)];
+    let tiers = ladder_tiers();
     let serve = Serve::start(vec![("w.pmtiles".into(), tiered(&tiers))]).expect("serve");
     let at = RELEASE_AT;
     let ground = Ground {
         at: project(LatLon::from_degrees(at.0, at.1)),
+        deg: at,
         zoom: 9,
         cache_bytes: 1 << 30,
         prefill: 0,
         size: (1800, 1320),
+        maps: None,
     };
     let mut walk = Walk::over(serve, name, 0, 0, ground, Inject::None);
     let dir = walk.maps.dir().expect("the maps directory").to_path_buf();
@@ -3409,9 +3788,9 @@ pub fn run_set(set: &str) -> Vec<(Walk, Vec<Verdict>)> {
             walks.push(pan_slow_fast(0, 0));
             walks.push(desert_rest(&ERG_CHEBBI, 0, 0, Inject::None));
             walks.push(desert_rest(&BANI, 0, 0, Inject::None));
-            walks.push(patchwork());
+            walks.push(played_patchwork());
             walks.push(patchwork_loading());
-            walks.push(settle_ladder());
+            walks.push(super::ux_way::play_committed("settle-ladder"));
         }
         "full" => {
             walks.push(wheel_in_rested(0, 0, 4, 16, Inject::None));
@@ -3429,19 +3808,19 @@ pub fn run_set(set: &str) -> Vec<(Walk, Vec<Verdict>)> {
             walks.push(cache_at_cap(0, 0));
             walks.push(desert_rest(&ERG_CHEBBI, 0, 0, Inject::None));
             walks.push(desert_rest(&BANI, 0, 0, Inject::None));
-            walks.push(patchwork());
+            walks.push(played_patchwork());
             walks.push(patchwork_loading());
-            walks.push(settle_ladder());
+            walks.push(super::ux_way::play_committed("settle-ladder"));
         }
         // One session alone, for a look at it (1812).
         "patchwork" => {
-            walks.push(patchwork());
+            walks.push(played_patchwork());
         }
         "patchwork-loading" => {
             walks.push(patchwork_loading());
         }
         "settle-ladder" => {
-            walks.push(settle_ladder());
+            walks.push(super::ux_way::play_committed("settle-ladder"));
         }
         "wheel-slow" => {
             walks.push(wheel_in_rested(SLOW_RATE, 40, 12, 16, Inject::None));
@@ -3699,10 +4078,12 @@ impl Walk {
         let serve = Serve::start(vec![("w.pmtiles".into(), bytes.to_vec())]).expect("serve");
         let ground = Ground {
             at: project(LatLon::from_degrees(at.0, at.1)),
+            deg: at,
             zoom,
             cache_bytes: 1 << 30,
             prefill: 0,
             size: WALK_SIZE,
+            maps: None,
         };
         Self::over(serve, name, rate, 40, ground, Inject::None)
     }

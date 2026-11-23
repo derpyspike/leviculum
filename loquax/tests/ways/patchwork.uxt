@@ -1,0 +1,73 @@
+# The patchwork session (order 1943; a way since stage 0a, 1989): a
+# desktop pane over a store of many overlapping regions with mixed
+# spans, zoom 10 inside this pane's blend window, the autoload off. The
+# view reaches past the archive's box, so no fill is expected: the
+# session judges drawing - a drag at the curved zoom, the wheel steps
+# between z9 and z11, drags there - by input_never_waits and
+# input_rides_the_memo. Times count from after the store stands.
+uxt 1
+window 1800x1320
+scale 1
+view 52.4715 13.3 z10000
+store patchwork-16
+source local
+theme light
+autoload off
+
+0 rest settled-z10 1500 free
+1599 press 900 660
+1599 move 860 660
+1622 move 820 660
+1638 move 780 660
+1654 move 740 660
+1671 move 700 660
+1689 move 660 660
+1706 move 620 660
+1722 move 580 660
+1739 move 540 660
+1755 move 500 660
+1771 move 460 660
+1787 move 420 660
+1803 move 380 660
+1819 move 340 660
+1835 move 300 660
+1851 move 260 660
+1867 move 220 660
+1883 move 180 660
+1899 move 140 660
+1915 move 100 660
+1931 move 60 660
+1947 move 20 660
+1963 move -20 660
+1979 release
+1979 press 900 660
+1979 move 860 660
+1995 move 820 660
+2011 release
+2011 rest panned 1500 free
+3606 wheel 1000 900 660
+3835 rest z11 1500 free
+5431 press 900 660
+5431 move 860 670
+5447 move 820 680
+5463 move 780 690
+5479 move 740 700
+5495 move 700 710
+5511 move 660 720
+5528 move 620 730
+5544 move 580 740
+5560 move 540 750
+5576 move 500 760
+5592 move 460 770
+5608 move 420 780
+5624 move 380 790
+5640 move 340 800
+5656 move 300 810
+5672 move 260 820
+5688 move 220 830
+5704 move 180 840
+5721 move 140 850
+5737 move 100 860
+5753 release
+5753 wheel -2000 900 660
+5977 rest out-z9 1500 free
