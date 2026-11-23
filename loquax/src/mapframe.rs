@@ -576,13 +576,6 @@ impl Frames {
         self.tiles.set_awaiting(on);
     }
 
-    /// What [`set_awaiting`](Self::set_awaiting) last said: a test reads
-    /// whether the frontend's draw path told the tiles about its loads
-    /// (order 2008).
-    pub fn awaiting(&self) -> bool {
-        self.tiles.awaiting()
-    }
-
     /// One frame for `ask`.
     pub fn frame(&mut self, ask: &Ask<'_>) -> Shot {
         let mut rgba = Vec::new();
