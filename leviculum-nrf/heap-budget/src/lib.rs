@@ -233,7 +233,7 @@ pub const SERVE_RESOURCE_SDU: usize = 500 - RESOURCE_SDU_OVERHEAD;
 ///
 /// **Decided, not open (Lead, 2026-11-11, order 1676): zero.** Funding
 /// the whole [`SERVE_PEAK_BYTES`] would take 17 248 B the plan does not
-/// have (16 B of slack), which is three of the four links with their
+/// have (8 B of slack), which is three of the four links with their
 /// BLE sessions ([`budget_per_link`] + [`SESSION_BUDGET_BYTES`] =
 /// 6 644 B each), and a propagation node with one link is no
 /// propagation node. The serve is gated live instead: every `/get`
@@ -432,7 +432,7 @@ pub const fn budget_reserve() -> usize {
 /// [`budget_per_link`], the carrier-independent cost of one more link.
 /// With today's numbers (node box [`NODE_BOX_BYTES`], role 22 144 B,
 /// reserve 17 824 B, sessions 4 × 3 948 B, per-link 2 696 B) the
-/// division yields 4 with 16 B over — the heap affords exactly the
+/// division yields 4 with 8 B over — the heap affords exactly the
 /// BLE-session count, and no extra LoRa-backed links until a fixed term shrinks. The
 /// binaries assert `>=` [`MAX_LINKS`]: a node box grown past
 /// that line is a budget violation at compile time, not a dead session
@@ -852,7 +852,7 @@ const _: () =
 /// prints it, at 68429da6. The board prints the same figure at runtime as
 /// `size_of_val(&*node)`: the `node_box=` of every `[HEAP_CENSUS]` line,
 /// and the argument the binaries hand `log_budget_and_assert`, whose
-/// `HEAP_BUDGET … total= slack=` follow from it. Of the 31 744 B,
+/// `HEAP_BUDGET … total= slack=` follow from it. Of the 31 752 B,
 /// `EmbeddedStorage`'s inline tables are 29 968 B
 /// (`docs/src/firmware/heap-budget.md` has the table).
 ///
@@ -896,7 +896,14 @@ const _: () =
 /// build the node box is 31 744 B, 8 B smaller, and the slack is 16 B, so
 /// it now takes 17 more bytes in `NodeCore` to cost a link. The box is
 /// never allocated on a board, which declares no interface.
-pub const NODE_BOX_BYTES: usize = 31_744;
+///
+/// Order 2022 (Codeberg #232) reverted order 2002's path-request answer
+/// budget, but kept its changed-only `PKT_DROP_SUMMARY` cadence, whose
+/// signature rides `NodeCore` as a truncated `u32`
+/// (`Transport::last_drop_summary_signature`): measured on the bsp-t114
+/// build the node box is 31 752 B — the u32 plus 4 B of alignment
+/// padding before the `u64` behind it — and the slack is 8 B.
+pub const NODE_BOX_BYTES: usize = 31_752;
 
 // The role's structural term against what the bench measured (order 1641,
 // Refs LV-1006). Declared last, like the node box above, so the book's line

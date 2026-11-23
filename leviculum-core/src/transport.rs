@@ -3263,9 +3263,17 @@ pub struct Transport<C: Clock, S: Storage> {
     /// outside-`total` counters) the last emitted `PKT_DROP_SUMMARY`
     /// carried. The summary fires on the 10 s cadence only while something
     /// moved: an idle node wrote a 700-byte all-zero line every 10 s,
-    /// about 6 MB a day of zeros (order 2002). `None` until the first
-    /// cadence, so a fresh node states its baseline once.
-    last_drop_summary_signature: Option<u64>,
+    /// about 6 MB a day of zeros (order 2002). `u32::MAX` until the first
+    /// cadence, so a fresh node states its baseline once (the sentinel can
+    /// collide with a real signature only after 2^32 counted packets, and
+    /// then costs one repeated line, not a lost one).
+    ///
+    /// u32, the u64 sum truncated: the counters only grow, so two
+    /// cadences' sums differ unless more than 2^32 events landed between
+    /// them — over 400 million a second — and a `u64` (16 bytes as the
+    /// niche-less `Option<u64>` this began as) is heap the boards' census
+    /// (`leviculum-nrf/heap-budget`) can put toward a link instead.
+    last_drop_summary_signature: u32,
     last_path_entries_dump_ms: u64,
 
     /// Learned emission timebase for platforms without a wall clock
@@ -3700,7 +3708,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             events: Vec::new(),
             stats: TransportStats::default(),
             last_path_snapshot_ms: 0,
-            last_drop_summary_signature: None,
+            last_drop_summary_signature: u32::MAX,
             last_path_entries_dump_ms: 0,
             emission_floor: None,
             time_source: TimeSource::BuildFloor,
@@ -5440,8 +5448,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 .wrapping_add(u64::from(self.stats.lr_local_client_redirect))
                 .wrapping_add(self.stats.path_request_pending_suppressed)
                 .wrapping_add(u64::from(self.stats.path_request_retry_withheld));
-            if self.last_drop_summary_signature != Some(drop_signature) {
-                self.last_drop_summary_signature = Some(drop_signature);
+            let drop_signature = drop_signature as u32;
+            if self.last_drop_summary_signature != drop_signature {
+                self.last_drop_summary_signature = drop_signature;
                 crate::tracing::debug!(
                     event = "PKT_DROP_SUMMARY",
                     overheard_transport_id = self.stats.drops_overheard_transport_id,
