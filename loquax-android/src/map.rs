@@ -1335,20 +1335,6 @@ pub fn tune_tiles(dir: &Path, n: Option<usize>, clear: bool) {
     }
 }
 
-/// Whether the last frame of the renderer over `dir` told its tiles the
-/// view's data is still to come ([`loquax::mapframe::Frames::awaiting`],
-/// order 2008): a test reads that the phone's draw path follows its
-/// loads.
-pub fn awaiting(dir: &Path) -> Option<bool> {
-    let renderers = RENDERERS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    renderers
-        .iter()
-        .find(|r| r.dir == dir)
-        .map(|r| r.frames.awaiting())
-}
-
 /// The loader steps of the renderer over `dir`, oldest first, when one
 /// runs ([`LoadEvent`], 1616).
 pub fn load_events(dir: &Path) -> Option<Vec<LoadEvent>> {
