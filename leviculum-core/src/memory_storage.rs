@@ -641,6 +641,25 @@ impl MemoryStorage {
             .chain(self.packet_cache_prev.iter())
     }
 
+    /// [`Storage::remember_known_ratchet`], naming the destination whose
+    /// ratchet the size bound displaced, so a store that keeps a file per
+    /// entry can delete that file with it.
+    pub fn remember_known_ratchet_displacing(
+        &mut self,
+        dest_hash: [u8; TRUNCATED_HASHBYTES],
+        ratchet: [u8; RATCHET_SIZE],
+        received_at_ms: u64,
+    ) -> Option<[u8; TRUNCATED_HASHBYTES]> {
+        self.known_ratchets
+            .insert(dest_hash, (ratchet, received_at_ms))
+            .map(|(displaced, _)| displaced)
+    }
+
+    /// Drop one known ratchet, for a store that decides its expiry itself.
+    pub fn forget_known_ratchet(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
+        self.known_ratchets.remove(dest_hash).is_some()
+    }
+
     /// Iterate all known ratchets (for FileStorage disk persistence and expiry)
     pub fn known_ratchet_iter(
         &self,
