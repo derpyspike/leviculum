@@ -742,6 +742,17 @@ impl LxmfNode {
         Ok((DirectLinkState::Started(link_id), output))
     }
 
+    /// Whether `message` goes over a direct link: a direct one, or an
+    /// opportunistic one too large for a single packet. Only such a message
+    /// accounts for a want; a propagated one goes to its node, and a short
+    /// opportunistic one as a single packet.
+    pub(crate) fn travels_over_a_link(message: &Message) -> bool {
+        matches!(
+            Self::representation(message),
+            Ok(DeliveryRepresentation::DirectPacket | DeliveryRepresentation::DirectResource)
+        )
+    }
+
     /// Stop waiting for a path to `destination`: the last message that
     /// wanted a link there has ended, so a later announce must not open one.
     pub(crate) fn release_want(&mut self, destination: &DestinationHash) {
@@ -2608,12 +2619,54 @@ mod tests {
                 .expect("a known key asks for a path");
             assert!(matches!(state, DirectLinkState::PathRequested));
         }
-        assert!(
-            lxmf.wanted_links.len() <= 256,
-            "{}",
-            lxmf.wanted_links.len()
-        );
+        assert_eq!(lxmf.wanted_links.len(), 256);
         assert!(lxmf.wanted_links.contains(&last));
+        let want = |n: u16| {
+            let mut bytes = [0xD0; 16];
+            bytes[..2].copy_from_slice(&n.to_be_bytes());
+            DestinationHash::new(bytes)
+        };
+        assert!(
+            lxmf.wanted_links.contains(&want(344)),
+            "the lowest hash left is the 256th from the end"
+        );
+        assert!(
+            !lxmf.wanted_links.contains(&want(343)),
+            "the lowest hash is the one displaced"
+        );
+
+        // A want already held displaces nothing, even in a full set.
+        let (state, _) = lxmf
+            .ensure_direct_link(&mut node, want(344))
+            .expect("still a known key");
+        assert!(matches!(state, DirectLinkState::PathRequested));
+        assert_eq!(lxmf.wanted_links.len(), 256);
+        assert!(lxmf.wanted_links.contains(&want(344)));
+    }
+
+    /// Which messages account for a want on their destination's link.
+    #[test]
+    fn only_a_message_going_over_a_link_accounts_for_a_want() {
+        let message = |method, body: &[u8]| {
+            Message::create(
+                [1; 16],
+                [2; 16],
+                &identity_from(3),
+                1_700_000_000.0,
+                b"t".to_vec(),
+                body.to_vec(),
+                Vec::new(),
+                method,
+            )
+            .expect("message")
+        };
+        let travels = |method, body: &[u8]| LxmfNode::travels_over_a_link(&message(method, body));
+        assert!(travels(DeliveryMethod::Direct, b"short"));
+        assert!(travels(DeliveryMethod::Direct, &[7; 2_000]));
+        assert!(travels(DeliveryMethod::Opportunistic, &[7; 2_000]));
+        assert!(!travels(DeliveryMethod::Opportunistic, b"short"));
+        assert!(!travels(DeliveryMethod::Propagated, b"short"));
+        assert!(!travels(DeliveryMethod::Paper, b"short"));
     }
 
     #[test]

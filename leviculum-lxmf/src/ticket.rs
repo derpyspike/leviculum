@@ -352,6 +352,18 @@ mod tests {
         );
     }
 
+    /// A delivery record lives exactly its interval: through the moment it
+    /// was made, and not at the moment the interval is over.
+    #[test]
+    fn a_delivery_record_lives_exactly_its_interval() {
+        let mut store = TicketStore::default();
+        store.mark_delivered([4; 16], 1_000.0);
+        assert!(!store.clean(1_000.0), "kept at the moment it was made");
+        assert_eq!(store.entry_count(), 1);
+        assert!(store.clean(1_000.0 + TICKET_INTERVAL as f64));
+        assert_eq!(store.entry_count(), 0, "gone when the interval is over");
+    }
+
     #[test]
     fn ticket_renewal_interval_and_grace_match_reference() {
         let mut store = TicketStore::default();
