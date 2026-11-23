@@ -2729,6 +2729,46 @@ mod tests {
         );
     }
 
+    /// Order 2005 item 4: the file lists the newer generation first, and a
+    /// reload under a smaller ceiling keeps that half, whatever the hashes'
+    /// numeric order.
+    #[test]
+    fn a_reload_keeps_the_newest_packet_hashes_not_the_smallest() {
+        let td = tempfile::tempdir().unwrap();
+        let newest_first: Vec<[u8; 32]> = (0..10u8).rev().map(|n| [n; 32]).collect();
+        let (encoded, _) = encode_packet_hashlist(newest_first.iter()).unwrap();
+        std::fs::write(td.path().join(PACKET_HASHLIST_FILE), encoded).unwrap();
+
+        let storage = Storage::new_with_limits(td.path(), TableCaps::desktop(), 8).unwrap();
+        for n in 6..10u8 {
+            assert!(CoreStorage::has_packet_hash(&storage, &[n; 32]), "{n} lost");
+        }
+        for n in 0..6u8 {
+            assert!(
+                !CoreStorage::has_packet_hash(&storage, &[n; 32]),
+                "{n} kept"
+            );
+        }
+    }
+
+    /// Order 2005 item 4, through a real flush: what arrived last survives
+    /// the restart.
+    #[test]
+    fn the_newest_generation_survives_a_flush_and_a_restart() {
+        let td = tempfile::tempdir().unwrap();
+        {
+            let mut storage = Storage::new_with_limits(td.path(), TableCaps::desktop(), 8).unwrap();
+            for n in 0..6u8 {
+                CoreStorage::add_packet_hash(&mut storage, [n; 32]);
+            }
+            CoreStorage::flush(&mut storage);
+        }
+        let storage = Storage::new_with_limits(td.path(), TableCaps::desktop(), 8).unwrap();
+        for n in 4..6u8 {
+            assert!(CoreStorage::has_packet_hash(&storage, &[n; 32]), "{n} lost");
+        }
+    }
+
     #[test]
     fn test_corrupted_ratchet_file_skipped() {
         let (_, path) = unique_temp_storage("kr_corrupt");
