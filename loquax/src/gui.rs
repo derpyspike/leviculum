@@ -2697,9 +2697,10 @@ impl App {
             }
             Message::WheelRest => {
                 self.wheel_timer = false;
-                let rested = self
-                    .wheel
-                    .is_some_and(|at| at.elapsed() >= Duration::from_millis(WHEEL_REST_MS));
+                let now = clock_now();
+                let rested = self.wheel.is_some_and(|at| {
+                    now.saturating_duration_since(at) >= Duration::from_millis(WHEEL_REST_MS)
+                });
                 if rested {
                     self.wheel = None;
                 }

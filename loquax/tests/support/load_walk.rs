@@ -1036,6 +1036,10 @@ impl Walk {
         self.await_loader();
         if self.link_ready(t) {
             steps.extend(self.loader.poll(t));
+            // A load this poll started writes its region and its progress
+            // from its thread: the report below and the next frame's draw
+            // must find it ended, not wherever the host has got it to.
+            self.await_loader();
         }
         let mut landed = false;
         for step in &steps {
