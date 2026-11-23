@@ -5134,17 +5134,6 @@ mod tests {
     use crate::traits::NoStorage;
     use rand_core::OsRng;
 
-    /// The largest establishment window a pathless initiator link can draw
-    /// (order 2002): the assumed-bitrate first-hop term plus the per-hop
-    /// term over the unknown-hops figure, at the maximum jitter. A test
-    /// that forces a pathless establishment timeout steps past this.
-    const PATHLESS_WINDOW_CEILING_MS: u64 = ((crate::constants::MTU as u64) * 8 * 1000
-        / crate::constants::UNKNOWN_BITRATE_ASSUMPTION_BPS as u64
-        + crate::constants::ESTABLISHMENT_TIMEOUT_PER_HOP_MS
-            * (crate::constants::PATHFINDER_MAX_HOPS as u64 + 1))
-        * (1000 + crate::constants::MAX_ESTABLISHMENT_JITTER_PERMILLE as u64)
-        / 1000;
-
     #[test]
     fn test_nodecore_builder_default() {
         let clock = MockClock::new(TEST_TIME_MS);
@@ -5992,54 +5981,6 @@ mod tests {
         );
     }
 
-    /// Order 2002: a link to a destination without a path entry prices its
-    /// establishment timeout the reference way — hop count unknown means
-    /// `PATHFINDER_M`, not a one-hop guess. `Transport.hops_to` returns
-    /// `PATHFINDER_M` (128) when the path is unknown
-    /// (`reference/Reticulum/RNS/Transport.py:2643-2650`) and Link.py:282-284
-    /// prices the establishment timeout with it. The guess of 1 gave a
-    /// pathless client a ~12 s window, which timed out five-hop peers on
-    /// miauhaus (order 2002: six sync timeouts in the field log).
-    #[test]
-    fn pathless_connect_prices_establishment_at_unknown_hops() {
-        let clock = MockClock::new(TEST_TIME_MS);
-        let mut node = NodeCoreBuilder::new().build(OsRng, clock, NoStorage);
-
-        let remote_identity = Identity::generate(&mut OsRng);
-        let signing_key = remote_identity.ed25519_verifying().to_bytes();
-        let dest = Destination::new(
-            Some(remote_identity),
-            Direction::In,
-            DestinationType::Single,
-            "testapp",
-            &["unknownhops"],
-        )
-        .unwrap();
-        let dest_hash = *dest.hash();
-
-        let (link_id, was_routed, _) = node.connect(dest_hash, &signing_key).expect("connect");
-        assert!(!was_routed, "precondition: no path entry");
-        let link = node.links.get_mut(&link_id).expect("pending link");
-        assert_eq!(
-            link.hops(),
-            crate::constants::PATHFINDER_MAX_HOPS,
-            "an unknown hop count is PATHFINDER_M, as the reference's hops_to"
-        );
-        link.set_establishment_jitter_permille(0);
-        // The initiator formula: the conservative first-hop term for a path
-        // whose interfaces are unknown (the assumed bitrate), plus the
-        // per-hop term over the unknown-hops figure.
-        let first_hop_extra_ms = (crate::constants::MTU as u64) * 8 * 1000
-            / crate::constants::UNKNOWN_BITRATE_ASSUMPTION_BPS as u64;
-        assert_eq!(
-            link.establishment_timeout_ms(),
-            first_hop_extra_ms
-                + crate::constants::ESTABLISHMENT_TIMEOUT_PER_HOP_MS
-                    * (crate::constants::PATHFINDER_MAX_HOPS as u64 + 1),
-            "the pathless window is the reference's, not a one-hop guess"
-        );
-    }
-
     #[test]
     fn test_connect_was_routed_true_with_path() {
         use crate::transport::{Action, InterfaceId};
@@ -6235,7 +6176,7 @@ mod tests {
     // node forwards it → the link establishes.
     #[test]
     fn test_link_retry_through_transport_node_establishes() {
-        use crate::constants::MTU;
+        use crate::constants::{LINK_PENDING_TIMEOUT_MS, MTU};
         use crate::transport::InterfaceId;
 
         // Responder B with a link-accepting destination.
@@ -6294,14 +6235,12 @@ mod tests {
         );
         // (dropped: never delivered to B)
 
-        // A times out and retries. A pathless link's window is priced at
-        // the unknown-hops figure (order 2002), so step past its ceiling
-        // (base + max jitter), not the old 30 s constant.
+        // A times out and retries.
         let now = initiator.transport().clock().now_ms();
         initiator
             .transport()
             .clock()
-            .set(now + PATHLESS_WINDOW_CEILING_MS + 1);
+            .set(now + LINK_PENDING_TIMEOUT_MS + 1);
         let output = initiator.handle_timeout();
         let retry_request = extract_broadcast_data(&output);
 
@@ -6348,7 +6287,7 @@ mod tests {
     // the link established by the retry.
     #[test]
     fn test_responder_stale_pending_from_superseded_retry_expires() {
-        use crate::constants::MTU;
+        use crate::constants::{LINK_PENDING_TIMEOUT_MS, MTU};
         use crate::transport::InterfaceId;
 
         let resp_identity = Identity::generate(&mut OsRng);
@@ -6389,13 +6328,12 @@ mod tests {
         let _lost_proof = extract_broadcast_data(&output);
         assert_eq!(responder.pending_link_count(), 1);
 
-        // A times out, retries with fresh keys; retry reaches B. The
-        // pathless window is priced at the unknown-hops figure (order 2002).
+        // A times out, retries with fresh keys; retry reaches B.
         let now = initiator.transport().clock().now_ms();
         initiator
             .transport()
             .clock()
-            .set(now + PATHLESS_WINDOW_CEILING_MS + 1);
+            .set(now + LINK_PENDING_TIMEOUT_MS + 1);
         let output = initiator.handle_timeout();
         let retry_request = extract_broadcast_data(&output);
         assert_ne!(first_request, retry_request);
@@ -6423,7 +6361,7 @@ mod tests {
         responder
             .transport()
             .clock()
-            .set(now + crate::constants::LINK_PENDING_TIMEOUT_MS * 4 + 1);
+            .set(now + LINK_PENDING_TIMEOUT_MS * 4 + 1);
         let _ = responder.handle_timeout();
         assert!(
             responder.link(&second_pending).is_some(),
@@ -7542,6 +7480,7 @@ mod tests {
 
     #[test]
     fn test_link_timeout_rate_limited_across_destinations() {
+        use crate::constants::LINK_PENDING_TIMEOUT_MS;
         use crate::transport::{Action, InterfaceId};
 
         let clock = MockClock::new(TEST_TIME_MS);
@@ -7588,15 +7527,13 @@ mod tests {
         let (_, _, _) = node.connect(hash1, &signing1).expect("connect");
         let (_, _, _) = node.connect(hash2, &signing2).expect("connect");
 
-        // Exhaust all retries for both links. NoStorage keeps no path
-        // table, so these links are pathless and their window is priced at
-        // the unknown-hops figure (order 2002).
+        // Exhaust all retries for both links
         let mut output = node.handle_timeout();
         for _attempt in 0..=(crate::constants::LINK_REQUEST_MAX_RETRIES as usize) {
             let now = node.transport().clock().now_ms();
             node.transport()
                 .clock()
-                .set(now + PATHLESS_WINDOW_CEILING_MS + 1);
+                .set(now + LINK_PENDING_TIMEOUT_MS + 1);
             output = node.handle_timeout();
         }
 

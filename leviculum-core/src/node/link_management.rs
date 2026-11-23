@@ -398,24 +398,15 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             }
         }
         // Check if we have path info for this destination
-        let (next_hop, known_hops) = if let Some(path) = self.transport.path(dest_hash.as_bytes()) {
+        let (next_hop, hops) = if let Some(path) = self.transport.path(dest_hash.as_bytes()) {
             if path.needs_relay() {
-                (path.next_hop, Some(path.hops))
+                (path.next_hop, path.hops)
             } else {
-                (None, Some(path.hops))
+                (None, path.hops)
             }
         } else {
-            (None, None)
+            (None, 1)
         };
-        // Unknown hop count prices like the reference: `Transport.hops_to`
-        // returns `PATHFINDER_M` for an unknown path (Transport.py:2643-2650)
-        // and Link.py:282-284 computes the establishment timeout with it, so
-        // a pathless link waits generously instead of timing out a distant
-        // peer on a one-hop guess (order 2002: six sync timeouts against a
-        // five-hop peer). Only the timeout sees this figure — the wire hops
-        // byte of an originated request is always 0, and the retry count
-        // below uses the known count alone.
-        let hops = known_hops.unwrap_or(crate::constants::PATHFINDER_MAX_HOPS);
 
         let now_ms = self.transport.clock().now_ms();
 
@@ -485,10 +476,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         // Register retry state so check_timeouts() can re-attempt on failure.
         // Retry count is hop-aware: multi-hop paths need more attempts because
         // each hop is an independent loss opportunity. A 3-hop path has 3×
-        // the chance of losing the request or proof compared to 1-hop. Only a
-        // KNOWN count scales it — the unknown-hops pricing figure above would
-        // otherwise buy a pathless link 128 retries.
-        let retries = core::cmp::max(LINK_REQUEST_MAX_RETRIES, known_hops.unwrap_or(0));
+        // the chance of losing the request or proof compared to 1-hop.
+        let retries = core::cmp::max(LINK_REQUEST_MAX_RETRIES, hops);
         self.link_retry_state.insert(
             link_id,
             LinkRetryState {
@@ -1429,34 +1418,20 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                         "LRPROOF link adopted the validated proof's hop count (the path entry already carried it)"
                     );
                 }
-                crate::transport::PathRebalance::NoEntry
-                    if hops_before == crate::constants::PATHFINDER_MAX_HOPS =>
-                {
-                    // No path entry and the unknown-hops figure on the link:
-                    // a client without a path guesses, and the validated
-                    // proof correcting the guess is the expected case, 2634
-                    // of 2645 occurrences on miauhaus (order 2002). Nothing
-                    // was rebalanced — only the link adopted the proof's
-                    // count.
-                    crate::tracing::debug!(
-                        link = %HexShort(link_id.as_bytes()),
-                        dest = %HexShort(dest_hash.as_bytes()),
-                        packet_hops = packet.hops,
-                        link_hops_before = hops_before,
-                        "LRPROOF link adopted the validated proof's hop count (no path entry, link hops was the pathless default)"
-                    );
-                }
                 crate::transport::PathRebalance::NoEntry => {
-                    // No path entry, but the link's count is not the
-                    // pathless default: it came from a path evicted after
-                    // connect froze it. The link adopts the proof's count;
-                    // there is no entry left to rebalance.
+                    // No path entry at the terminus: the link's frozen count
+                    // was a pathless one-hop guess, or came from a path
+                    // evicted after connect froze it. The validated proof
+                    // correcting that figure is the expected case, 2634 of
+                    // 2645 terminus occurrences on miauhaus (order 2002).
+                    // Nothing was rebalanced — only the link adopted the
+                    // proof's count; there is no entry to rebalance.
                     crate::tracing::debug!(
                         link = %HexShort(link_id.as_bytes()),
                         dest = %HexShort(dest_hash.as_bytes()),
                         packet_hops = packet.hops,
                         link_hops_before = hops_before,
-                        "LRPROOF link adopted the validated proof's hop count (no path entry any more, the link's count came from a path evicted after connect)"
+                        "LRPROOF link adopted the validated proof's hop count (no path entry to rebalance)"
                     );
                 }
             }
@@ -4155,10 +4130,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                                     (None, path.hops)
                                 }
                             } else {
-                                // As in `connect_with_first_hop_timeout`: an
-                                // unknown hop count prices the retry's window
-                                // at the reference's PATHFINDER_M, not 1.
-                                (None, crate::constants::PATHFINDER_MAX_HOPS)
+                                (None, 1)
                             };
                         let hw_mtu = self.transport.next_hop_interface_hw_mtu(&dest_hash_bytes);
                         link.regenerate_ephemeral_keys(&mut self.rng);

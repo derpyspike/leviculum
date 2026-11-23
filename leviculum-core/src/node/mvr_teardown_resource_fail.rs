@@ -27,6 +27,7 @@ use std::vec::Vec;
 
 use rand_core::OsRng;
 
+use crate::constants::LINK_PENDING_TIMEOUT_MS;
 use crate::destination::{Destination, DestinationType, Direction, ProofStrategy};
 use crate::identity::Identity;
 use crate::link::{LinkCloseReason, LinkId};
@@ -431,17 +432,11 @@ fn rekey_retry_emits_no_resource_failed() {
     let (_caller_link_id, _routed, _out) =
         initiator.connect(dest_hash, &signing_key).expect("connect");
 
-    // Pathless window is hop-count-unknown priced (order 2002): step past
-    // the link's own figure rather than a constant.
-    let establishment_window_ms = initiator
-        .link(&_caller_link_id)
-        .expect("pending link")
-        .establishment_timeout_ms();
     let now = initiator.transport().clock().now_ms();
     initiator
         .transport()
         .clock()
-        .set(now + establishment_window_ms + 1);
+        .set(now + LINK_PENDING_TIMEOUT_MS + 1);
     let retry_out = initiator.handle_timeout();
     assert!(
         !has_any_resource_failed(&retry_out.events),

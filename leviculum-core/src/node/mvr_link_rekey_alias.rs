@@ -39,6 +39,7 @@ use std::vec::Vec;
 
 use rand_core::OsRng;
 
+use crate::constants::LINK_PENDING_TIMEOUT_MS;
 use crate::destination::{Destination, DestinationType, Direction, ProofStrategy};
 use crate::identity::Identity;
 use crate::link::LinkId;
@@ -129,17 +130,11 @@ fn establish_link_via_rekey_full() -> (
         initiator.connect(dest_hash, &signing_key).expect("connect");
 
     // 2. Force the establishment timeout -> retry with fresh keys (re-key).
-    // The pathless window is hop-count-unknown priced (order 2002), so step
-    // past the link's own figure rather than a constant.
-    let establishment_window_ms = initiator
-        .link(&caller_link_id)
-        .expect("pending link")
-        .establishment_timeout_ms();
     let now = initiator.transport().clock().now_ms();
     initiator
         .transport()
         .clock()
-        .set(now + establishment_window_ms + 1);
+        .set(now + LINK_PENDING_TIMEOUT_MS + 1);
     let out = initiator.handle_timeout();
     let retry_request = one_packet(&out);
 
