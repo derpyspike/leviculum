@@ -683,6 +683,32 @@ pub fn keep_signature(store: &mut Store, event: &OutboxEvent) {
     }
 }
 
+/// How many kept messages one [`OutboxEvent::KeptReadable`] hands back. The
+/// engine asks again after settling them, until none are left.
+pub const KEPT_PAGE: usize = 32;
+
+/// The store's answer to [`OutboxEvent::KeptReadable`]: the next page of that
+/// sender's kept messages, to be submitted to the engine.
+pub fn kept_page(store: &Store, event: &OutboxEvent) -> Vec<Command> {
+    let OutboxEvent::KeptReadable { source } = event else {
+        return Vec::new();
+    };
+    match store.unverified_from(source, KEPT_PAGE) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(message_id, source, packed)| Command::Verify {
+                message_id,
+                source,
+                packed,
+            })
+            .collect(),
+        Err(error) => {
+            crate::events::store_failed(&error.to_string());
+            Vec::new()
+        }
+    }
+}
+
 /// A name an announce carried, kept for the next run. The reader's own
 /// is kept too (1449 item 2): the mailbox's archive hands it once, and the
 /// avatar and the profile need it after a restart.

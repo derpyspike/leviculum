@@ -433,6 +433,7 @@ async fn run_send_steps<O: Outbox>(
                 | OutboxEvent::Propagated { .. }
                 | OutboxEvent::Unverified { .. }
                 | OutboxEvent::Verified { .. }
+                | OutboxEvent::KeptReadable { .. }
                 | OutboxEvent::Announced { .. }
                 | OutboxEvent::NodeAnnounced { .. }
                 | OutboxEvent::Uploaded { .. }

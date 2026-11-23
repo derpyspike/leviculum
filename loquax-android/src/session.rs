@@ -2417,7 +2417,7 @@ impl Inner {
         watch: tokio::sync::mpsc::UnboundedReceiver<WatchEvent>,
         wake: Arc<tokio::sync::Notify>,
     ) -> Result<Self, String> {
-        let store = Store::open_in(home, address).map_err(|error| error.to_string())?;
+        let mut store = Store::open_in(home, address).map_err(|error| error.to_string())?;
         let config = loquax::config::load(home).map_err(|error| error.to_string())?;
         let mut model = known(home, &store)?;
         model.lang = lang;
@@ -2449,16 +2449,9 @@ impl Inner {
         model.reading.on = config.read_receipts.unwrap_or(true);
         model.photo_size = config.photo_size.unwrap_or_default();
         model.bar.abilities = compose::Abilities::phone(camera);
-        for (message_id, source, packed) in store.unverified().map_err(|e| e.to_string())? {
-            let verify = Command::Verify {
-                message_id,
-                source,
-                packed,
-            };
-            if attached.outbox.submit(verify).is_err() {
-                break;
-            }
-        }
+        let sources = store.unverified_sources().map_err(|e| e.to_string())?;
+        // A gone engine shows at the first pump.
+        let _ = attached.outbox.submit(Command::KeptSources { sources });
         let now = wall_now(offset);
         update(&mut model, UiEvent::Clock(now));
         model.restore(store.restore().map_err(|error| error.to_string())?);
@@ -2652,6 +2645,11 @@ impl Inner {
                 continue;
             }
             runner::keep_signature(&mut self.store, &event);
+            for command in runner::kept_page(&self.store, &event) {
+                if self.fanout.submit(command).is_err() {
+                    break;
+                }
+            }
             let named = match &event {
                 OutboxEvent::Announced {
                     destination,

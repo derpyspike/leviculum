@@ -343,6 +343,19 @@ pub fn verify_result(source: &[u8; 16], message_id: &[u8; 32], valid: bool) {
     );
 }
 
+/// Kept messages' bytes the bounded table let go of: `VERIFY evicted
+/// rows=<n> left=<n> bytes=<n>`. Their messages stay, shown as unverified,
+/// because without the bytes their signature can no longer be checked.
+pub fn verify_evicted(rows: usize, left: usize, bytes: i64) {
+    tracing::warn!(
+        target: "loquax::verify",
+        "VERIFY evicted rows={} left={} bytes={}",
+        rows,
+        left,
+        bytes
+    );
+}
+
 /// How the link to a hub of the Rooms stands (1652): `linking`, `ready`,
 /// or why it is down (`no_path`, `no_answer`, `lost`, `node_gone`,
 /// `left`). Before 1652 the rooms' code logged nothing, and a phone's
