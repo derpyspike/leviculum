@@ -552,6 +552,9 @@ pub struct Walk {
     /// The way's tape (stage 0a): every input applied, with its time on
     /// the walk's clock. [`Walk::way`] writes it out.
     pub tape: Vec<(u64, String)>,
+    /// When each tape line's input was actually applied, on the walk's
+    /// clock: beside the scheduled time the tape keeps (order 2028).
+    pub tape_applied: Vec<u64>,
     /// The player's scheduled time for the record it applies now: the
     /// tape keeps the way's own times, not the step grid's jitter, so a
     /// way played twice tapes identically.
@@ -767,6 +770,7 @@ impl Walk {
             step_us: Vec::new(),
             shoot_every: None,
             tape: Vec::new(),
+            tape_applied: Vec::new(),
             tape_clock: None,
             head: WayHead {
                 store: "fresh".into(),
@@ -1271,8 +1275,9 @@ impl Walk {
     /// The tape's next line (stage 0a): the input applied now, at the
     /// player's scheduled time when one is set, else the walk's clock.
     fn tape_line(&mut self, line: String) {
-        let t = self.tape_clock.unwrap_or_else(|| self.now_ms());
-        self.tape.push((t, line));
+        let now = self.now_ms();
+        self.tape.push((self.tape_clock.unwrap_or(now), line));
+        self.tape_applied.push(now);
     }
 
     /// One wheel notch of `milli` thousandths of a step at the middle,

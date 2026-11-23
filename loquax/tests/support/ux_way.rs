@@ -451,6 +451,23 @@ impl Walk {
 pub struct Played {
     pub walk: Walk,
     pub inputs: Vec<(u64, String, usize)>,
+    /// When each input was actually applied, on the walk's clock.
+    pub applied: Vec<u64>,
+}
+
+/// How late an input may land before [`late_inputs`] names it: two step
+/// intervals, the grid's own rounding and one step of slack.
+pub const INPUT_LATE_MS: u64 = 32;
+
+/// The inputs applied more than [`INPUT_LATE_MS`] after their time.
+pub fn late_inputs(played: &Played) -> Vec<String> {
+    played
+        .inputs
+        .iter()
+        .zip(&played.applied)
+        .filter(|((t, _, _), at)| at.saturating_sub(*t) > INPUT_LATE_MS)
+        .map(|((t, line, _), at)| format!("{line} at {at} ms, due {t} ms"))
+        .collect()
 }
 
 /// Play `way` on the window's real path: build the walk from the
@@ -465,6 +482,7 @@ pub fn play(way: &Way, store: Option<&Path>, strip: Option<&Path>) -> Result<Pla
         walk.strip = Some(Strip::new(dir.to_path_buf()));
     }
     let mut inputs = Vec::new();
+    let mut applied = Vec::new();
     for (t, rec) in &way.records {
         while walk.now_ms() < *t {
             walk.step();
@@ -476,11 +494,16 @@ pub fn play(way: &Way, store: Option<&Path>, strip: Option<&Path>) -> Result<Pla
         // step grid's jitter, so a way played twice tapes identically.
         walk.tape_clock = Some(*t);
         inputs.push((*t, rec.line(), walk.frames.len()));
+        applied.push(walk.now_ms());
         apply_rec(&mut walk, rec).map_err(|e| format!("the record at {t} ms: {e}"))?;
         walk.tape_clock = None;
     }
     walk.run(4);
-    Ok(Played { walk, inputs })
+    Ok(Played {
+        walk,
+        inputs,
+        applied,
+    })
 }
 
 fn apply_rec(walk: &mut Walk, rec: &Rec) -> Result<(), String> {
@@ -535,6 +558,21 @@ pub fn equivalent(
             ));
         }
     }
+    same_frames(a, b)?;
+    if a.tape_applied.len() != b.tape_applied.len() {
+        return Err(format!(
+            "{} applied inputs against {}",
+            a.tape_applied.len(),
+            b.tape_applied.len()
+        ));
+    }
+    for (i, (x, y)) in a.tape_applied.iter().zip(&b.tape_applied).enumerate() {
+        if x.abs_diff(*y) > tol_ms {
+            return Err(format!(
+                "input {i} applied at {x} ms against {y} ms, over the {tol_ms} ms tolerance"
+            ));
+        }
+    }
     if a.checks.len() != b.checks.len() {
         return Err(format!(
             "{} rests against {}",
@@ -565,7 +603,28 @@ pub fn equivalent(
             ));
         }
         if super::load_walk::hash_of(&ca.crop) != super::load_walk::hash_of(&cb.crop) {
-            return Err(format!("rest {}: the pictures differ", ca.label));
+            let (w, _) = a.app.view.size();
+            let w = w.max(1) as usize;
+            let differ: Vec<usize> = ca
+                .crop
+                .chunks_exact(4)
+                .zip(cb.crop.chunks_exact(4))
+                .enumerate()
+                .filter(|(_, (x, y))| x != y)
+                .map(|(i, _)| i)
+                .collect();
+            let (x0, x1) = differ
+                .iter()
+                .fold((usize::MAX, 0), |(l, h), i| (l.min(i % w), h.max(i % w)));
+            let (y0, y1) = (
+                differ.first().map_or(0, |i| i / w),
+                differ.last().map_or(0, |i| i / w),
+            );
+            return Err(format!(
+                "rest {}: the pictures differ in {} pixels, x {x0}..{x1}, y {y0}..{y1}",
+                ca.label,
+                differ.len()
+            ));
         }
     }
     if va.len() != vb.len() {
@@ -583,6 +642,53 @@ pub fn equivalent(
         }
     }
     Ok(())
+}
+
+/// The presented frames of two walks, one by one: how many, the view
+/// each shows, and what each drew (tiles, memo rides, whole curved draws).
+fn same_frames(a: &Walk, b: &Walk) -> Result<(), String> {
+    let shown = |w: &'_ Walk| -> Vec<_> {
+        w.frames
+            .iter()
+            .filter(|f| f.drew)
+            .map(|f| {
+                let (centre, zoom) = f.drawn_view.unwrap_or((f.centre, f.zoom_milli));
+                (centre.x, centre.y, zoom, f.tiles, f.memo, f.whole)
+            })
+            .collect()
+    };
+    let (fa, fb) = (shown(a), shown(b));
+    if fa.len() != fb.len() {
+        return Err(format!(
+            "{} presented frames against {}",
+            fa.len(),
+            fb.len()
+        ));
+    }
+    for (n, (x, y)) in fa.iter().zip(&fb).enumerate() {
+        if x != y {
+            return Err(format!("frame {n}: {x:?} against {y:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// A way's verdicts: the load walk's rules, and `input_on_time`, which
+/// names a record the player applied later than the step grid explains.
+pub fn way_rules(played: &Played) -> Vec<Verdict> {
+    let mut out = rules(&played.walk);
+    let late = late_inputs(played);
+    out.push(Verdict {
+        session: played.walk.name.clone(),
+        rule: "input_on_time",
+        pass: late.is_empty(),
+        value: format!("{} late inputs", late.len()),
+        limit: format!("0 over {INPUT_LATE_MS} ms"),
+        note: late.into_iter().take(3).collect::<Vec<_>>().join("; "),
+        image: String::new(),
+        zoom: String::new(),
+    });
+    out
 }
 
 /// The committed ways' directory.
@@ -672,14 +778,14 @@ pub fn write_play(played: &Played, verdicts: &[Verdict], out: &Path) -> std::io:
     std::fs::write(out.join(format!("rows-ux-{}.tsv", walk.name)), rows)?;
     let (frames, presented) = frames_tsv(walk);
     std::fs::write(out.join("frames.tsv"), frames)?;
-    let mut inputs = String::from("t_ms\trecord\tframe\tframe_t_ms\n");
-    for (t, line, at) in &played.inputs {
+    let mut inputs = String::from("t_ms\tapplied_ms\trecord\tframe\tframe_t_ms\n");
+    for ((t, line, at), applied) in played.inputs.iter().zip(&played.applied) {
         let first = presented.iter().position(|(i, _)| *i >= *at);
         let (frame, frame_t) = match first {
             Some(n) => (format!("{n}"), format!("{}", presented[n].1)),
             None => (String::new(), String::new()),
         };
-        inputs.push_str(&format!("{t}\t{line}\t{frame}\t{frame_t}\n"));
+        inputs.push_str(&format!("{t}\t{applied}\t{line}\t{frame}\t{frame_t}\n"));
     }
     std::fs::write(out.join("inputs.tsv"), inputs)?;
     if let Some(strip) = &walk.strip {
@@ -726,7 +832,7 @@ fn the_ux_walk_plays_a_way() {
         .unwrap_or_else(|| PathBuf::from("target/ux-walk"));
     let played =
         play(&way, store.as_deref(), Some(&out.join("frames"))).unwrap_or_else(|e| panic!("{e}"));
-    let verdicts = rules(&played.walk);
+    let verdicts = way_rules(&played);
     write_play(&played, &verdicts, &out).expect("the outputs");
     let mut failed = Vec::new();
     for v in &verdicts {
@@ -980,6 +1086,16 @@ fn a_way_played_twice_writes_the_same_frames() {
     }
 }
 
+/// The committed ways land every input on time.
+#[test]
+fn the_committed_ways_land_their_inputs_on_time() {
+    for name in ["patchwork", "settle-ladder"] {
+        let text = std::fs::read_to_string(ways_dir().join(format!("{name}.uxt"))).expect("way");
+        let played = play(&parse_way(name, &text).expect("parses"), None, None).expect("plays");
+        assert_eq!(late_inputs(&played), Vec::<String>::new(), "{name}");
+    }
+}
+
 /// The committed ways are as repeatable as the small one.
 #[test]
 fn a_committed_way_played_twice_writes_the_same_frames() {
@@ -991,4 +1107,66 @@ fn a_committed_way_played_twice_writes_the_same_frames() {
         assert!(fa.lines().count() > 1, "{name} presented no frame");
         assert_eq!(frames_identity(&fa), frames_identity(&fb), "{name}");
     }
+}
+
+/// Order 2028, condition 2: a drag whose moves arrive as one, with the
+/// same rests and the same tape, is not the same walk. The patchwork's
+/// drag draws on its moves; a small drag inside the frame's margin would
+/// present the same frames either way.
+#[test]
+fn a_coalesced_drag_is_not_the_same_walk() {
+    let text = std::fs::read_to_string(ways_dir().join("patchwork.uxt")).expect("the way");
+    let way = parse_way("patchwork", &text).expect("parses");
+    let a = play(&way, None, None).expect("plays");
+    let va = rules(&a.walk);
+    let coalesced: String = text
+        .lines()
+        .filter(|l| {
+            let mut w = l.split_whitespace();
+            let t = w.next().and_then(|t| t.parse::<u64>().ok());
+            !(w.next() == Some("move") && t.is_some_and(|t| (1622..=1947).contains(&t)))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let way = parse_way("patchwork", &coalesced).expect("parses");
+    assert!(
+        way.records.len() < text.lines().count() - 20,
+        "moves removed"
+    );
+    let mut b = play(&way, None, None).expect("plays");
+    let vb = rules(&b.walk);
+    b.walk.tape = a.walk.tape.clone();
+    let what = equivalent(&a.walk, &va, &b.walk, &vb, 0)
+        .expect_err("a coalesced drag must fail the equivalence");
+    assert!(what.contains("frame"), "not named as a frame: {what}");
+}
+
+/// Order 2028, condition 3: a record that lands late is named, with
+/// when it was due and when it was applied.
+#[test]
+fn a_record_that_lands_late_is_named() {
+    let text = "uxt 1\nwindow 480x360\nview 52.4715 13.3 z13000\nstore fresh\nsource local\n\n\
+                100 rest first 1500 free\n101 press 240 180\n102 release\n";
+    let played = play(&parse_way("late", text).expect("parses"), None, None).expect("plays");
+    let late = late_inputs(&played);
+    assert!(
+        late.iter()
+            .any(|l| l.starts_with("press") && l.ends_with("due 101 ms")),
+        "the late press is not named: {late:?}"
+    );
+}
+
+/// The player's wait: no input is applied before its time, and on a way
+/// with room between its records each lands within the step grid.
+#[test]
+fn an_input_is_applied_at_its_time() {
+    let way = parse_way("tiny", TINY_WAY).expect("parses");
+    let played = play(&way, None, None).expect("plays");
+    assert_eq!(played.applied.len(), way.records.len());
+    let walked = played.walk.frames.len();
+    assert!(walked > 40, "the wait loop stepped only {walked} frames");
+    for ((t, line, _), at) in played.inputs.iter().zip(&played.applied) {
+        assert!(at >= t, "{line} applied at {at} ms, before its {t} ms");
+    }
+    assert_eq!(late_inputs(&played), Vec::<String>::new());
 }
