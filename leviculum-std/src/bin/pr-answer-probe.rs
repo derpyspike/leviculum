@@ -27,8 +27,8 @@
 #[global_allocator]
 static ALLOC: leviculum_alloc::Global = leviculum_alloc::GLOBAL;
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use leviculum_core::constants::{RANDOM_HASHBYTES, TRUNCATED_HASHBYTES};
@@ -51,12 +51,12 @@ const IFACE: usize = 0;
 #[derive(Clone)]
 struct ProbeClock {
     start: Instant,
-    offset_ms: Rc<Cell<u64>>,
+    offset_ms: Arc<AtomicU64>,
 }
 
 impl Clock for ProbeClock {
     fn now_ms(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64 + self.offset_ms.get()
+        self.start.elapsed().as_millis() as u64 + self.offset_ms.load(Ordering::Relaxed)
     }
 }
 
@@ -155,10 +155,10 @@ fn main() {
         install_global_subscriber("info");
     }
 
-    let offset_ms = Rc::new(Cell::new(0));
+    let offset_ms = Arc::new(AtomicU64::new(0));
     let clock = ProbeClock {
         start: Instant::now(),
-        offset_ms: Rc::clone(&offset_ms),
+        offset_ms: Arc::clone(&offset_ms),
     };
     let identity = Identity::generate(&mut OsRng);
     let config = TransportConfig {
@@ -188,7 +188,7 @@ fn main() {
     for (i, raw) in requests.iter().enumerate() {
         // A fresh budget window every wave, so the budget never withholds.
         if i % 50 == 0 {
-            offset_ms.set(offset_ms.get() + 10_001);
+            offset_ms.fetch_add(10_001, Ordering::Relaxed);
         }
         let started = Instant::now();
         transport
