@@ -5045,6 +5045,134 @@ mod tests {
         assert!(!fresh.kept_beyond_memory);
     }
 
+    /// The byte bound is exact: a list at it sheds nothing, and one byte
+    /// past it sheds the oldest message and counts what left.
+    #[test]
+    fn the_held_bytes_shed_exactly_past_their_bound() {
+        assert_eq!(UNHEARD_MAX_BYTES, 4_194_304, "the bound the docs state");
+        let mut engine = engine();
+        engine.hold([1; 32], [1; 16], vec![0; UNHEARD_MAX_BYTES - 8]);
+        engine.hold([2; 32], [2; 16], vec![0; 8]);
+        assert_eq!(engine.held_bytes, UNHEARD_MAX_BYTES);
+        assert!(!engine.kept_beyond_memory, "at the bound nothing leaves");
+        engine.hold([3; 32], [3; 16], vec![0; 1]);
+        assert!(engine.kept_beyond_memory);
+        assert_eq!(engine.held_bytes, 9, "the large oldest message left");
+        assert_eq!(engine.held_bytes, held_total(&engine));
+        assert!(engine.unheard[&[1; 16]].messages.is_empty());
+    }
+
+    /// The spill list's count is exact too, and it lets go of its oldest.
+    #[test]
+    fn the_spill_list_sheds_exactly_past_its_bound() {
+        let mut engine = engine();
+        let id = |n: u32| {
+            let mut bytes = [0x5C; 32];
+            bytes[..4].copy_from_slice(&n.to_be_bytes());
+            bytes
+        };
+        let held = (UNHEARD_MAX_MESSAGES + UNHEARD_MAX_SPILLED) as u32;
+        for n in 0..held {
+            engine.hold(id(n), [4; 16], vec![0; 2]);
+        }
+        assert_eq!(engine.spilled.len(), UNHEARD_MAX_SPILLED);
+        assert!(!engine.kept_beyond_memory, "at the bound nothing leaves");
+        assert_eq!(engine.held_bytes, held as usize * 2);
+
+        engine.hold(id(held), [4; 16], vec![0; 2]);
+        assert!(engine.kept_beyond_memory);
+        assert_eq!(engine.spilled.len(), UNHEARD_MAX_SPILLED);
+        assert_eq!(engine.held_bytes, held as usize * 2, "one in, one out");
+        let oldest_spilled = id(UNHEARD_MAX_MESSAGES as u32);
+        assert!(!engine.spilled_ids.contains(&oldest_spilled));
+        assert_eq!(engine.spilled_ids.len(), UNHEARD_MAX_SPILLED);
+    }
+
+    /// Whatever list holds a message, holding it again adds nothing.
+    #[test]
+    fn a_message_is_held_once_whichever_list_has_it() {
+        let mut engine = engine();
+        for n in 0..=UNHEARD_MAX_MESSAGES as u8 {
+            engine.hold([n; 32], [5; 16], vec![0; 4]);
+        }
+        let spilled = [UNHEARD_MAX_MESSAGES as u8; 32];
+        assert!(engine.spilled_ids.contains(&spilled), "positive control");
+        let bytes = engine.held_bytes;
+        engine.hold(spilled, [5; 16], vec![0; 4]);
+        assert_eq!(engine.spilled.len(), 1, "a spilled message again");
+        engine.hold([0; 32], [5; 16], vec![0; 4]);
+        assert_eq!(engine.held_bytes, bytes, "a listed message again");
+        engine.settle([0xE0; 32], [5; 16], true);
+        engine.hold([0xE0; 32], [6; 16], vec![0; 4]);
+        assert!(
+            !engine.unheard.contains_key(&[6; 16]),
+            "a settled message again"
+        );
+    }
+
+    /// The verdict is the signature's on all three ways to one: a message
+    /// taken with its key known, one in its sender's entry, one spilled.
+    #[test]
+    fn every_way_to_a_verdict_reads_the_signature() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let sender = leviculum_std::generate_identity();
+        let source = delivery_address(&sender).expect("address");
+        let signed = |body: &[u8]| {
+            leviculum_lxmf::Message::create(
+                source,
+                source,
+                &sender,
+                1_700_000_000.0,
+                Vec::new(),
+                body.to_vec(),
+                Vec::new(),
+                DeliveryMethod::Direct,
+            )
+            .expect("a signed message")
+        };
+        let verdicts = |events: Vec<OutboxEvent>| -> Vec<([u8; 32], bool)> {
+            events
+                .into_iter()
+                .filter_map(|event| match event {
+                    OutboxEvent::Verified {
+                        message_id, valid, ..
+                    } => Some((message_id, valid)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // In the sender's entry and past it, before the key.
+        let mut held = Vec::new();
+        for n in 0..=UNHEARD_MAX_MESSAGES as u8 {
+            let message = signed(&[n]);
+            engine.hold(message.message_id, source, message.pack());
+            held.push(message.message_id);
+        }
+        engine.hold([0xBD; 32], source, vec![0; 8]);
+        assert_eq!(engine.spilled.len(), 2, "one signed, one not");
+        let public =
+            Identity::from_public_key_bytes(&sender.public_key_bytes()).expect("public key");
+        core.storage_mut().set_identity(source, public);
+        let start = core.now_ms();
+        let _ = engine.on_tick(&mut core, start);
+        let settled = verdicts(drain(&mut engine));
+        assert_eq!(settled.len(), held.len() + 1);
+        for id in &held {
+            assert!(settled.contains(&(*id, true)), "a good signature is valid");
+        }
+        assert!(settled.contains(&([0xBD; 32], false)), "a bad one is not");
+        assert_eq!(engine.held_bytes, 0, "what settled left the count");
+
+        // Handed over with the key already known.
+        let late = signed(b"late");
+        engine.take_kept(&core, late.message_id, source, late.pack());
+        engine.take_kept(&core, [0xBE; 32], source, vec![0; 8]);
+        let settled = verdicts(drain(&mut engine));
+        assert_eq!(settled, vec![(late.message_id, true), ([0xBE; 32], false)]);
+    }
+
     /// A store that keeps handing the same page back (its write failed)
     /// costs one verdict per message and then ends.
     #[test]
