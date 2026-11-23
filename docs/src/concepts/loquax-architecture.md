@@ -212,7 +212,7 @@ retains one either: if the application drops a `RouterOutput`, those events
 are gone. `#[must_use]` on both `RouterOutput` and `TickOutput`
 (`leviculum-core/src/transport.rs#TickOutput`) is the only safety net, and
 `TickOutput`'s own doc says dropping it "silently loses outbound packets
-and application events" (`leviculum-core/src/transport.rs:653-654`).
+and application events" (`leviculum-core/src/transport.rs:654-655`).
 
 There is a re-entrancy obligation that is easy to miss and fatal to get
 wrong: `RouterOutput.core.events` contains `NodeEvent`s that must be fed
@@ -309,7 +309,7 @@ that vanished.
 Terminal states remove the entry from the outbound map
 (`remove_outbound`, `leviculum-lxmf/src/router.rs:1041-1044`; call sites at
 `:888`, `:1334`, `:1369` and five in the propagation runtime, among them
-`leviculum-lxmf/src/router/propagation_runtime.rs:1041`). If the client does
+`leviculum-lxmf/src/router/propagation_runtime.rs:1054`). If the client does
 not capture the `Message` at `enqueue` time it cannot render its own sent
 message afterwards, and it cannot offer a retry button.
 `MAX_DELIVERY_ATTEMPTS` is 5 (`leviculum-lxmf/src/router.rs:48`).
@@ -351,24 +351,24 @@ node the caller named is never swapped: it is waited for, and its attempts
 run out against it, as the reference keeps the node its caller set (1332: a
 group's fresh engine, without a path yet to the home's node, had moved its
 copies to another announced node without a word)
-(`leviculum-lxmf/src/router/propagation_runtime.rs:955-1018`).
+(`leviculum-lxmf/src/router/propagation_runtime.rs:968-1031`).
 
 What the router will not do:
 
 - **It never schedules a sync.** `request_messages_from_propagation_node`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs:1576`) must be called
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::deliver_propagated_local`) must be called
   by the application every time. `PropagationClientConfig` has three fields
   and none of them is an interval
   (`leviculum-lxmf/src/router/propagation_runtime.rs:56-68`), and
   `next_deadline()` returns `None` in every state except `PathRequested`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs:1292-1303`).
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::commit_upload`).
 - **It does not persist known propagation nodes.** They live in an
   in-memory map (`known_nodes`,
   `leviculum-lxmf/src/propagation_client.rs:267`) and are absent from the
   router snapshot (`snapshot`, `leviculum-lxmf/src/router.rs:2354-2371`).
   The client must persist and replay them via
   `restore_known_propagation_node`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs:1528`). The selected
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::known_propagation_nodes`). The selected
   node is not snapshotted either.
 - **It does not clamp the transfer limit against the node's advertised
   one.** The download request carries the local

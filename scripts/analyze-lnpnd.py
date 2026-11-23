@@ -76,7 +76,7 @@ CENSUS_COLUMNS = (
 )
 
 # A heartbeat gap worth naming. PN_STORE fires every STORE_MAINTENANCE_SECS
-# (480 s, lnpnd/src/engine.rs:69), so anything past twice that is either a
+# (480 s, lnpnd/src/engine.rs#STORE_MAINTENANCE_SECS), so anything past twice that is either a
 # daemon that was down or a tick that took minutes.
 HEARTBEAT_PERIOD_MS = 480_000
 HEARTBEAT_GAP_MS = 2 * HEARTBEAT_PERIOD_MS

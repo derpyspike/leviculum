@@ -56,7 +56,7 @@ the flat geometry inside is not pre-compressed the way gzipped MVT
 tiles are. So the Resource's own compression (`bz2_compress`,
 `leviculum-core/src/resource/compression.rs:18`), automatic below
 64 MB (`RESOURCE_AUTO_COMPRESS_MAX`,
-`leviculum-core/src/constants.rs:467`), carries every piece, and
+`leviculum-core/src/constants.rs#RESOURCE_AUTO_COMPRESS_MAX`), carries every piece, and
 pieces stay plain on disk and on the HTTP side: the transfer
 compresses, the artefact does not.
 
