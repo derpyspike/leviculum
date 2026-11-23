@@ -223,7 +223,13 @@ impl Storage {
             // Oldest first, so the bounded map lets go of the oldest and the
             // newest survive whatever order the directory listed them in. An
             // unreadable time counts as the oldest.
-            let age_key = |secs: f64| if secs.is_finite() { secs } else { 0.0 };
+            let age_key = |secs: f64| {
+                if is_readable_time(secs, mono_offset_ms) {
+                    secs
+                } else {
+                    0.0
+                }
+            };
             ratchets.sort_by(|a, b| {
                 age_key(a.1.received_at_secs).total_cmp(&age_key(b.1.received_at_secs))
             });
@@ -382,15 +388,36 @@ fn mono_to_wallclock_secs(mono_ms: u64, mono_offset_ms: u64) -> f64 {
     mono_offset_ms.saturating_add(mono_ms) as f64 / 1000.0
 }
 
-/// Convert wall-clock seconds to monotonic milliseconds (for loading from disk).
+/// How far ahead of this clock a stored time may lie and still count as a
+/// time of hearing: two machines' clocks, or one stepped back. Further ahead
+/// it cannot be one.
+const MAX_STORED_TIME_AHEAD_MS: u64 = 86_400_000;
+
+/// Whether a time read from disk can be a time of hearing: finite, and not
+/// more than [`MAX_STORED_TIME_AHEAD_MS`] ahead of the clock at open.
+fn is_readable_time(secs: f64, mono_offset_ms: u64) -> bool {
+    secs.is_finite()
+        && secs * 1000.0 <= mono_offset_ms.saturating_add(MAX_STORED_TIME_AHEAD_MS) as f64
+}
+
+/// Convert wall-clock seconds to monotonic milliseconds (for loading from
+/// disk). An unreadable time is the clock's start.
 fn wallclock_secs_to_mono_ms(secs: f64, mono_offset_ms: u64) -> u64 {
+    if !is_readable_time(secs, mono_offset_ms) {
+        return 0;
+    }
     let wallclock_ms = (secs * 1000.0) as u64;
     wallclock_ms.saturating_sub(mono_offset_ms)
 }
 
 /// How long before the store opened a time read from disk lies; 0 for one
-/// after it. An unreadable time reads as the epoch, so it expires at once.
+/// after it, which counts as heard now. An unreadable time
+/// ([`is_readable_time`]) is older than any expiry, so it expires at the
+/// first pass.
 fn age_at_open_ms(secs: f64, mono_offset_ms: u64) -> u64 {
+    if !is_readable_time(secs, mono_offset_ms) {
+        return u64::MAX;
+    }
     mono_offset_ms.saturating_sub((secs * 1000.0) as u64)
 }
 
@@ -2919,6 +2946,49 @@ mod tests {
         );
         assert!(!file(1).exists(), "the displaced ratchet kept its file");
         assert!(file(2).exists() && file(3).exists());
+    }
+
+    /// Audit of order 2005: a stored time that cannot be a time of hearing
+    /// expires at the first pass, and one only slightly ahead of this
+    /// clock counts as heard now.
+    #[test]
+    fn audit_a_ratchet_with_an_unreadable_time_expires_at_once() {
+        const DAY_MS: u64 = 86_400_000;
+        let now = wall_now_secs();
+        for secs in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e300,
+            now + 2.0 * 86_400.0,
+        ] {
+            let td = tempfile::tempdir().unwrap();
+            let hash = [0x43; TRUNCATED_HASHBYTES];
+            save_ratchet_file(td.path(), hash, secs);
+            let mut storage = Storage::new(td.path()).unwrap();
+            assert_eq!(
+                CoreStorage::expire_known_ratchets(&mut storage, 1, 30 * DAY_MS),
+                1,
+                "a time of {secs} must not live on"
+            );
+            assert_eq!(CoreStorage::get_known_ratchet(&storage, &hash), None);
+        }
+    }
+
+    /// The other side of that rule: a clock a little behind the writer's
+    /// loses no ratchet.
+    #[test]
+    fn a_ratchet_time_slightly_ahead_counts_as_heard_now() {
+        const DAY_MS: u64 = 86_400_000;
+        let td = tempfile::tempdir().unwrap();
+        let hash = [0x44; TRUNCATED_HASHBYTES];
+        save_ratchet_file(td.path(), hash, wall_now_secs() + 3_600.0);
+        let mut storage = Storage::new(td.path()).unwrap();
+        assert_eq!(
+            CoreStorage::expire_known_ratchets(&mut storage, 1, 30 * DAY_MS),
+            0
+        );
+        assert!(CoreStorage::get_known_ratchet(&storage, &hash).is_some());
     }
 
     /// Audit of order 2005: with the newer generation below `cap / 2`, the
