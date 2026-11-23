@@ -1,0 +1,41 @@
+# Every record and header option the format has, played (order 2028): a
+# scaled dark pane over a throttled source, the keys, a resize, the link
+# down and up, both source faults, a recovery and a drain.
+uxt 1
+window 640x480
+scale 1.5
+view 52.4715 13.3 z13000
+store fresh
+source throttle 4000 10
+theme dark
+autoload on
+
+0 rest start 20000 free
+4000 key zoom-in
+4400 rest zoomed 20000 free
+9000 resize 560x420
+9200 rest resized 20000 free
+14000 press 280 210
+14016 move 250 210
+14032 move 220 210
+14048 release
+14100 wheel -500 280 210
+14500 rest wheeled 20000 free
+19000 net down
+19100 key right
+19500 rest down 1500 free
+22000 net up
+22100 recover
+30000 source fault 503
+30100 key left
+30500 rest failing 1500 free
+33000 net up
+33100 recover
+41000 source fault stall 20000
+41100 key up
+41500 rest stalled 1500 free
+44000 net up
+44100 recover
+52000 jump 52.4715 13.3 13
+52100 settle 13 8
+52400 drain 6000

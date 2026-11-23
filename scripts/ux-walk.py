@@ -16,11 +16,14 @@ failed rule is judged against the known-failures ratchet
 failure and on a listed one that now passes; 2 when the list is
 refused.
 
-`--selftest` runs the format's own controls in release: a malformed way
-is refused with its line number, a way round-trips through its text, a
-way played twice gives the same walk and a shifted input time does not,
-and the committed ways parse. The parser, player and recorder live in
-`loquax/tests/support/ux_way.rs`.
+`--store` is only read: the way plays on a private copy. `--out` is
+emptied, so it must be empty or an earlier walk's output (it carries
+`.ux-walk-out`), and may not hold the store or the way.
+
+`--selftest` runs the format's own controls in release and fails unless
+exactly the tests of `loquax/tests/support/ux_way.rs` ran. A run that
+executed no test, or stopped before its completion marker, or wrote no
+verdict rows, is a failure.
 
 Usage:
   python3 -I scripts/ux-walk.py --play WAY [--store DIR] [--out DIR]
@@ -35,38 +38,46 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import walk_driver  # noqa: E402
 import walk_ratchet  # noqa: E402
+from walk_driver import host, read_rows  # noqa: E402
 
-COLUMNS = [
-    "variant", "kind", "sequence", "size", "centre", "zoom", "image",
-    "rule", "value", "limit", "verdict", "note",
-]
+MARKER = "ux-walk-complete"
+OUT_MARK = ".ux-walk-out"
+SELFTEST = "gui::ux_way"
+WAY_TESTS = os.path.join(ROOT, "loquax", "tests", "support", "ux_way.rs")
 
 
-def host():
-    out = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True)
-    for line in out.stdout.splitlines():
-        if line.startswith("host: "):
-            return line.split(": ", 1)[1]
-    raise RuntimeError("rustc -vV names no host")
+def expected_tests():
+    """The tests `ux_way.rs` declares: the selftest must run all of them."""
+    with open(WAY_TESTS) as f:
+        return sum(1 for line in f if line.strip() == "#[test]")
+
+
+def inside(path, parent):
+    """Whether `path` is `parent` or lies under it."""
+    path, parent = os.path.realpath(path), os.path.realpath(parent)
+    return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def refuse_out(out, store, way):
+    """Why `--out` may not be emptied, or None."""
+    if store and (inside(store, out) or inside(out, store)):
+        return f"--out {out} and --store {store} overlap"
+    if inside(way, out):
+        return f"--out {out} holds the way {way}"
+    if os.path.lexists(out):
+        if not os.path.isdir(out):
+            return f"--out {out} is not a directory"
+        if os.listdir(out) and not os.path.isfile(os.path.join(out, OUT_MARK)):
+            return f"--out {out} is not empty and is no earlier walk's output"
+    return None
 
 
 def cargo(filter_, env):
     cmd = ["cargo", "test", "--release", "-p", "loquax", "--features", "gui",
            "--bins", "--target", host(), filter_, "--", "--nocapture"]
     return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
-
-
-def read_rows(out):
-    rows = []
-    for name in sorted(os.listdir(out)):
-        if name.startswith("rows-") and name.endswith(".tsv"):
-            with open(os.path.join(out, name)) as f:
-                for line in f:
-                    cells = line.rstrip("\n").split("\t")
-                    if len(cells) == len(COLUMNS):
-                        rows.append(dict(zip(COLUMNS, cells)))
-    return rows
 
 
 def main():
@@ -80,31 +91,47 @@ def main():
         ap.error("one of --play WAY or --selftest")
     env = dict(os.environ)
     if args.selftest:
-        done = cargo("gui::ux_way", env)
+        # The override exists for the control that no test ran.
+        filter_ = os.environ.get("UX_WALK_SELFTEST_FILTER", SELFTEST)
+        done = cargo(filter_, env)
         sys.stdout.write(done.stdout[-4000:])
-        if done.returncode != 0:
+        ran, want = walk_driver.tests_run(done.stdout), expected_tests()
+        if done.returncode != 0 or ran != want:
             sys.stderr.write(done.stderr[-4000:])
-            print("FAIL the ux walk's selftest")
+            print(f"FAIL the ux walk's selftest: {ran} of {want} tests ran, exit {done.returncode}")
             return 1
-        print("PASS the ux walk's selftest")
+        print(f"PASS the ux walk's selftest: {ran} tests")
         return 0
     out = args.out
+    why = refuse_out(out, args.store, args.play)
+    if why:
+        print(f"FAIL {why}; nothing was touched")
+        return 2
+    if not os.path.isfile(args.play):
+        print(f"FAIL no way at {args.play}")
+        return 2
     if os.path.isdir(out):
         shutil.rmtree(out)
     os.makedirs(out)
+    with open(os.path.join(out, OUT_MARK), "w") as mark:
+        mark.write("an output of just ux-walk; the next play may replace it\n")
     env["LOQUAX_UX_WALK_PLAY"] = os.path.abspath(args.play)
     env["LOQUAX_UX_WALK_OUT"] = os.path.abspath(out)
     if args.store:
         env["LOQUAX_UX_WALK_STORE"] = os.path.abspath(args.store)
-    done = cargo("gui::ux_way::the_ux_walk_plays_a_way", env)
+    done = cargo(os.environ.get("UX_WALK_PLAY_FILTER", "gui::ux_way::the_ux_walk_plays_a_way"), env)
     with open(os.path.join(out, "walk.log"), "w") as log:
         log.write(done.stdout + done.stderr)
-    # A red rule fails the test after writing its rows; anything else
-    # that stops it is the walk's failure.
-    if done.returncode != 0 and "ux-walk" not in done.stdout + done.stderr:
+    try:
+        walk_driver.check_run(done.returncode, done.stdout + done.stderr, MARKER, "the play")
+    except walk_driver.WalkDidNotRun as err:
         sys.stderr.write(done.stderr[-4000:])
-        raise RuntimeError("the play did not run; see walk.log")
+        print(f"FAIL {err}; see {out}/walk.log")
+        return 1
     rows = read_rows(out)
+    if not rows:
+        print(f"FAIL the play wrote no verdict rows; see {out}/walk.log")
+        return 1
     refused = False
     try:
         ok, lines = walk_ratchet.apply("ux-walk", "ux-walk", rows, complete=False)

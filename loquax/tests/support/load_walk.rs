@@ -2731,6 +2731,7 @@ pub fn rules(walk: &Walk) -> Vec<Verdict> {
             if a.inside
                 && a.centre == b.centre
                 && a.zoom_milli == b.zoom_milli
+                && a.size == b.size
                 && a.filled
                 && b.filled
                 && hash_of(&a.crop) != hash_of(&b.crop)
@@ -4076,6 +4077,7 @@ pub fn run_and_report(set: &str) -> Vec<String> {
         std::fs::create_dir_all(out).expect("the out directory");
         std::fs::write(out.join(format!("rows-load-{set}.tsv")), &rows).expect("the rows");
     }
+    eprintln!("load-walk-complete {set}");
     failed
 }
 
@@ -4253,6 +4255,7 @@ fn the_load_walk_selftest_fires_every_rule() {
         std::fs::create_dir_all(out).expect("the out directory");
         std::fs::write(out.join("rows-load-selftest.tsv"), &rows).expect("the rows");
     }
+    eprintln!("load-walk-complete selftest");
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

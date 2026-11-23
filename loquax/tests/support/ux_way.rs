@@ -1003,6 +1003,7 @@ fn the_ux_walk_plays_a_way() {
         play(&way, store.as_deref(), Some(&out.join("frames"))).unwrap_or_else(|e| panic!("{e}"));
     let verdicts = way_rules(&played);
     write_play(&played, &verdicts, &out).expect("the outputs");
+    eprintln!("ux-walk-complete {name}");
     let mut failed = Vec::new();
     for v in &verdicts {
         eprintln!(
