@@ -1373,3 +1373,33 @@ fn a_pathless_initiator_adopts_the_proof_hop_count_without_a_warning() {
         "the adoption stays visible in the journal at debug.\n--- logs ---\n{logs}"
     );
 }
+
+/// Order 2022 (audit of 2002 finding 5): a path learned between connect and
+/// proof already carries the proof's count. Only the LINK adopts it —
+/// `PathRebalance::Unchanged` — so the line must not claim a rebalance of
+/// link AND path, and the expected correction of a pathless guess must not
+/// WARN.
+#[test]
+fn audit_a_path_learned_before_the_proof_does_not_claim_a_rebalance() {
+    let mut established = false;
+    let ((), logs) = with_captured_logs(|| {
+        let (mut responder, dest_r, signing_key, announce, _short, _heal) = make_responder();
+        let mut initiator = make_transport_node();
+        let i_iface = add_iface(&mut initiator, "I_to_R", false);
+        let r_iface = add_iface(&mut responder, "R_to_I", false);
+        let (_link, routed, out) = initiator.connect(dest_r, &signing_key).expect("connect");
+        assert!(!routed, "precondition: pathless at connect");
+        let request = one_packet(&out);
+        let _ = initiator.handle_packet(InterfaceId(i_iface), &announce);
+        assert_eq!(initiator.transport().hops_to(dest_r.as_bytes()), Some(1));
+        let out = responder.handle_packet(InterfaceId(r_iface), &request);
+        let proof = one_packet(&out);
+        let out = initiator.handle_packet(InterfaceId(i_iface), &proof);
+        established = has_link_established(&out);
+    });
+    assert!(established, "the link must establish.\n{logs}");
+    assert!(
+        !logs.contains("rebalanced link and path"),
+        "nothing was rebalanced, the entry already held the proof's count.\n{logs}"
+    );
+}

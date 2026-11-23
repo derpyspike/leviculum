@@ -18,7 +18,7 @@ The node box is the one `Box<NodeCore<Entropy, EmbassyClock,
 EmbeddedStorage>>` the firmware allocates at boot (`Entropy` since 959,
 `RawHwRng` before; both are zero-sized, so the box did not move). It is the same type
 on the T114, the RAK4631 and the solar node, and it measures the same
-on all three: **31 744 B** since 1380 (31 752 B since 981, 31 744 B since 867, 31 736 B since 860, 31 712 B since #852, 31 704 B since #666, 31 696 B at 68429da6), read as `size_of` of that type
+on all three: **31 752 B** since order 2022 (31 744 B since 1380, 31 752 B since 981, 31 744 B since 867, 31 736 B since 860, 31 712 B since #852, 31 704 B since #666, 31 696 B at 68429da6), read as `size_of` of that type
 in the release build of each binary (`cargo build --release --features
 bsp-t114 --bin t114`, and the `bsp-rak4631,rak-baseboard` and
 `bsp-solarnode` equivalents) off a compile error that prints it. At
@@ -41,7 +41,7 @@ The field T114 on ed0754e4 (2026-10-07) printed `node_box=31152` and
 
 | Term | Per entry | Cap | Total | Source |
 |---|---:|---:|---:|---|
-| Node box, `NodeCore` | | 1 | **31 744** | `NODE_BOX_BYTES`, measured |
+| Node box, `NodeCore` | | 1 | **31 752** | `NODE_BOX_BYTES`, measured |
 | of which `EmbeddedStorage` | | 1 | 29 968 | measured |
 | `packet_cache` + `packet_cache_prev` | 16 B key | 2 × 256 | 11 272 | measured, 5 636 each |
 | `known_identities` | `Identity` 504 B, 533 B a slot | 8 | 4 264 | measured |
@@ -72,10 +72,10 @@ The field T114 on ed0754e4 (2026-10-07) printed `node_box=31152` and
 | of which one incoming resource | 8 192 | 1 | 8 192 | `MAX_INCOMING_RESOURCE_BYTES` |
 | **Total** | | | **98 288** | `budget_total` |
 | **Heap** | | | **98 304** | `HEAP_SIZE` |
-| **Slack** | | | **16** | `budget_slack` |
+| **Slack** | | | **8** | `budget_slack` |
 | **Boot serve cap** | | | **0** | `budget_serve_cap` |
 
-The heap is full but for 16 B: 31 696 B was exactly the node box at
+The heap is full but for 8 B: 31 696 B was exactly the node box at
 which four links fit with nothing left, #662 took 16 B a link out
 of `Link` (the RTT retry state), so the boundary now sits at 31 760 B
 (`max_endpoint_links_at_its_boundaries`), and #666 spent 8 B of the
@@ -85,10 +85,12 @@ link-layer drop counters in `TransportStats`, 867 8 B more on two
 resource-refusal counters there, 981 8 B more on the boxed
 torn-down-interface tombstones in `Transport`, and 1380 gave 8 B back
 by boxing the path-choice evidence map, 12 B inline, beside the
-per-interface declaration it added (never allocated on a board). 17 more bytes in
-`NodeCore`, or more than 4 B a link in `per_link`, cost an endpoint link
+per-interface declaration it added (never allocated on a board), and
+order 2022 spent 8 B on the truncated drop-summary signature that
+stayed when the path-request answer budget was reverted. 9 more bytes in
+`NodeCore`, or more than 2 B a link in `per_link`, cost an endpoint link
 and fail the binaries' `MAX_ENDPOINT_LINKS >= ble::MAX_LINKS` assert at
-compile time. 16 B funds no serve, so the boot serve cap is still 0 B and the propagation
+compile time. 8 B funds no serve, so the boot serve cap is still 0 B and the propagation
 role serves only what the live heap funds at each `/get`
 (`live_serve_cap`).
 
@@ -98,7 +100,7 @@ Answering one `/get` costs the board a transient of its own: the record
 it streams, one part's scratch and the encrypted transfer
 (`serve_peak_bytes` in `leviculum-lxmf/src/propagation_node.rs`). At the
 announced cap that is `SERVE_PEAK_BYTES`, **17 264 B**, and the plan
-above funds none of it: the serve reserve is 0 and the slack is 16 B.
+above funds none of it: the serve reserve is 0 and the slack is 8 B.
 Every boot says so in one line after `HEAP_BUDGET`:
 
 ```text

@@ -228,13 +228,12 @@ identity does not move onto this device by itself. The run then prints
 The replay is lnsd answering from its cache: a path request from a local
 client for a destination the path table holds is answered with the cached
 announce, sent to the requesting interface alone, and the handler returns
-without forwarding the request (`handle_path_request`,
-`leviculum-core/src/transport.rs#Transport::pr_answer_budget_spend`, the local-client arm at
-`:12157-12202`, the send at `:12195`; pinned by
-`test_path_request_from_local_client_returns_cached_announce`, `:30745`,
+without forwarding the request (the local-client cached arm of
+`leviculum-core/src/transport.rs#Transport::handle_path_request`; pinned by
+`leviculum-core/src/transport.rs#test_path_request_from_local_client_returns_cached_announce`,
 which asserts no send to the network interface and no
 broadcast). A table entry whose cached announce was evicted falls through
-and is forwarded (`:12211-12218`), so such an entry costs one request on
+and is forwarded, so such an entry costs one request on
 the network.
 
 Limits, measured and reasoned:

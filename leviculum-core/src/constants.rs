@@ -205,17 +205,6 @@ pub const LOCAL_REBROADCASTS_MAX: u8 = 2;
 pub const LINK_TIMEOUT_MS: u64 = 900_000;
 
 /// Grace period before sending a path response (milliseconds)
-/// Answered path requests one interface may spend per
-/// [`PR_ANSWER_BUDGET_WINDOW_MS`] window (order 2002). Bounds the damage
-/// of a requester in a loop (miauhaus: 765 requests a second over a fixed
-/// set, about 1 ms of answer CPU each) while staying invisible to a
-/// conforming client, whose automated repeats run at 20 s per destination
-/// (`PATH_REQUEST_MIN_INTERVAL_MS`, the reference's `PATH_REQUEST_MI`).
-pub const PR_ANSWER_BUDGET_PER_WINDOW: u32 = 50;
-
-/// The window [`PR_ANSWER_BUDGET_PER_WINDOW`] is spent over.
-pub const PR_ANSWER_BUDGET_WINDOW_MS: u64 = 10_000;
-
 /// Equivalent to Python's PATH_REQUEST_GRACE = 0.4 (seconds)
 pub const PATH_REQUEST_GRACE_MS: u64 = 400;
 

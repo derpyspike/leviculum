@@ -901,7 +901,9 @@ impl PropagationRuntime {
     }
 
     /// Request a fresh announce for propagation metadata whose corresponding
-    /// Core identity is missing, then immediately forget the orphan. Python's
+    /// Core identity is missing, then forget the orphan — but only once the
+    /// request really transmitted: inside the 20 s throttle the node stays
+    /// known and a later tick asks (order 2022). Python's
     /// `Identity.known_destinations` stores the key and app-data atomically,
     /// so it cannot retain this inconsistent state. Removing it after emitting
     /// the request restores that invariant and makes recovery one-shot; a
@@ -942,6 +944,15 @@ impl PropagationRuntime {
             .collect::<Vec<_>>();
         let mut output = TickOutput::default();
         for destination in orphaned {
+            // The throttle may hold the request entirely (one automated
+            // request per destination per 20 s): then nothing is on the
+            // air, nothing can answer, and forgetting the node here would
+            // lose it for good (order 2022, audit of 2002 finding 7). The
+            // node stays known until a tick in an open interval really
+            // asks; only that request runs the one-shot forget.
+            if !node.path_request_due(&destination) {
+                continue;
+            }
             output.merge(node.request_path(&destination));
             self.transport.forget_known_node(&destination);
         }

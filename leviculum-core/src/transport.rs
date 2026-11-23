@@ -50,8 +50,7 @@ use crate::constants::{
     MAX_QUEUED_ANNOUNCES_PER_INTERFACE, MAX_RANDOM_BLOBS, MGMT_ANNOUNCE_INTERVAL_MS, MS_PER_SECOND,
     MTU, PATHFINDER_EXPIRY_SECS, PATHFINDER_G_MS, PATHFINDER_MAX_HOPS, PATHFINDER_MAX_WIRE_HOPS,
     PATHFINDER_RETRIES, PATHFINDER_RW_MS, PATH_REQUEST_GRACE_MS, PATH_REQUEST_MIN_INTERVAL_MS,
-    PENDING_LOCAL_PR_EXPIRY_MS, PR_ANSWER_BUDGET_PER_WINDOW, PR_ANSWER_BUDGET_WINDOW_MS,
-    RATCHET_SIZE, RECEIPT_TIMEOUT_DEFAULT_MS, REVERSE_TABLE_EXPIRY_MS,
+    PENDING_LOCAL_PR_EXPIRY_MS, RATCHET_SIZE, RECEIPT_TIMEOUT_DEFAULT_MS, REVERSE_TABLE_EXPIRY_MS,
     SHARED_INSTANCE_FIRST_HOP_ANSWER_TTL_MS, TRUNCATED_HASHBYTES, UNKNOWN_BITRATE_ASSUMPTION_BPS,
 };
 
@@ -2038,17 +2037,6 @@ pub struct TransportStats {
     // cannot answer — the 2026-09-28 live capture's two dead helpers, 0.4
     // fresh-tag frames a second onto LoRa and serial, for hours.
     pub(crate) path_request_retry_withheld: u32,
-    // NOT a drop counter and deliberately outside `packets_dropped`, like
-    // its two siblings above: path requests that would have been answered
-    // (local destination, cached local-client answer, or a transport node's
-    // deferred rebroadcast) but fell outside the receiving interface's
-    // answer budget (order 2002). Nothing is discarded that a conforming
-    // requester will miss: its repeat, at the reference's 20 s automated
-    // cadence, lands in a fresh window and is answered. Non-zero names an
-    // interface asking faster than any conforming client does — miauhaus
-    // measured 765 requests a second over a fixed set, each answered at
-    // about 1 ms of CPU. u32 saturating, as `path_request_retry_withheld`.
-    pub(crate) path_request_answers_withheld: u32,
 }
 
 /// Classified reason for a dropped packet (OBS-2b).
@@ -3271,10 +3259,6 @@ pub struct Transport<C: Clock, S: Storage> {
 
     /// Timestamp of last path table snapshot log (for diagnostic tracing)
     last_path_snapshot_ms: u64,
-    /// Per-interface window of answered path requests (order 2002): the
-    /// window's start and how many answers it has spent. See
-    /// [`Self::pr_answer_budget_spend`].
-    interface_pr_answers: BTreeMap<usize, (u64, u32)>,
     /// The drop-counter signature (`packets_dropped` plus the three
     /// outside-`total` counters) the last emitted `PKT_DROP_SUMMARY`
     /// carried. The summary fires on the 10 s cadence only while something
@@ -3287,8 +3271,8 @@ pub struct Transport<C: Clock, S: Storage> {
     /// u32, the u64 sum truncated: the counters only grow, so two
     /// cadences' sums differ unless more than 2^32 events landed between
     /// them — over 400 million a second — and a `u64` (16 bytes as the
-    /// niche-less `Option<u64>` this began as) overran the 16-byte slack
-    /// the boards' heap census had for this whole order.
+    /// niche-less `Option<u64>` this began as) is heap the boards' census
+    /// (`leviculum-nrf/heap-budget`) can put toward a link instead.
     last_drop_summary_signature: u32,
     last_path_entries_dump_ms: u64,
 
@@ -3724,7 +3708,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             events: Vec::new(),
             stats: TransportStats::default(),
             last_path_snapshot_ms: 0,
-            interface_pr_answers: BTreeMap::new(),
             last_drop_summary_signature: u32::MAX,
             last_path_entries_dump_ms: 0,
             emission_floor: None,
@@ -5464,8 +5447,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 .packets_dropped
                 .wrapping_add(u64::from(self.stats.lr_local_client_redirect))
                 .wrapping_add(self.stats.path_request_pending_suppressed)
-                .wrapping_add(u64::from(self.stats.path_request_retry_withheld))
-                .wrapping_add(u64::from(self.stats.path_request_answers_withheld));
+                .wrapping_add(u64::from(self.stats.path_request_retry_withheld));
             let drop_signature = drop_signature as u32;
             if self.last_drop_summary_signature != drop_signature {
                 self.last_drop_summary_signature = drop_signature;
@@ -5514,10 +5496,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     // Full-mode discovery window is airtime saved, not a packet
                     // lost, and it rides this line for the same operator.
                     path_request_retry_withheld = self.stats.path_request_retry_withheld,
-                    // Outside `total` likewise (order 2002): a withheld answer
-                    // is this node bounding its own output, not a packet lost;
-                    // the conforming requester's 20 s repeat is served.
-                    path_request_answers_withheld = self.stats.path_request_answers_withheld,
                 );
             }
         }
@@ -6631,7 +6609,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// recall source is the cached announce for the destination
     /// (`get_announce_cache`, keyed by destination hash, holding the raw announce
     /// whose payload starts with the 64-byte public key), the same source the
-    /// link-request path uses at transport.rs:4675. A destination with no cached
+    /// link-request path uses at transport.rs:4658. A destination with no cached
     /// announce cannot be associated with an identity, so it is left untouched,
     /// exactly as Python keeps a path whose `Identity.recall` returns `None`.
     ///
@@ -10213,16 +10191,28 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         on_interface: Option<usize>,
         tag: &[u8; TRUNCATED_HASHBYTES],
     ) -> Result<(), TransportError> {
-        let now = self.clock.now_ms();
         self.distrust_offline_path(dest_hash);
 
         // Rate limiting
-        if let Some(last_request) = self.storage.get_path_request_time(dest_hash) {
-            if now.saturating_sub(last_request) < PATH_REQUEST_MIN_INTERVAL_MS {
-                return Ok(());
-            }
+        if !self.path_request_due(dest_hash) {
+            return Ok(());
         }
         self.send_path_request(dest_hash, on_interface, None, tag)
+    }
+
+    /// Whether [`Self::request_path`] would transmit now, or hold the
+    /// request under the per-destination minimum interval
+    /// ([`PATH_REQUEST_MIN_INTERVAL_MS`]). The throttled call returns `Ok`
+    /// either way, so a caller whose follow-up work is only correct after
+    /// a request really left (the orphan refresh forgetting a propagation
+    /// node, order 2022, audit of 2002 finding 7) asks this first.
+    pub fn path_request_due(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
+        match self.storage.get_path_request_time(dest_hash) {
+            Some(last_request) => {
+                self.clock.now_ms().saturating_sub(last_request) >= PATH_REQUEST_MIN_INTERVAL_MS
+            }
+            None => true,
+        }
     }
 
     /// [`request_path`](Self::request_path) without the per-destination
@@ -12588,50 +12578,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         Ok(buf[..len].to_vec())
     }
 
-    /// Spend one answered path request from `interface_index`'s budget.
-    ///
-    /// `true` says answer; `false` says the interface has used its window
-    /// ([`PR_ANSWER_BUDGET_PER_WINDOW`] answers per
-    /// [`PR_ANSWER_BUDGET_WINDOW_MS`]) and this one is withheld, counted
-    /// in `path_request_answers_withheld` (on the `PKT_DROP_SUMMARY`
-    /// line), never logged per packet (order 2002).
-    ///
-    /// The budget bounds the DAMAGE of a requester in a loop — the
-    /// miauhaus mailbox asked lnsd 765 times a second over a fixed set,
-    /// about 1 ms of answer CPU each, a core burnt for five days — while
-    /// staying invisible to a conforming peer: the reference's automated
-    /// requests repeat at 20 s per destination (`PATH_REQUEST_MI`,
-    /// Transport.py:83), so even a client holding paths to 2,000 nodes
-    /// spends well under the window's budget at that cadence, and a
-    /// withheld answer is served on the repeat in a later window.
-    /// Semantic compatibility holds: answering a path request is
-    /// best-effort in the reference too (an unanswered request is the
-    /// normal case for an unknown destination, and the requester's own
-    /// retry cadence covers a missing answer).
-    ///
-    /// Per interface and not per requester, because the interface is the
-    /// unit this node can account (a shared-instance socket, a radio).
-    /// This is no medium quirk kept out of the interface layer — it is
-    /// the answering node bounding its own output where the answer is
-    /// produced, the same for every medium.
-    fn pr_answer_budget_spend(&mut self, interface_index: usize) -> bool {
-        let now = self.clock.now_ms();
-        let window = self
-            .interface_pr_answers
-            .entry(interface_index)
-            .or_insert((now, 0));
-        if now.saturating_sub(window.0) >= PR_ANSWER_BUDGET_WINDOW_MS {
-            *window = (now, 0);
-        }
-        if window.1 >= PR_ANSWER_BUDGET_PER_WINDOW {
-            self.stats.path_request_answers_withheld =
-                self.stats.path_request_answers_withheld.saturating_add(1);
-            return false;
-        }
-        window.1 += 1;
-        true
-    }
-
     fn handle_path_request(
         &mut self,
         packet: Packet,
@@ -12742,10 +12688,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
         // 1. Check if it's a local destination
         if self.local_destinations.contains(&requested_hash) {
-            // Order 2002: every answer arm spends the interface's budget.
-            if !self.pr_answer_budget_spend(interface_index) {
-                return Ok(());
-            }
             crate::tracing::debug!(
                 "Answering path request for <{}> on {}, destination is local",
                 HexShort(&requested_hash),
@@ -12817,11 +12759,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
         if from_local && self.storage.get_path(&requested_hash).is_some() {
             if let Some(cached_raw) = self.storage.get_announce_cache(&requested_hash).cloned() {
-                // Order 2002: the cached answer spends the budget too — this
-                // is the arm the miauhaus mailbox hit 765 times a second.
-                if !self.pr_answer_budget_spend(interface_index) {
-                    return Ok(());
-                }
                 // Convert cached Header1 announce to Header2 with the daemon's
                 // transport_id and the stored path-table hops. This is required because
                 // Python shared instance clients use hops to decide routing:
@@ -12909,10 +12846,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     }
                 }
 
-                // Order 2002: a deferred rebroadcast is an answer as well.
-                if !self.pr_answer_budget_spend(interface_index) {
-                    return Ok(());
-                }
                 crate::tracing::debug!(
                     "Answering path request for <{}> on {}, path is known",
                     HexShort(&requested_hash),
@@ -12943,7 +12876,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // Emit the STORED path-table count, matching Python
                 // Transport.py:2956 (`packet.hops = path_table[dst][IDX_PT_HOPS]`).
                 // The cached raw's hop byte is the PRE-increment wire value
-                // (`stored - 1`): the receipt increment (`transport.rs:2984`) only
+                // (`stored - 1`): the receipt increment (`transport.rs:2972`) only
                 // touches the in-memory packet, never the raw buffer stashed by
                 // `set_announce_cache`. Using it here would put `stored - 1` on the
                 // wire and every peer that learns via this response would be one hop
@@ -19381,7 +19314,7 @@ mod tests {
             // stored timebase, must be rejected. Acceptance is observed via
             // the PathFound event, which fires only when the table updates.
             // (The rejected blob is still RECORDED for replay detection —
-            // `random_blobs` (transport.rs:8307), a deliberate anti-replay
+            // `random_blobs` (leviculum-core/src/transport.rs#Transport::handle_announce_inner), a deliberate anti-replay
             // extension — so the blob count is not a rejection indicator.)
             transport
                 .clock
@@ -33338,74 +33271,6 @@ mod tests {
             );
             // No outgoing PR was sent on iface 0.
             assert_eq!(iface0.outgoing_pr_frequency, 0.0);
-        }
-
-        /// Order 2002: the reference's automated request cadence — one
-        /// request per destination per 20 s (`PATH_REQUEST_MI`,
-        /// Transport.py:83) — never meets the answer budget.
-        #[test]
-        fn a_conforming_request_cadence_never_meets_the_answer_budget() {
-            let mut transport = make_transport();
-            let requested = [7u8; TRUNCATED_HASHBYTES];
-            transport.register_destination(requested);
-
-            for round in 0u8..20 {
-                if round > 0 {
-                    transport.clock.advance(20_000);
-                }
-                let p = make_path_request_packet(&transport, requested, [round; 16]);
-                transport.handle_path_request(p, 0).unwrap();
-            }
-            let answered = transport
-                .drain_events()
-                .filter(|e| matches!(e, TransportEvent::PathRequestReceived { .. }))
-                .count();
-            assert_eq!(answered, 20, "every 20 s repeat is answered");
-            assert_eq!(
-                transport.stats.path_request_answers_withheld, 0,
-                "the budget never bites a conforming requester"
-            );
-        }
-
-        /// Order 2002: a requester in a loop (miauhaus: 765 a second over a
-        /// fixed set) is answered at most the budget per window, the rest is
-        /// counted — and the next window answers again.
-        #[test]
-        fn a_path_request_storm_is_answered_the_budget_per_window() {
-            let mut transport = make_transport();
-            let requested = [8u8; TRUNCATED_HASHBYTES];
-            transport.register_destination(requested);
-
-            for n in 0u16..300 {
-                transport.clock.advance(10);
-                let mut tag = [0u8; TRUNCATED_HASHBYTES];
-                tag[..2].copy_from_slice(&n.to_be_bytes());
-                let p = make_path_request_packet(&transport, requested, tag);
-                transport.handle_path_request(p, 0).unwrap();
-            }
-            let answered = transport
-                .drain_events()
-                .filter(|e| matches!(e, TransportEvent::PathRequestReceived { .. }))
-                .count();
-            assert_eq!(
-                answered, PR_ANSWER_BUDGET_PER_WINDOW as usize,
-                "one window's budget bounds the storm's answers"
-            );
-            assert_eq!(
-                transport.stats.path_request_answers_withheld,
-                300 - PR_ANSWER_BUDGET_PER_WINDOW,
-                "every withheld answer is counted, no line per packet"
-            );
-
-            // The next window serves the conforming repeat.
-            transport.clock.advance(PR_ANSWER_BUDGET_WINDOW_MS + 1);
-            let p = make_path_request_packet(&transport, requested, [0xEE; 16]);
-            transport.handle_path_request(p, 0).unwrap();
-            let answered_after = transport
-                .drain_events()
-                .filter(|e| matches!(e, TransportEvent::PathRequestReceived { .. }))
-                .count();
-            assert_eq!(answered_after, 1, "a fresh window answers again");
         }
 
         #[test]

@@ -41,6 +41,11 @@ pub(super) struct LinkRetryState {
     /// (Codeberg #327: a field log that showed one request and a death, with
     /// no way to tell that two more requests had gone out unlogged).
     pub attempt: u8,
+    /// When attempt 1 left, on the transport clock. Carried across the
+    /// re-key: a pathless link's overall deadline (its unknown-hops
+    /// window) counts from here, while each attempt retransmits on the
+    /// one-hop cadence (order 2022, audit of 2002 finding 3).
+    pub first_attempt_at_ms: u64,
 }
 
 /// The state of split request and response bodies (Codeberg #666), boxed
@@ -494,6 +499,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             LinkRetryState {
                 remaining: retries,
                 attempt: 1,
+                first_attempt_at_ms: now_ms,
             },
         );
 
@@ -1389,29 +1395,76 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             let path_rebalance = self
                 .transport
                 .rebalance_path_hops(dest_hash.as_bytes(), packet.hops);
-            if matches!(path_rebalance, crate::transport::PathRebalance::NoEntry) {
-                // No path entry means the link's count was the pathless
-                // default, not a promise the network broke: a client without
-                // a path guesses, and the validated proof correcting the
-                // guess is the expected case, 2634 of 2645 occurrences on
-                // miauhaus (order 2002). Nothing was rebalanced — only the
-                // link adopted the proof's count.
-                crate::tracing::debug!(
-                    link = %HexShort(link_id.as_bytes()),
-                    dest = %HexShort(dest_hash.as_bytes()),
-                    packet_hops = packet.hops,
-                    link_hops_before = hops_before,
-                    "LRPROOF link adopted the validated proof's hop count (no path entry, link hops was the pathless default)"
-                );
-            } else {
-                crate::tracing::warn!(
-                    link = %HexShort(link_id.as_bytes()),
-                    dest = %HexShort(dest_hash.as_bytes()),
-                    packet_hops = packet.hops,
-                    link_hops_before = hops_before,
-                    path_rebalance = ?path_rebalance,
-                    "LRPROOF hop asymmetry at link terminus: rebalanced link and path to the validated proof's hop count (#330)"
-                );
+            // The line says what happened, per outcome (order 2022, audit of
+            // 2002 finding 5): only `Adopted` rebalanced the path, so only
+            // it may say "rebalanced", and only it warns of an asymmetry the
+            // network sprang on us. The expected corrections — a pathless
+            // guess, a path learned or evicted between connect and proof —
+            // stay visible at debug; the #332 refusal keeps WARN because the
+            // route disagreement it reports remains.
+            match path_rebalance {
+                crate::transport::PathRebalance::Adopted { .. } => {
+                    crate::tracing::warn!(
+                        link = %HexShort(link_id.as_bytes()),
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        packet_hops = packet.hops,
+                        link_hops_before = hops_before,
+                        path_rebalance = ?path_rebalance,
+                        "LRPROOF hop asymmetry at link terminus: rebalanced link and path to the validated proof's hop count (#330)"
+                    );
+                }
+                crate::transport::PathRebalance::HeldForNextHop { .. } => {
+                    crate::tracing::warn!(
+                        link = %HexShort(link_id.as_bytes()),
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        packet_hops = packet.hops,
+                        link_hops_before = hops_before,
+                        path_rebalance = ?path_rebalance,
+                        "LRPROOF hop asymmetry at link terminus: link adopted the validated proof's hop count, the path entry refused it to keep its relay routable (#332)"
+                    );
+                }
+                crate::transport::PathRebalance::Unchanged { .. } => {
+                    // The entry already carries the proof's count: the path
+                    // was learned between connect and proof, and only the
+                    // link's stale figure moved. Nothing was rebalanced.
+                    crate::tracing::debug!(
+                        link = %HexShort(link_id.as_bytes()),
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        packet_hops = packet.hops,
+                        link_hops_before = hops_before,
+                        "LRPROOF link adopted the validated proof's hop count (the path entry already carried it)"
+                    );
+                }
+                crate::transport::PathRebalance::NoEntry
+                    if hops_before == crate::constants::PATHFINDER_MAX_HOPS =>
+                {
+                    // No path entry and the unknown-hops figure on the link:
+                    // a client without a path guesses, and the validated
+                    // proof correcting the guess is the expected case, 2634
+                    // of 2645 occurrences on miauhaus (order 2002). Nothing
+                    // was rebalanced — only the link adopted the proof's
+                    // count.
+                    crate::tracing::debug!(
+                        link = %HexShort(link_id.as_bytes()),
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        packet_hops = packet.hops,
+                        link_hops_before = hops_before,
+                        "LRPROOF link adopted the validated proof's hop count (no path entry, link hops was the pathless default)"
+                    );
+                }
+                crate::transport::PathRebalance::NoEntry => {
+                    // No path entry, but the link's count is not the
+                    // pathless default: it came from a path evicted after
+                    // connect froze it. The link adopts the proof's count;
+                    // there is no entry left to rebalance.
+                    crate::tracing::debug!(
+                        link = %HexShort(link_id.as_bytes()),
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        packet_hops = packet.hops,
+                        link_hops_before = hops_before,
+                        "LRPROOF link adopted the validated proof's hop count (no path entry any more, the link's count came from a path evicted after connect)"
+                    );
+                }
             }
         }
 
@@ -4061,12 +4114,35 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let timed_out: Vec<LinkId> = self
             .links
             .iter()
-            .filter(|(_, link)| {
+            .filter(|(id, link)| {
                 let Some(started_at) = link.pending_since_ms() else {
                     return false;
                 };
-                now_ms.saturating_sub(started_at)
-                    > link.establishment_timeout_ms_with(timeout_override)
+                let elapsed = now_ms.saturating_sub(started_at);
+                let window = link.establishment_timeout_ms_with(timeout_override);
+                // A pathless initiator link separates its two clocks (order
+                // 2022, audit of 2002 finding 3): the unknown-hops window is
+                // the OVERALL deadline, counted from attempt 1, so a distant
+                // peer's slow proof is waited for — but a request lost on
+                // the air is retransmitted on the one-hop cadence inside it,
+                // not after it. The test-only override keeps its old single-
+                // threshold meaning.
+                if timeout_override.is_none()
+                    && link.is_initiator()
+                    && link.hops() == crate::constants::PATHFINDER_MAX_HOPS
+                {
+                    if let Some(retry) = self.link_retry_state.get(*id) {
+                        if now_ms.saturating_sub(retry.first_attempt_at_ms) > window {
+                            return true;
+                        }
+                        if retry.remaining > 0 {
+                            return elapsed > link.pathless_retransmit_interval_ms();
+                        }
+                        // The last attempt waits out the deadline above.
+                        return false;
+                    }
+                }
+                elapsed > window
             })
             .map(|(id, _)| *id)
             .collect();
@@ -4077,6 +4153,19 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .get(&link_id)
                 .map(|l| (l.is_initiator(), *l.destination_hash()))
                 .unwrap_or((false, DestinationHash::new([0; 16])));
+
+            // Past the overall deadline nothing is retransmitted: the
+            // cull below runs even with retries in hand (order 2022).
+            let deadline_passed = timeout_override.is_none()
+                && self
+                    .links
+                    .get(&link_id)
+                    .zip(self.link_retry_state.get(&link_id))
+                    .is_some_and(|(link, retry)| {
+                        link.hops() == crate::constants::PATHFINDER_MAX_HOPS
+                            && now_ms.saturating_sub(retry.first_attempt_at_ms)
+                                > link.establishment_timeout_ms_with(timeout_override)
+                    });
 
             // Link request retry: if this is an initiator link and
             // retries remain, resend the link request and reset the timeout.
@@ -4090,7 +4179,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             // a new RNS.Link (Python itself never retries internally).
             // The link is re-keyed in `links` under the new id; ids
             // already handed to callers resolve via `link_id_aliases`.
-            if is_initiator {
+            if is_initiator && !deadline_passed {
                 let retries_left = self
                     .link_retry_state
                     .get(&link_id)

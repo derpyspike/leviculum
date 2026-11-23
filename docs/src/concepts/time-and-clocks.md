@@ -93,7 +93,7 @@ construction:
 
 The clockless arm of the implementation already has this shape: a
 learned floor advanced by the monotonic clock, inside
-`Transport::emission_secs` (`leviculum-core/src/transport.rs:5918`).
+`Transport::emission_secs` (`leviculum-core/src/transport.rs#Transport::emission_secs`).
 On std platforms the same estimate answers from the OS: the
 `SystemClock` implementation of `wall_unix_secs`
 (`leviculum-std/src/clock.rs:49`) reads `SystemTime`, with the
@@ -101,7 +101,7 @@ anchor-keeping delegated to the OS and its NTP discipline.
 
 ## One value, one producer
 
-`Transport::emission_secs` (`leviculum-core/src/transport.rs:5918`)
+`Transport::emission_secs` (`leviculum-core/src/transport.rs#Transport::emission_secs`)
 is the single point that turns the calendar estimate into the
 unix-seconds value for wire fields that peers compare across our
 process lifetimes: announce emission timestamps, built by
@@ -271,9 +271,9 @@ rule; skipping it re-introduces two regressions by accident.
 **Implementation status.** The lower bound is the build timestamp
 (Codeberg #247): `leviculum-core/build.rs` embeds it, `BUILD_UNIX_SECS`
 (`leviculum-core/src/constants.rs#BUILD_UNIX_SECS`) carries it, and `EMISSION_SANITY_FLOOR_SECS`
-(`constants.rs:693`) is the bound the filter applies — the build stamp,
+(`leviculum-core/src/constants.rs#EMISSION_SANITY_FLOOR_SECS`) is the bound the filter applies — the build stamp,
 floored by the old fixed date `EMISSION_PLAUSIBLE_MIN_SECS`
-(`constants.rs:667`, 2020) so a bogus `SOURCE_DATE_EPOCH` cannot lower
+(`leviculum-core/src/constants.rs#EMISSION_PLAUSIBLE_MIN_SECS`, 2020) so a bogus `SOURCE_DATE_EPOCH` cannot lower
 it. The upper bound is still the fixed date
 `EMISSION_LEARN_CEILING_SECS` (`leviculum-core/src/constants.rs#EMISSION_LEARN_CEILING_SECS`, 2200-01-01). One
 filter enforces both on learning, on host injection and on GNSS. The
@@ -424,7 +424,7 @@ also carries anchors *back*: see
   contract: this is *not* a timer source; all timeout and deadline
   arithmetic stays on the monotonic `now_ms` (`traits.rs:479`).
 - **Status:** the implementation consults this arm first when it
-  answers (`emission_secs`, `leviculum-core/src/transport.rs:5918`).
+  answers (`emission_secs`, `leviculum-core/src/transport.rs#Transport::emission_micros`).
   No current platform offers both a platform clock and GNSS or
   injection, so the difference in order has no behavioural effect
   today; a port that has both follows this ranking. The arm reports
@@ -597,7 +597,7 @@ a viewer on this node can still show what the sender claimed.
 
 **Local plausible-now, defined.** The basis is the local calendar
 estimate at receive time — `Transport::emission_secs`
-(`leviculum-core/src/transport.rs:5918`) — plus a bounded forward
+(`leviculum-core/src/transport.rs#Transport::emission_secs`) — plus a bounded forward
 tolerance for honest clock skew between sender and receiver. A stamp
 at or below basis-plus-tolerance passes as-is; above it, it is
 clamped to receive time. The tolerance is a practice parameter (see
@@ -654,7 +654,7 @@ silently drop its high bits on the wire and sort *below* every stored
 path entry — the node instantly loses path replacement everywhere.
 `EMISSION_TIMESTAMP_MAX_SECS`
 (`leviculum-core/src/constants.rs#EMISSION_TIMESTAMP_MAX_SECS`) caps it, enforced at the
-point of resolution (`transport.rs:5334`) and again at the wire
+point of resolution (`transport.rs:5317`) and again at the wire
 producer (`announce.rs:167`), so truncation is unrepresentable
 regardless of which source produced the value. Incident: Codeberg
 #160. Pinned at `test_emission_secs_saturates_at_wire_field_max`
@@ -663,12 +663,12 @@ regardless of which source produced the value. Incident: Codeberg
 ### The timebase never moves backwards, and adoption is windowed
 
 Within arm 4, an older emission never regresses the anchor
-(`emitted_secs <= current`, `leviculum-core/src/transport.rs:6171`),
+(`emitted_secs <= current`, `leviculum-core/src/transport.rs#Transport::path_table_entries`),
 and adoption is bounded by the sanity window: values above
 `EMISSION_LEARN_CEILING_SECS` (`leviculum-core/src/constants.rs#EMISSION_LEARN_CEILING_SECS`, 2200-01-01) cannot
 come from a real clock and are refused outright
-(`leviculum-core/src/transport.rs:6165`); the lower bound is the build floor
-`EMISSION_SANITY_FLOOR_SECS` (`leviculum-core/src/constants.rs:693`),
+(`leviculum-core/src/transport.rs#Transport::path_table_entries`); the lower bound is the build floor
+`EMISSION_SANITY_FLOOR_SECS` (`leviculum-core/src/constants.rs#EMISSION_SANITY_FLOOR_SECS`),
 which real time is always after, so a peer's uptime seconds and a
 dead RTC's 1999 are refused as anchors by the same filter (#247).
 Incidents: #160, #161. Pinned at
@@ -714,7 +714,7 @@ abused downwards. Pinned at
 
 Once the calendar is no longer birth-anchored, one announce may
 advance it by at
-most `EMISSION_LEARN_MAX_ADVANCE_SECS` (`constants.rs:732`, one
+most `EMISSION_LEARN_MAX_ADVANCE_SECS` (`leviculum-core/src/constants.rs#EMISSION_LEARN_MAX_ADVANCE_SECS`, one
 day), so a peer whose clock is decades wrong cannot capture the
 calendar in one announce. State the protection level honestly:
 learning runs before the per-destination announce rate limit and the
@@ -747,7 +747,7 @@ into the path table:
   Under the anchor model an "implausible own clock" collapses to "no
   anchor better than the build floor" — and that state emits too,
   per the stamping rule. The once-per-process operator warning in
-  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs:5993`) remains
+  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs:5971`) remains
   the only reaction to an implausible value — never an altered
   emission. Pinned at
   `test_own_wall_clock_is_not_plausibility_bounded_on_emission`
@@ -906,7 +906,7 @@ the platform clock, which answers for itself — and
 the number the predicates use. The rest — which neighbour, when, and
 the cohort behind a median re-anchor — is still only the
 once-per-process implausible-own-clock warning
-(`announce_emission_secs`, `leviculum-core/src/transport.rs:5993`);
+(`announce_emission_secs`, `leviculum-core/src/transport.rs:5971`);
 exposing the origin (status RPC, control-channel query) is part of
 implementing this concept on each platform.
 
@@ -921,10 +921,10 @@ reasoned commit, never load-bearing for the model itself.
   (`leviculum-core/src/constants.rs#EMISSION_LEARN_CEILING_SECS`).
 - **The lower bound** is the build timestamp and not a practice
   parameter at all; `EMISSION_PLAUSIBLE_MIN_SECS`
-  (`constants.rs:667`) survives only as the guard under it, for a
+  (`leviculum-core/src/constants.rs#EMISSION_PLAUSIBLE_MIN_SECS`) survives only as the guard under it, for a
   build stamp no firmware was ever built at.
 - **The per-announce advance cap**
-  `EMISSION_LEARN_MAX_ADVANCE_SECS` (`constants.rs:732`).
+  `EMISSION_LEARN_MAX_ADVANCE_SECS` (`leviculum-core/src/constants.rs#EMISSION_LEARN_MAX_ADVANCE_SECS`).
 - **The healing cohort**: how many distinct senders form a median,
   and how large a deviation counts as gross.
 - **The local plausible-now tolerance**: the bounded forward skew
