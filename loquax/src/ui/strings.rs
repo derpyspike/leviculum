@@ -713,6 +713,8 @@ leviculum_ui::catalogue! {
     StepPin = "scene_step_pin", "Next pin", "Nächste Stecknadel";
     SelectPin = "scene_select_pin", "Select pin", "Stecknadel wählen";
     MapDrawing = "scene_map_drawing", "Map drawing", "Kartendarstellung";
+    // 1990: the flight recorder's key. The dump stays on this machine.
+    FlightSave = "scene_flight_save", "Save the last minute (flight recorder)", "Letzte Minute sichern (Flugschreiber)";
     GlyphTest = "scene_glyph_test", "Glyph test", "Zeichentest";
     // 1385, 1419: the tracks' time window, an entry of the map's menu and
     // the single choice it opens; the default is the current movement.

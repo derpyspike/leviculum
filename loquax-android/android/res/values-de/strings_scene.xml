@@ -558,6 +558,7 @@
     <string name="scene_step_pin">Nächste Stecknadel</string>
     <string name="scene_select_pin">Stecknadel wählen</string>
     <string name="scene_map_drawing">Kartendarstellung</string>
+    <string name="scene_flight_save">Letzte Minute sichern (Flugschreiber)</string>
     <string name="scene_glyph_test">Zeichentest</string>
     <string name="scene_track_window">Zeitraum</string>
     <string name="scene_tracks_now">Aktuelle Bewegung</string>

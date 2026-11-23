@@ -451,6 +451,17 @@ pub fn home_about(host: &str, version: &str, ours: &str, started: Option<i64>, d
     );
 }
 
+/// The flight recorder wrote a dump (1990): why it tripped (`key`,
+/// `input_wait` or `frame_gap`) and where the dump lies. At INFO, so a
+/// release build says it too.
+pub fn flight_saved(reason: &str, dir: &str) {
+    tracing::info!(
+        event = "FLIGHT_SAVED",
+        reason = %scalar(reason),
+        dir = %scalar(dir),
+    );
+}
+
 /// The first eight hex characters of an address, as the log lines carry it.
 fn short_hex(address: &[u8; 16]) -> String {
     let mut hex = to_hex(address);
