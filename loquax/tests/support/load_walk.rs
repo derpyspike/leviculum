@@ -354,6 +354,11 @@ pub enum Inject {
     NoHeights,
     /// The window is never told the loads (1812): `loading_is_visible`.
     HideTreatment,
+    /// The loads are replaced by one running load about ground far from
+    /// the view (order 2008): the line it makes says nothing about the
+    /// lacking points on screen, so `loading_is_visible` must go red on
+    /// the globe too.
+    DisjointTreatment,
     /// A loading area's bar shows the clock, not the bytes (1812):
     /// `progress_moves_with_bytes`.
     FakeProgress,
@@ -827,6 +832,24 @@ impl Walk {
             .collect();
         match self.inject {
             Inject::HideTreatment => loads = Loads::default(),
+            // A running load far away (northern Australia): its line is
+            // shown, but it covers no point of the walked views.
+            Inject::DisjointTreatment => {
+                loads = Loads {
+                    areas: vec![loquax::ui::maploading::Area {
+                        bounds: Bounds {
+                            west: 1_300_000_000,
+                            south: -200_000_000,
+                            east: 1_400_000_000,
+                            north: -100_000_000,
+                        },
+                        kind: Kind::Loading { milli: 500 },
+                        bytes_done: 1,
+                        bytes: 2,
+                    }],
+                    offline: false,
+                }
+            }
             Inject::FakeProgress => {
                 for a in &mut loads.areas {
                     if let Kind::Loading { milli } = &mut a.kind {
@@ -865,11 +888,23 @@ impl Walk {
                     // ([`loquax::ui::maploading::paint`] returns nothing
                     // there by design). Its indication is the line the
                     // window's bar and the phone's chip show from the same
-                    // loads, so every point lacks it when that is silent
-                    // (order 1995, the audit of 1933).
-                    true => match loads.line(Lang::En) {
-                        Some(_) => 0,
-                        None => lack.len(),
+                    // loads — but the line only speaks for the points a
+                    // current on-screen load area covers, or for the whole
+                    // view when it says offline (order 2008, the audit of
+                    // 1995: a line about an unrelated load said nothing
+                    // about this view's lacking ground).
+                    true => match loads.offline {
+                        true => 0,
+                        false => lack
+                            .iter()
+                            .filter(|&&p| {
+                                let q = leviculum_map::mercator::unproject(p);
+                                !loads.areas.iter().any(|a| {
+                                    (a.bounds.west..=a.bounds.east).contains(&q.lon_e7)
+                                        && (a.bounds.south..=a.bounds.north).contains(&q.lat_e7)
+                                })
+                            })
+                            .count(),
                     },
                     false => lack
                         .iter()
@@ -3480,6 +3515,11 @@ pub fn selftest_cases() -> Vec<(&'static str, Inject, &'static str)> {
             "loading_is_visible",
         ),
         (
+            "disjoint-treatment",
+            Inject::DisjointTreatment,
+            "loading_is_visible",
+        ),
+        (
             "fake-progress",
             Inject::FakeProgress,
             "progress_moves_with_bytes",
@@ -3511,6 +3551,7 @@ pub fn selftest_walk(inject: Inject) -> Walk {
         // 1812: a slow source, so the view rests while it lacks data and
         // the treatment's rules have frames to judge.
         Inject::HideTreatment
+        | Inject::DisjointTreatment
         | Inject::FakeProgress
         | Inject::StaleTreatment
         | Inject::IdleTicks => {
@@ -4388,6 +4429,14 @@ fn loading_is_visible_judges_a_globe_view_by_its_line() {
     assert!(!shown.value.contains(" of 0 rested"), "{}", shown.value);
     let hidden = globe(Inject::HideTreatment);
     assert!(!hidden.pass, "the hidden line is red: {}", hidden.value);
+    // Order 2008: a line about a load elsewhere does not speak for this
+    // view's lacking points — the rule must go red, not take any line.
+    let disjoint = globe(Inject::DisjointTreatment);
+    assert!(
+        !disjoint.pass,
+        "a line about a disjoint area is red: {}",
+        disjoint.value
+    );
 }
 
 /// The render walk's autoload scenes, written when `LOQUAX_RENDER_WALK`

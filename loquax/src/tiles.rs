@@ -211,6 +211,11 @@ pub struct Stats {
     pub curved_memo: u64,
     /// Moving curved frames blitted from the memo and owed.
     pub curved_blit: u64,
+    /// Times a moving frame drew the world outline under its gaps
+    /// because no held tile covered them (order 2008): a bare tile taken
+    /// out for a stand-in fills the rest with its own pixels instead, so
+    /// this stays 0 then.
+    pub outlined_under: u64,
 }
 
 /// One frame asked of the cache.
@@ -330,8 +335,11 @@ pub struct TileCache {
     spare: Vec<u8>,
     /// The view's data is on its way ([`Self::set_awaiting`]).
     awaiting: bool,
-    /// How many regions the last progress found.
-    regions_seen: Option<usize>,
+    /// The region files the last progress found, by name and modification
+    /// time: a file not in this set is new or replaced, and the bare
+    /// tiles drawn before it could serve them go (order 2008 — a count
+    /// here missed a file removed and landed again across an epoch).
+    regions_seen: Option<Vec<(String, Option<std::time::SystemTime>)>>,
     /// Compose as before 1154, no buffer reused and no fast path: the
     /// reference a test holds the fast path to.
     #[cfg(test)]
@@ -472,6 +480,11 @@ impl TileCache {
         self.awaiting = on;
     }
 
+    /// What [`set_awaiting`](Self::set_awaiting) last said (order 2008).
+    pub fn awaiting(&self) -> bool {
+        self.awaiting
+    }
+
     /// Tiles the last frame showed that were drawn while a region in them
     /// was still arriving (1291): the frame is drawn again as it gains
     /// tiles.
@@ -490,6 +503,10 @@ impl TileCache {
             let memo = self.curved.take();
             self.clear();
             self.curved = memo.map(|m| CurvedMemo { stale: true, ..m });
+            // The files are read anew at the next progress: a file gone
+            // and landed again may carry its old name and count (order
+            // 2008), and every tile of the old epoch is gone anyway.
+            self.regions_seen = None;
         }
         let progress = self.maps.progress();
         if progress != self.progress {
@@ -504,10 +521,22 @@ impl TileCache {
             // picture on screen would go with it (order 1995).
             let regions = self.painters.first_mut().map(|p| {
                 p.refresh();
-                p.regions().len()
+                let mut files: Vec<(String, Option<std::time::SystemTime>)> = p
+                    .regions()
+                    .iter()
+                    .map(|r| (r.name.clone(), r.modified))
+                    .collect();
+                files.sort();
+                files
             });
-            let appeared = regions.is_some() && regions != self.regions_seen;
-            self.regions_seen = regions.or(self.regions_seen);
+            let appeared = match (&regions, &self.regions_seen) {
+                // A file the last progress did not see, or saw with
+                // another time, is new or replaced there.
+                (Some(now), Some(seen)) => now.iter().any(|r| !seen.contains(r)),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            self.regions_seen = regions.or(self.regions_seen.take());
             self.entries
                 .retain(|_, e| !(e.bare && (e.provisional || appeared)));
             for e in self.entries.values_mut() {
@@ -892,6 +921,7 @@ impl TileCache {
             grid.sample(&frame.view, bare, rgba, self.workers, Fill::Under);
         }
         if !covered_in(rgba, w, &owed) {
+            self.stats.outlined_under += 1;
             outline_under(
                 &frame.view,
                 frame.style.theme,
@@ -3036,6 +3066,131 @@ mod tests {
         let bare = Maps::new(Some(empty.path().to_path_buf()));
         let outline = TileCache::new(bare, BUDGET_MB << 20).compose(&frame(view, 14));
         assert!(shown.rgba == outline.rgba, "the outline, unpatched");
+    }
+
+    /// Order 2008 (the audit of 1995): a load fails or is stopped and its
+    /// file goes (`changed`), then the retry lands a file with the same
+    /// name (`arrived`). The region count is back at what the last
+    /// progress saw, so a count comparison keeps the bare tiles drawn
+    /// while the file was gone — the view stays outline though the data
+    /// is on disk. What changed must be detected by the files themselves,
+    /// not their number, across the epoch branch between two progresses.
+    #[test]
+    fn a_region_file_back_after_a_failed_load_replaces_the_bare_tiles() {
+        use crate::picture::tests::oltrarno_region;
+        let dir = tempfile::tempdir().expect("tmp");
+        oltrarno_region(&dir.path().join("auto-detail.lmr"), 15..=15, usize::MAX);
+        let coarse = dir.path().join("auto-coarse.lmr");
+        oltrarno_region(&coarse, 14..=14, 0);
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let centre = on_pixel(project(LatLon::from_degrees(43.7475, 11.272)), 14);
+        let view = ExactView::new(centre, 14 * MILLI, 200, 200);
+        let mut cache = TileCache::new(maps.clone(), BUDGET_MB << 20);
+        cache.compose(&frame(view, 14));
+        maps.arrived();
+        cache.compose(&frame(view, 14));
+        // The load is stopped: its file goes, which is an epoch change,
+        // not progress.
+        std::fs::remove_file(&coarse).expect("remove");
+        maps.changed();
+        let bare = cache.compose(&frame(view, 14));
+        // The retry lands the whole region under the same name.
+        oltrarno_region(&coarse, 14..=14, usize::MAX);
+        maps.arrived();
+        let shown = cache.compose(&frame(view, 14));
+        assert!(
+            shown.rgba != bare.rgba,
+            "the landed region's tiles replace the bare outline"
+        );
+    }
+
+    /// Order 2008 (the audit of 1995): a region file APPEARING between
+    /// two progress ticks — no epoch change, the loader only says
+    /// `arrived` — drops the bare tiles drawn before it existed, so its
+    /// data shows.
+    #[test]
+    fn a_new_region_file_by_progress_replaces_the_bare_tiles() {
+        use crate::picture::tests::oltrarno_region;
+        let dir = tempfile::tempdir().expect("tmp");
+        oltrarno_region(&dir.path().join("auto-detail.lmr"), 15..=15, usize::MAX);
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let centre = on_pixel(project(LatLon::from_degrees(43.7475, 11.272)), 14);
+        let view = ExactView::new(centre, 14 * MILLI, 200, 200);
+        let mut cache = TileCache::new(maps.clone(), BUDGET_MB << 20);
+        cache.compose(&frame(view, 14));
+        maps.arrived();
+        let bare = cache.compose(&frame(view, 14));
+        oltrarno_region(&dir.path().join("auto-coarse.lmr"), 14..=14, usize::MAX);
+        maps.arrived();
+        let shown = cache.compose(&frame(view, 14));
+        assert!(
+            shown.rgba != bare.rgba,
+            "the new region file's tiles replace the bare outline"
+        );
+    }
+
+    /// Order 2008 (finding 7 of the 1995 audit): on the moving path
+    /// (`cover_gaps`), a bare tile taken out for a stand-in that covers
+    /// only part of the view fills the rest with its own outline — no
+    /// black and no blank pixel where no stand-in reaches.
+    #[test]
+    fn a_moving_frame_with_a_partial_stand_in_shows_the_bare_outline_in_the_rest() {
+        use crate::picture::tests::oltrarno_region;
+        let dir = tempfile::tempdir().expect("tmp");
+        oltrarno_region(&dir.path().join("auto-detail.lmr"), 15..=15, usize::MAX);
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let centre = on_pixel(project(LatLon::from_degrees(43.7475, 11.272)), 15);
+        let detail = ExactView::new(centre, 15 * MILLI, 200, 200);
+        let mut cache = TileCache::new(maps.clone(), BUDGET_MB << 20);
+        assert_eq!(cache.compose(&frame(detail, 15)).missing, 0);
+        // The coarse box of the zoom out begins to arrive: no tile yet.
+        oltrarno_region(&dir.path().join("auto-coarse.lmr"), 14..=14, 0);
+        maps.arrived();
+        cache.set_awaiting(true);
+        // 400 x 400 at z14: the held z15 picture stands in for the
+        // central square only, about a quarter of the side.
+        let view = ExactView::new(on_pixel(centre, 14), 14 * MILLI, 400, 400);
+        // At rest first, so the bare z14 tiles are held.
+        cache.compose(&frame(view, 14));
+        let moving = Frame {
+            moving: true,
+            ..frame(view, 14)
+        };
+        let shown = cache.compose(&moving);
+        for (i, px) in shown.rgba.chunks_exact(4).enumerate() {
+            assert_eq!(px[3], 0xff, "pixel {i} is blank");
+            assert!(px[..3] != [0, 0, 0], "pixel {i} is black");
+        }
+        // The rest is the bare tile's own outline: the same moving frame
+        // over the arriving region alone, with nothing to stand in.
+        let alone = tempfile::tempdir().expect("tmp");
+        oltrarno_region(&alone.path().join("auto-coarse.lmr"), 14..=14, 0);
+        let bare = Maps::new(Some(alone.path().to_path_buf()));
+        let mut outline = TileCache::new(bare, BUDGET_MB << 20);
+        outline.compose(&frame(view, 14));
+        let outline = outline.compose(&moving);
+        let (stood_in, as_outline) = shown
+            .rgba
+            .chunks_exact(4)
+            .zip(outline.rgba.chunks_exact(4))
+            .fold((0usize, 0usize), |(d, s), (a, b)| match a == b {
+                true => (d, s + 1),
+                false => (d + 1, s),
+            });
+        // The z15 picture's 200 pixels are 100 at z14: at least that
+        // square differs, and well over half the frame is the outline.
+        assert!(stood_in >= 100 * 100, "the stand-in shows: {stood_in}");
+        assert!(
+            as_outline >= 400 * 400 / 2,
+            "the rest is the bare outline: {as_outline} of {}",
+            400 * 400
+        );
+        // And it is the bare tiles' own pixels that filled it: the moving
+        // frame drew no second outline pass under its gaps.
+        assert_eq!(
+            cache.stats.outlined_under, 0,
+            "the taken-out bare tiles cover the rest themselves"
+        );
     }
 
     /// 1163: a tile wholly outside the pixels a frontend shows is neither
