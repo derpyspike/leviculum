@@ -944,13 +944,13 @@ impl PropagationRuntime {
             .collect::<Vec<_>>();
         let mut output = TickOutput::default();
         for destination in orphaned {
-            // The throttle may hold the request (one automated request per
-            // destination per 20 s), or no interface may be there to carry
-            // it: then nothing is on the air, nothing can answer, and
-            // forgetting the node here would lose it for good (orders 2022
-            // and 2025). The node stays known until a tick that really
+            // The throttle may hold the request entirely (one automated
+            // request per destination per 20 s): then nothing is on the
+            // air, nothing can answer, and forgetting the node here would
+            // lose it for good (order 2022, audit of 2002 finding 7). The
+            // node stays known until a tick in an open interval really
             // asks; only that request runs the one-shot forget.
-            if !node.path_request_can_leave(&destination) {
+            if !node.path_request_due(&destination) {
                 continue;
             }
             output.merge(node.request_path(&destination));

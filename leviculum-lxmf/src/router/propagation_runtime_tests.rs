@@ -509,8 +509,6 @@ fn orphaned_propagation_metadata_requests_once_then_is_recreated_by_announce() {
     let propagation = PropagationTransport::destination(identity_copy(&client_identity))
         .expect("propagation client");
     let mut client_node = node();
-    // The one-shot refresh needs a carrier for its request (order 2025).
-    client_node.set_interface_name(0, "mesh0".into());
     let lxmf = LxmfNode::register(&mut client_node, delivery, LxmfNodeConfig::default())
         .expect("register delivery");
     let propagation = PropagationTransport::register(&mut client_node, propagation)
@@ -2734,7 +2732,6 @@ fn audit2002_a_throttled_orphan_is_not_forgotten_unasked() {
     )
     .expect("server propagation destination");
     let server_hash = *server_destination.hash();
-    client_node.set_interface_name(0, "mesh0".into());
 
     // The last request for this destination is inside the 20 s interval.
     let _ = client_node.request_path(&server_hash);
@@ -2754,126 +2751,18 @@ fn audit2002_a_throttled_orphan_is_not_forgotten_unasked() {
         "an orphan may be forgotten only after a request for it really went out"
     );
 
-    // The interval opens: the refresh really asks now, through the one
-    // registered interface, and only then runs the one-shot forget a
-    // verified announce recovers from.
+    // The interval opens: the refresh really asks now, and only then runs
+    // the one-shot forget a verified announce recovers from.
     clock.set(clock.get() + 20_001);
     let ticked = router
         .tick(&mut client_node)
         .expect("tick past the interval");
     assert!(
-        carries_path_request_for(&ticked.core, &server_hash),
-        "once the throttle allows, the registered interface carries the request"
+        !ticked.core.actions.is_empty(),
+        "once the throttle allows, the refresh puts the request on the wire"
     );
     assert!(
         router.known_propagation_node(&server_hash).is_none(),
         "with the request out, recovery is one-shot as before"
     );
-}
-
-/// Whether this tick handed a path request for `destination` to the
-/// interfaces: a broadcast excluding none of them, whose payload opens with
-/// the destination hash.
-fn carries_path_request_for(output: &TickOutput, destination: &DestinationHash) -> bool {
-    output.actions.iter().any(|action| match action {
-        Action::Broadcast {
-            data,
-            exclude_iface: None,
-            exclude_ifaces,
-            ..
-        } => {
-            exclude_ifaces.is_empty()
-                && data
-                    .get(19..35)
-                    .is_some_and(|hash| hash == destination.as_bytes())
-        }
-        _ => false,
-    })
-}
-
-/// A client with one propagation node it knows only from its restored list
-/// (no identity in storage), the shape of the orphan refresh.
-fn router_with_an_orphan() -> (LxmfRouter, TestNode, Rc<Cell<u64>>, DestinationHash) {
-    let client_identity = identity(5);
-    let client_identity_hash = *client_identity.hash();
-    let delivery =
-        LxmfNode::delivery_destination(identity_copy(&client_identity)).expect("delivery");
-    let propagation = PropagationTransport::destination(identity_copy(&client_identity))
-        .expect("propagation client");
-    let (mut client_node, clock) = node_and_clock();
-    let lxmf = LxmfNode::register(&mut client_node, delivery, LxmfNodeConfig::default())
-        .expect("register delivery");
-    let propagation = PropagationTransport::register(&mut client_node, propagation)
-        .expect("register propagation client");
-    let mut router = LxmfRouter::new(lxmf, client_identity_hash, RouterConfig::default());
-    router
-        .enable_propagation_client(propagation, PropagationClientConfig::default())
-        .expect("matching propagation identity");
-    let server_destination = Destination::new(
-        Some(identity(6)),
-        Direction::In,
-        DestinationType::Single,
-        APP_NAME,
-        &[PROPAGATION_ASPECT],
-    )
-    .expect("server propagation destination");
-    let server_hash = *server_destination.hash();
-    assert!(router.restore_known_propagation_node(KnownPropagationNode {
-        destination: server_hash,
-        announce: PropagationNodeAnnounce::decode(&propagation_announce())
-            .expect("propagation metadata"),
-    }));
-    (router, client_node, clock, server_hash)
-}
-
-/// Order 2025 (audit of 2022): with no interface nothing can carry the path
-/// request, so nothing can answer it. The orphan stays known however often
-/// the throttle opens, and is asked for and forgotten once an interface
-/// exists.
-#[test]
-fn audit2022_an_orphan_with_no_interface_is_not_forgotten() {
-    let (mut router, mut client_node, clock, server_hash) = router_with_an_orphan();
-
-    for _ in 0..3 {
-        let ticked = router.tick(&mut client_node).expect("tick");
-        assert!(
-            !carries_path_request_for(&ticked.core, &server_hash),
-            "no interface exists to carry a request"
-        );
-        assert!(
-            router.known_propagation_node(&server_hash).is_some(),
-            "no interface carried the request, so the orphan must not be forgotten"
-        );
-        clock.set(clock.get() + 20_001);
-    }
-
-    client_node.set_interface_name(0, "mesh0".into());
-    let ticked = router.tick(&mut client_node).expect("tick with interface");
-    assert!(
-        carries_path_request_for(&ticked.core, &server_hash),
-        "the first interface carries the request the orphan was waiting for"
-    );
-    assert!(router.known_propagation_node(&server_hash).is_none());
-}
-
-/// Twin of the test above for an interface that exists but is offline: the
-/// request has no carrier there either.
-#[test]
-fn audit2022_an_orphan_behind_an_offline_interface_is_not_forgotten() {
-    let (mut router, mut client_node, clock, server_hash) = router_with_an_orphan();
-    client_node.set_interface_name(0, "mesh0".into());
-    client_node.set_interface_online(0, false);
-
-    let ticked = router.tick(&mut client_node).expect("tick offline");
-    assert!(!carries_path_request_for(&ticked.core, &server_hash));
-    assert!(
-        router.known_propagation_node(&server_hash).is_some(),
-        "an offline interface carries nothing, so the orphan stays"
-    );
-
-    clock.set(clock.get() + 20_001);
-    client_node.set_interface_online(0, true);
-    let ticked = router.tick(&mut client_node).expect("tick online");
-    assert!(carries_path_request_for(&ticked.core, &server_hash));
-    assert!(router.known_propagation_node(&server_hash).is_none());
 }

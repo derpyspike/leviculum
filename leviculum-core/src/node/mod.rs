@@ -3932,13 +3932,13 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.transport.has_path(dest_hash.as_bytes())
     }
 
-    /// Whether a [`request_path`](Self::request_path) raised now would reach
-    /// a carrier: the per-destination interval is open and an interface is
-    /// online. See [`Transport::path_request_can_leave`].
+    /// Whether [`request_path`](Self::request_path) would transmit now
+    /// instead of holding the request under the per-destination minimum
+    /// interval. See [`Transport::path_request_due`].
     ///
-    /// [`Transport::path_request_can_leave`]: crate::transport::Transport::path_request_can_leave
-    pub fn path_request_can_leave(&self, dest_hash: &DestinationHash) -> bool {
-        self.transport.path_request_can_leave(dest_hash.as_bytes())
+    /// [`Transport::path_request_due`]: crate::transport::Transport::path_request_due
+    pub fn path_request_due(&self, dest_hash: &DestinationHash) -> bool {
+        self.transport.path_request_due(dest_hash.as_bytes())
     }
 
     /// Request a path to a destination.

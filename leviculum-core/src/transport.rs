@@ -3264,9 +3264,9 @@ pub struct Transport<C: Clock, S: Storage> {
     /// carried. The summary fires on the 10 s cadence only while something
     /// moved: an idle node wrote a 700-byte all-zero line every 10 s,
     /// about 6 MB a day of zeros (order 2002). `u32::MAX` until the first
-    /// cadence, so a fresh node states its baseline once. A first signature
-    /// equal to the sentinel (2^32 - 1 counted packets before the first
-    /// cadence) suppresses that baseline line.
+    /// cadence, so a fresh node states its baseline once (the sentinel can
+    /// collide with a real signature only after 2^32 counted packets, and
+    /// then costs one repeated line, not a lost one).
     ///
     /// u32, the u64 sum truncated: the counters only grow, so two
     /// cadences' sums differ unless more than 2^32 events landed between
@@ -10200,24 +10200,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.send_path_request(dest_hash, on_interface, None, tag)
     }
 
-    /// Whether a [`Self::request_path`] raised now would reach a carrier:
-    /// the per-destination interval is open and at least one registered
-    /// interface is online. The call returns `Ok` either way, and queues
-    /// its broadcast with no interface to take it, so a caller whose
-    /// follow-up work is only correct after a request really left (the
-    /// orphan refresh forgetting a propagation node, order 2025) asks this
-    /// first.
-    pub fn path_request_can_leave(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
-        self.path_request_due(dest_hash)
-            && self
-                .interface_names
-                .keys()
-                .any(|&id| self.interface_online(id))
-    }
-
-    /// Whether the per-destination minimum interval
-    /// ([`PATH_REQUEST_MIN_INTERVAL_MS`]) lets a request out now.
-    fn path_request_due(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
+    /// Whether [`Self::request_path`] would transmit now, or hold the
+    /// request under the per-destination minimum interval
+    /// ([`PATH_REQUEST_MIN_INTERVAL_MS`]). The throttled call returns `Ok`
+    /// either way, so a caller whose follow-up work is only correct after
+    /// a request really left (the orphan refresh forgetting a propagation
+    /// node, order 2022, audit of 2002 finding 7) asks this first.
+    pub fn path_request_due(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
         match self.storage.get_path_request_time(dest_hash) {
             Some(last_request) => {
                 self.clock.now_ms().saturating_sub(last_request) >= PATH_REQUEST_MIN_INTERVAL_MS

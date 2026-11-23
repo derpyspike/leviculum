@@ -210,7 +210,7 @@ alone: a frame held by the lock past `HOLD_MAX_AGE_MS`
 keyed (#433); the hold is reported to the core and suppresses relayed
 announces and path responses (leviculum#493,
 `announce_allowed_on_interface`,
-`leviculum-core/src/transport.rs:10763-10785`); a propagation node stops
+`leviculum-core/src/transport.rs:10752-10774`); a propagation node stops
 originating at half the long-term cap (`OWN_TRAFFIC_SHARE_PERMILLE`,
 `leviculum-nrf/queue-budget/src/lib.rs:528`, leviculum#494). The
 reference holds silently, forever, and signals nothing over KISS — the
@@ -265,14 +265,14 @@ Where we match Python, verified: 2 % default cap over the interface
 bitrate (`DEFAULT_ANNOUNCE_CAP_PERCENT`,
 `leviculum-core/src/constants.rs:403`, against
 `reference/Reticulum/RNS/Reticulum.py:114`); local announces
-(`hops == 0`) bypass the cap (`leviculum-core/src/transport.rs:13753`,
+(`hops == 0`) bypass the cap (`leviculum-core/src/transport.rs:13742`,
 against `reference/Reticulum/RNS/Transport.py:1246-1250`); the queue
 holds one slot per destination, a newer emission replacing an older
-(`leviculum-core/src/transport.rs:13949-14034`, against
+(`leviculum-core/src/transport.rs:13938-14023`, against
 `reference/Reticulum/RNS/Transport.py:1267-1281`); release picks lowest
 hops, then oldest (`drain_announce_queues` at
-`leviculum-core/src/transport.rs:14068`, the dequeue itself at
-`leviculum-core/src/transport.rs:14109-14119`, against
+`leviculum-core/src/transport.rs:14057`, the dequeue itself at
+`leviculum-core/src/transport.rs:14098-14108`, against
 `reference/Reticulum/RNS/Interfaces/Interface.py:339-343`).
 
 **D12 — the cap's bitrate is the effective airtime rate, not the
@@ -287,7 +287,7 @@ function's docs). Test: exists in core.
 
 **D13 — the release draw.** After each capped emission ours adds a
 randomised draw to the holdoff (`cap_release_draw_ms`,
-`leviculum-core/src/transport.rs:11839`, applied at `:12433` and
+`leviculum-core/src/transport.rs:11828`, applied at `:12433` and
 `:12613`); Python re-arms its timer at exactly the holdoff
 (`reference/Reticulum/RNS/Interfaces/Interface.py:356-358`), so two
 saturated relays on one channel drain on two grids of the same period
@@ -301,9 +301,9 @@ is empty** (`if not queued_announces and outbound_time > ...`,
 `reference/Reticulum/RNS/Transport.py:1256-1257`); a non-empty queue
 forces queueing, so release order is always the min-hops draw. Ours
 transmits immediately whenever `now >= cap.allowed_at_ms`
-(`leviculum-core/src/transport.rs:13937`, before 9b4515b1) **without consulting the
+(`leviculum-core/src/transport.rs:13926`, before 9b4515b1) **without consulting the
 queue**, and the queue only drains on the poll cadence
-(`drain_announce_queues`, `leviculum-core/src/transport.rs:14068`,
+(`drain_announce_queues`, `leviculum-core/src/transport.rs:14057`,
 called from `poll`, `leviculum-core/src/transport.rs:5355`). In the
 window between the holdoff elapsing and the next poll — up to one poll
 interval, per holdoff cycle — a fresh announce, whatever its hop count,
@@ -325,7 +325,7 @@ the broadcast path and the peer re-offer path alike; test
 queue entries older than `QUEUED_ANNOUNCE_LIFE` = 24 h at release time
 (`reference/Reticulum/RNS/Interfaces/Interface.py:330-337`,
 `reference/Reticulum/RNS/Reticulum.py:112`). Our drain has no age check
-(`leviculum-core/src/transport.rs:14068-14133`): an entry leaves only
+(`leviculum-core/src/transport.rs:14057-14122`): an entry leaves only
 by being sent or replaced by a newer emission. The per-destination slot
 bounds the damage, but a destination that announced once and went away
 stays queued indefinitely, and at a saturated LoRa cap (a 183-byte
@@ -510,7 +510,7 @@ Two asymmetries, neither a defect of ours:
 ## The three I would fix first
 
 1. **The announce-cap queue jump (D14).** Mechanism: the immediate-send
-   branch at `leviculum-core/src/transport.rs:13937` (before 9b4515b1) tested only the
+   branch at `leviculum-core/src/transport.rs:13926` (before 9b4515b1) tested only the
    holdoff; Python additionally requires the queue empty
    (`reference/Reticulum/RNS/Transport.py:1256-1257`). One added
    condition (`&& cap.queue.is_empty()`) restores the min-hops release
@@ -520,7 +520,7 @@ Two asymmetries, neither a defect of ours:
    possible change with a mesh-visible win under exactly the load the
    propagation Leitstern cares about.
 2. **Stale cap-queue entries (D15).** Mechanism: no age check in
-   `drain_announce_queues` (`leviculum-core/src/transport.rs:14068`);
+   `drain_announce_queues` (`leviculum-core/src/transport.rs:14057`);
    add Python's `QUEUED_ANNOUNCE_LIFE` prune at release (drop entries
    older than 24 h before selection, as
    `reference/Reticulum/RNS/Interfaces/Interface.py:330-337` does).
