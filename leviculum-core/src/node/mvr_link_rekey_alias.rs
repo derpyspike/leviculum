@@ -128,13 +128,13 @@ fn establish_link_via_rekey_full() -> (
     let (caller_link_id, _routed, _out) =
         initiator.connect(dest_hash, &signing_key).expect("connect");
 
-    // 2. Force a retransmission -> retry with fresh keys (re-key). A
-    // pathless link retransmits on the one-hop cadence inside its
-    // unknown-hops deadline (order 2022), so step past the cadence.
+    // 2. Force the establishment timeout -> retry with fresh keys (re-key).
+    // The pathless window is hop-count-unknown priced (order 2002), so step
+    // past the link's own figure rather than a constant.
     let establishment_window_ms = initiator
         .link(&caller_link_id)
         .expect("pending link")
-        .pathless_retransmit_interval_ms();
+        .establishment_timeout_ms();
     let now = initiator.transport().clock().now_ms();
     initiator
         .transport()

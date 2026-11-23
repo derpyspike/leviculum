@@ -220,26 +220,10 @@ fn tick_past_establishment_timeout(
     initiator: &mut EndpointNode,
     caller_link_id: &LinkId,
 ) -> TickOutput {
-    // A pathless link separates its two clocks (order 2022): while retries
-    // remain it retransmits on the one-hop cadence, and once they are spent
-    // the unknown-hops window is the deadline that kills the last attempt.
-    // Step past whichever threshold currently applies.
-    let (window_ms, retx_ms, wire_id) = {
-        let link = initiator
-            .link(caller_link_id)
-            .expect("link must still be pending");
-        (
-            link.establishment_timeout_ms(),
-            link.pathless_retransmit_interval_ms(),
-            *link.id(),
-        )
-    };
-    let retries_left = initiator
-        .link_retry_state
-        .get(&wire_id)
-        .map(|r| r.remaining)
-        .unwrap_or(0);
-    let timeout_ms = if retries_left > 0 { retx_ms } else { window_ms };
+    let timeout_ms = initiator
+        .link(caller_link_id)
+        .expect("link must still be pending")
+        .establishment_timeout_ms();
     initiator.transport().clock().advance(timeout_ms + 1);
     initiator.handle_timeout()
 }

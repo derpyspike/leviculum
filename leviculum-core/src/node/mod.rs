@@ -5154,17 +5154,6 @@ mod tests {
         * (1000 + crate::constants::MAX_ESTABLISHMENT_JITTER_PERMILLE as u64)
         / 1000;
 
-    /// The largest retransmission interval a pathless initiator link can
-    /// draw (order 2022): the one-hop cadence its lost requests are
-    /// repeated on inside the window above, at the maximum jitter. A test
-    /// that forces a pathless retransmit steps past this; a test that
-    /// forces the death of the last attempt steps past the window ceiling.
-    const PATHLESS_RETX_CEILING_MS: u64 = ((crate::constants::MTU as u64) * 8 * 1000
-        / crate::constants::UNKNOWN_BITRATE_ASSUMPTION_BPS as u64
-        + crate::constants::ESTABLISHMENT_TIMEOUT_PER_HOP_MS * 2)
-        * (1000 + crate::constants::MAX_ESTABLISHMENT_JITTER_PERMILLE as u64)
-        / 1000;
-
     #[test]
     fn test_nodecore_builder_default() {
         let clock = MockClock::new(TEST_TIME_MS);
@@ -6060,37 +6049,6 @@ mod tests {
         );
     }
 
-    /// Order 2022 (audit of 2002, finding 3): the unknown-hops figure prices
-    /// the overall deadline, never the retransmission timer. A pathless
-    /// link request lost on the air is retried on the old one-hop cadence
-    /// (~13 s), well inside one propagation sync round
-    /// (`OUTBOUND_ROUND_DEADLINE_MS`, leviculum-lxmf/src/sync_round.rs).
-    #[test]
-    fn audit2002_pathless_link_retransmits_inside_a_sync_round() {
-        // OUTBOUND_ROUND_DEADLINE_MS in leviculum-lxmf/src/sync_round.rs.
-        const ROUND_DEADLINE_MS: u64 = 180_000;
-
-        let clock = MockClock::new(TEST_TIME_MS);
-        let mut node = NodeCoreBuilder::new().build(OsRng, clock, NoStorage);
-        let remote = Identity::generate(&mut OsRng);
-        let signing_key = remote.ed25519_verifying().to_bytes();
-        let dest_hash = DestinationHash::new([0x42; 16]);
-
-        let (link_id, was_routed, _) = node.connect(dest_hash, &signing_key).expect("connect");
-        assert!(!was_routed, "precondition: no path entry");
-        assert!(node.link_retry_state.get(&link_id).is_some());
-
-        let start = node.transport().clock().now_ms();
-        for elapsed in (1_000..=ROUND_DEADLINE_MS).step_by(1_000) {
-            node.transport().clock().set(start + elapsed);
-            let _ = node.handle_timeout();
-        }
-        assert!(
-            node.link_retry_state.get(&link_id).is_none(),
-            "a lost pathless link request must be retried (re-keyed) inside one sync round"
-        );
-    }
-
     /// Order 2025 (audit of 2022): a path request can leave only with the
     /// interval open and a named interface online.
     #[test]
@@ -6118,42 +6076,6 @@ mod tests {
         assert!(
             node.path_request_can_leave(&dest),
             "the interval has passed"
-        );
-    }
-
-    /// Order 2022 (audit of 2002, finding 3): the retransmissions ride
-    /// INSIDE the reference's single window — they do not extend it. One
-    /// window after the first request, a pathless link is gone.
-    #[test]
-    fn audit_pathless_establishment_gives_up_within_one_reference_window() {
-        let clock = MockClock::new(TEST_TIME_MS);
-        let mut node = NodeCoreBuilder::new().build(OsRng, clock, NoStorage);
-        let remote_identity = Identity::generate(&mut OsRng);
-        let signing_key = remote_identity.ed25519_verifying().to_bytes();
-        let dest = Destination::new(
-            Some(remote_identity),
-            Direction::In,
-            DestinationType::Single,
-            "testapp",
-            &["auditwindow"],
-        )
-        .unwrap();
-        let dest_hash = *dest.hash();
-        let (_, was_routed, _) = node.connect(dest_hash, &signing_key).expect("connect");
-        assert!(!was_routed, "precondition: no path entry");
-        let mut windows = 0;
-        while !node.links.is_empty() && windows < 8 {
-            let now = node.transport().clock().now_ms();
-            node.transport()
-                .clock()
-                .set(now + PATHLESS_WINDOW_CEILING_MS + 1);
-            let _ = node.handle_timeout();
-            windows += 1;
-        }
-        assert!(node.links.is_empty(), "the link never gave up");
-        assert_eq!(
-            windows, 1,
-            "a pathless link waited {windows} full reference windows; the reference makes one attempt"
         );
     }
 
@@ -6411,14 +6333,14 @@ mod tests {
         );
         // (dropped: never delivered to B)
 
-        // A times out and retransmits. A pathless link repeats a lost
-        // request on the one-hop cadence inside its unknown-hops deadline
-        // (order 2022), so step past the cadence's ceiling.
+        // A times out and retries. A pathless link's window is priced at
+        // the unknown-hops figure (order 2002), so step past its ceiling
+        // (base + max jitter), not the old 30 s constant.
         let now = initiator.transport().clock().now_ms();
         initiator
             .transport()
             .clock()
-            .set(now + PATHLESS_RETX_CEILING_MS + 1);
+            .set(now + PATHLESS_WINDOW_CEILING_MS + 1);
         let output = initiator.handle_timeout();
         let retry_request = extract_broadcast_data(&output);
 
@@ -6506,13 +6428,13 @@ mod tests {
         let _lost_proof = extract_broadcast_data(&output);
         assert_eq!(responder.pending_link_count(), 1);
 
-        // A times out, retransmits with fresh keys; retry reaches B. A
-        // pathless link repeats on the one-hop cadence (order 2022).
+        // A times out, retries with fresh keys; retry reaches B. The
+        // pathless window is priced at the unknown-hops figure (order 2002).
         let now = initiator.transport().clock().now_ms();
         initiator
             .transport()
             .clock()
-            .set(now + PATHLESS_RETX_CEILING_MS + 1);
+            .set(now + PATHLESS_WINDOW_CEILING_MS + 1);
         let output = initiator.handle_timeout();
         let retry_request = extract_broadcast_data(&output);
         assert_ne!(first_request, retry_request);
@@ -7706,18 +7628,10 @@ mod tests {
         let (_, _, _) = node.connect(hash2, &signing2).expect("connect");
 
         // Exhaust all retries for both links. NoStorage keeps no path
-        // table, so these links are pathless: retransmits ride the one-hop
-        // cadence and the unknown-hops window is the overall deadline that
-        // kills the last attempt (order 2022).
+        // table, so these links are pathless and their window is priced at
+        // the unknown-hops figure (order 2002).
         let mut output = node.handle_timeout();
-        for _attempt in 0..(crate::constants::LINK_REQUEST_MAX_RETRIES as usize) {
-            let now = node.transport().clock().now_ms();
-            node.transport()
-                .clock()
-                .set(now + PATHLESS_RETX_CEILING_MS + 1);
-            output = node.handle_timeout();
-        }
-        {
+        for _attempt in 0..=(crate::constants::LINK_REQUEST_MAX_RETRIES as usize) {
             let now = node.transport().clock().now_ms();
             node.transport()
                 .clock()

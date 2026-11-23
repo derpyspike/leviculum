@@ -1242,19 +1242,6 @@ impl Link {
         base + base * self.establishment_jitter_permille as u64 / 1000
     }
 
-    /// The cadence a pathless initiator retransmits its request at: the
-    /// one-hop window (order 2022, audit of 2002 finding 3). The
-    /// unknown-hops figure of [`Self::establishment_timeout_ms`] is the
-    /// OVERALL deadline a distant peer's proof gets — pricing the
-    /// retransmission with it too left a request lost on the air unrepeated
-    /// for that whole window (~787 s), where the one-hop guess had repeated
-    /// it in ~13 s. The retransmissions ride inside the deadline; they do
-    /// not extend it.
-    pub fn pathless_retransmit_interval_ms(&self) -> u64 {
-        let base = self.first_hop_timeout_extra_ms + ESTABLISHMENT_TIMEOUT_PER_HOP_MS * 2;
-        base + base * self.establishment_jitter_permille as u64 / 1000
-    }
-
     /// Re-draw the establishment jitter (Codeberg #129). Called on every
     /// establishment retransmit so each retry attempt de-syncs afresh —
     /// with a single per-link roll, two links whose draws happened to land

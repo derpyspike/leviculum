@@ -41,11 +41,6 @@ pub(super) struct LinkRetryState {
     /// (Codeberg #327: a field log that showed one request and a death, with
     /// no way to tell that two more requests had gone out unlogged).
     pub attempt: u8,
-    /// When attempt 1 left, on the transport clock. Carried across the
-    /// re-key: a pathless link's overall deadline (its unknown-hops
-    /// window) counts from here, while each attempt retransmits on the
-    /// one-hop cadence (order 2022, audit of 2002 finding 3).
-    pub first_attempt_at_ms: u64,
 }
 
 /// The state of split request and response bodies (Codeberg #666), boxed
@@ -499,7 +494,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             LinkRetryState {
                 remaining: retries,
                 attempt: 1,
-                first_attempt_at_ms: now_ms,
             },
         );
 
@@ -4114,35 +4108,12 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let timed_out: Vec<LinkId> = self
             .links
             .iter()
-            .filter(|(id, link)| {
+            .filter(|(_, link)| {
                 let Some(started_at) = link.pending_since_ms() else {
                     return false;
                 };
-                let elapsed = now_ms.saturating_sub(started_at);
-                let window = link.establishment_timeout_ms_with(timeout_override);
-                // A pathless initiator link separates its two clocks (order
-                // 2022, audit of 2002 finding 3): the unknown-hops window is
-                // the OVERALL deadline, counted from attempt 1, so a distant
-                // peer's slow proof is waited for — but a request lost on
-                // the air is retransmitted on the one-hop cadence inside it,
-                // not after it. The test-only override keeps its old single-
-                // threshold meaning.
-                if timeout_override.is_none()
-                    && link.is_initiator()
-                    && link.hops() == crate::constants::PATHFINDER_MAX_HOPS
-                {
-                    if let Some(retry) = self.link_retry_state.get(*id) {
-                        if now_ms.saturating_sub(retry.first_attempt_at_ms) > window {
-                            return true;
-                        }
-                        if retry.remaining > 0 {
-                            return elapsed > link.pathless_retransmit_interval_ms();
-                        }
-                        // The last attempt waits out the deadline above.
-                        return false;
-                    }
-                }
-                elapsed > window
+                now_ms.saturating_sub(started_at)
+                    > link.establishment_timeout_ms_with(timeout_override)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -4153,19 +4124,6 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 .get(&link_id)
                 .map(|l| (l.is_initiator(), *l.destination_hash()))
                 .unwrap_or((false, DestinationHash::new([0; 16])));
-
-            // Past the overall deadline nothing is retransmitted: the
-            // cull below runs even with retries in hand (order 2022).
-            let deadline_passed = timeout_override.is_none()
-                && self
-                    .links
-                    .get(&link_id)
-                    .zip(self.link_retry_state.get(&link_id))
-                    .is_some_and(|(link, retry)| {
-                        link.hops() == crate::constants::PATHFINDER_MAX_HOPS
-                            && now_ms.saturating_sub(retry.first_attempt_at_ms)
-                                > link.establishment_timeout_ms_with(timeout_override)
-                    });
 
             // Link request retry: if this is an initiator link and
             // retries remain, resend the link request and reset the timeout.
@@ -4179,7 +4137,7 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             // a new RNS.Link (Python itself never retries internally).
             // The link is re-keyed in `links` under the new id; ids
             // already handed to callers resolve via `link_id_aliases`.
-            if is_initiator && !deadline_passed {
+            if is_initiator {
                 let retries_left = self
                     .link_retry_state
                     .get(&link_id)
