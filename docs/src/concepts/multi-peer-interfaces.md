@@ -60,7 +60,7 @@ leaves (`remove_spawned`, `leviculum-std/src/driver/mod.rs:4621`).
 - Every accepted I2P stream becomes a handle
   (`new_interface_tx`, `leviculum-std/src/interfaces/i2p/mod.rs:603`).
 - Every accepted shared-instance IPC client becomes a handle
-  (`add_spawned`, `leviculum-std/src/interfaces/local.rs:247`).
+  (`add_spawned`, `leviculum-std/src/interfaces/local.rs:250`).
 
 Four multi-peer carriers, one model: a child interface per peer.
 

@@ -25,6 +25,46 @@ impl FileIdentityStore {
             path: storage_dir.join(IDENTITY_FILE),
         }
     }
+
+    /// Whether the file holds an identity [`load`](IdentityStore::load)
+    /// would accept, `false` when there is none. Unlike `load` it changes
+    /// nothing, not even the file's mode.
+    pub(crate) fn holds_valid_identity(&self) -> std::io::Result<bool> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => self.decode(&bytes).map(|_| true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The file's bytes as an identity, or the error naming what is wrong
+    /// with them.
+    fn decode(&self, bytes: &[u8]) -> std::io::Result<Identity> {
+        if bytes.len() != IDENTITY_KEY_SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} has wrong size: {} (expected {}); \
+                     refusing to replace it, restore a backup or move the file aside",
+                    self.path.display(),
+                    bytes.len(),
+                    IDENTITY_KEY_SIZE
+                ),
+            ));
+        }
+        Identity::from_private_key_bytes(bytes).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} holds {} bytes that are not a valid identity ({:?}); \
+                     refusing to replace it, restore a backup or move the file aside",
+                    self.path.display(),
+                    IDENTITY_KEY_SIZE,
+                    e
+                ),
+            )
+        })
+    }
 }
 
 impl IdentityStore for FileIdentityStore {
@@ -39,34 +79,13 @@ impl IdentityStore for FileIdentityStore {
     /// operator to restore from backup.
     fn load(&mut self) -> Result<Option<Identity>, Self::Error> {
         match std::fs::read(&self.path) {
-            Ok(bytes) if bytes.len() == IDENTITY_KEY_SIZE => {
-                // An older writer may have left it with the umask's mode.
-                crate::storage::narrow_secret_mode(&self.path)?;
-                Identity::from_private_key_bytes(&bytes)
-                    .map(Some)
-                    .map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "{} holds {} bytes that are not a valid identity ({:?}); \
-                             refusing to replace it, restore a backup or move the file aside",
-                                self.path.display(),
-                                IDENTITY_KEY_SIZE,
-                                e
-                            ),
-                        )
-                    })
+            Ok(bytes) => {
+                if bytes.len() == IDENTITY_KEY_SIZE {
+                    // An older writer may have left it with the umask's mode.
+                    crate::storage::narrow_secret_mode(&self.path)?;
+                }
+                self.decode(&bytes).map(Some)
             }
-            Ok(bytes) => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "{} has wrong size: {} (expected {}); \
-                     refusing to replace it, restore a backup or move the file aside",
-                    self.path.display(),
-                    bytes.len(),
-                    IDENTITY_KEY_SIZE
-                ),
-            )),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }

@@ -29,7 +29,7 @@ socket `\0rns/{instance_name}/rpc` (`spawn_rpc_server_with_limits`,
 `leviculum-std/src/rpc/mod.rs:98-113`, against
 `reference/Reticulum/RNS/Reticulum.py:349`), with TCP loopback under
 `shared_instance_type = tcp` and on Windows (`endpoint`,
-`leviculum-std/src/interfaces/ipc.rs:90`, against the AF_INET arm,
+`leviculum-std/src/interfaces/ipc.rs:88`, against the AF_INET arm,
 `reference/Reticulum/RNS/Reticulum.py:352`); the framing is the
 CPython `multiprocessing.connection` 4-byte big-endian length prefix
 (`read_message_bounded`, `leviculum-std/src/rpc/connection.rs:82`);
@@ -104,14 +104,14 @@ Linux, `rnstatus` against both daemons.
 *Fixed in 217fc8f6.* Both channels move to TCP loopback when the key says
 `tcp`, on every platform, at the configured ports or 37428/37429, the
 instance name unused, as the reference resolves them
-(`endpoint`, `leviculum-std/src/interfaces/ipc.rs:90`). One module binds and
+(`endpoint`, `leviculum-std/src/interfaces/ipc.rs:88`). One module binds and
 dials for the data channel (`spawn_local_server`,
-`leviculum-std/src/interfaces/local.rs:165`; `spawn_local_client`,
-`leviculum-std/src/interfaces/local.rs:496`) and the RPC channel
+`leviculum-std/src/interfaces/local.rs:168`; `spawn_local_client`,
+`leviculum-std/src/interfaces/local.rs:499`) and the RPC channel
 (`spawn_rpc_server`, `leviculum-std/src/rpc/mod.rs:50`; `rpc_client_call_at`,
 `leviculum-std/src/rpc/mod.rs:428`), through `bind`
-(`leviculum-std/src/interfaces/ipc.rs:174`) and `connect`
-(`leviculum-std/src/interfaces/ipc.rs:212`). A node takes the
+(`leviculum-std/src/interfaces/ipc.rs:172`) and `connect`
+(`leviculum-std/src/interfaces/ipc.rs:210`). A node takes the
 transport from the config it is built from; our client tools take it from
 the config they read (`dial_as_configured`,
 `leviculum-std/src/daemon_rpc.rs:42`). In that mode the server and its
@@ -140,7 +140,7 @@ fix). No tool-visible consequence.
 
 Platform note, already stated in the code: the non-Linux Unix fallback
 binds a filesystem socket under the temp directory
-(`bind_unix`, `leviculum-std/src/interfaces/ipc.rs:235-250`), which no
+(`bind_unix`, `leviculum-std/src/interfaces/ipc.rs:233-248`), which no
 Python client dials; the macOS/BSD path is community-supported and
 outside the drop-in contract (`leviculum-std/src/interfaces/ipc.rs:17-20`).
 
@@ -428,22 +428,22 @@ and `a_dict_with_get_and_drop_yields_both_in_order`.
 
 Where we match, verified: the data socket is `\0rns/{instance_name}`
 with HDLC framing (flag 0x7E, escape 0x7D;
-`spawn_local_server`, `leviculum-std/src/interfaces/local.rs:165`,
+`spawn_local_server`, `leviculum-std/src/interfaces/local.rs:168`,
 against `reference/Reticulum/RNS/Interfaces/LocalInterface.py:42-51`
 and `:386`); HW_MTU 262144 (`LOCAL_HW_MTU`,
-`leviculum-std/src/interfaces/local.rs:137`, against
+`leviculum-std/src/interfaces/local.rs:140`, against
 `reference/Reticulum/RNS/Interfaces/LocalInterface.py:71`); the
 reported bitrate 1 Gbps (`LOCAL_BITRATE`,
-`leviculum-std/src/interfaces/local.rs:141`, against
+`leviculum-std/src/interfaces/local.rs:144`, against
 `reference/Reticulum/RNS/Interfaces/LocalInterface.py:432`); an
 accepted client is never ingress-limited, which the reference fixes by
 overriding `should_ingress_limit`
-(`leviculum-std/src/interfaces/local.rs:322` and the client side at
-`:527`, against
+(`leviculum-std/src/interfaces/local.rs:325` and the client side at
+`:557`, against
 `reference/Reticulum/RNS/Interfaces/LocalInterface.py:137-138`); the
 server's short name is "Reticulum" and the client label is the live
-client count (`leviculum-std/src/interfaces/local.rs:195-198` and
-`:313-319`, against
+client count (`leviculum-std/src/interfaces/local.rs:198-201` and
+`:232-233`, against
 `reference/Reticulum/RNS/Interfaces/LocalInterface.py:391` and
 `:441`, decremented on disconnect as the reference does at `:355`);
 Python's two-flag keepalive
@@ -479,7 +479,7 @@ local-client special cases:
 * **Disconnect/reconnect signalling** — the client drops cached
   routing state on loss and re-announces on recovery, mirroring
   `shared_connection_disappeared`/`reappeared`
-  (`LocalClientConfig`, `leviculum-std/src/interfaces/local.rs:395-412`,
+  (`LocalClientConfig`, `leviculum-std/src/interfaces/local.rs:398-415`,
   against `reference/Reticulum/RNS/Interfaces/LocalInterface.py:281`
   and `:187`).
 
@@ -488,8 +488,8 @@ at the interface.** The reference discards any deframed IPC frame of
 `HEADER_MINSIZE` (19 bytes) or less
 (`reference/Reticulum/RNS/Interfaces/LocalInterface.py:267`); ours
 forwards every non-empty frame
-(`local_interface_task`, `leviculum-std/src/interfaces/local.rs:716`,
-the forward at `leviculum-std/src/interfaces/local.rs:754-764`)
+(`local_interface_task`, `leviculum-std/src/interfaces/local.rs:719`,
+the forward at `leviculum-std/src/interfaces/local.rs:757-764`)
 and relies on packet parsing to refuse it. Semantically a no-op — a
 short frame is unparseable either way — recorded so a future
 malformed-client fuzz finding is not hunted as a transport bug.
@@ -497,7 +497,7 @@ Class: deviation ours, inert.
 
 *Fixed in 217fc8f6.* The local interface drops such a frame and counts it
 in a debug line (`is_packet_sized`,
-`leviculum-std/src/interfaces/local.rs:708`), the same test the reference
+`leviculum-std/src/interfaces/local.rs:711`), the same test the reference
 makes. Pinned by `a_frame_not_over_header_minsize_never_reaches_the_core`:
 an 18-byte and a 19-byte frame followed by a 20-byte one, and only the
 20-byte frame reaches the core (red before: the 18-byte frame arrived
@@ -508,8 +508,8 @@ first).
 (`reference/Reticulum/RNS/Interfaces/LocalInterface.py:63` and
 `:167`); ours starts at 250 ms and backs off to Python's own 8 s
 ceiling (`LOCAL_RECONNECT_BASE`,
-`leviculum-std/src/interfaces/local.rs:382`, `LOCAL_RECONNECT_MAX`,
-`leviculum-std/src/interfaces/local.rs:392`). Local-only timing, no
+`leviculum-std/src/interfaces/local.rs:385`, `LOCAL_RECONNECT_MAX`,
+`leviculum-std/src/interfaces/local.rs:395`). Local-only timing, no
 wire or peer-visible change; a `systemctl restart lnsd` costs a
 client a fraction of a second instead of 8+. Class: deviation ours
 (deliberate, argued at the constants).

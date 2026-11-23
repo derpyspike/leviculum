@@ -379,6 +379,77 @@ pub fn create_secret_dir_all(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+/// Would a node build fail on the storage directory `base`? Answers without
+/// writing anything: it creates no directory, mints no identity and leaves
+/// every mode as it found it.
+///
+/// Covers the faults a build hits before its first connect: a path that
+/// cannot be a directory, a missing directory or missing identity that could
+/// not be written, and a `transport_identity` the build would refuse to
+/// load. For a caller that asks for the daemon before building and still
+/// owes its operator the permanent fault rather than "no daemon".
+pub fn check_storage_usable(base: &Path) -> Result<()> {
+    let mut existing = base;
+    loop {
+        match std::fs::metadata(existing) {
+            Ok(meta) if meta.is_dir() => break,
+            Ok(_) => {
+                return Err(Error::Storage(format!(
+                    "Failed to create storage dir: {} is not a directory",
+                    existing.display()
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                existing = match existing.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => Path::new("."),
+                };
+            }
+            Err(e) => {
+                return Err(Error::Storage(format!(
+                    "Failed to create storage dir: {}: {e}",
+                    existing.display()
+                )))
+            }
+        }
+    }
+    if existing == base {
+        let holds_identity = crate::file_identity_store::FileIdentityStore::new(base)
+            .holds_valid_identity()
+            .map_err(|e| Error::Storage(format!("failed to load identity: {e}")))?;
+        if holds_identity {
+            return Ok(());
+        }
+    }
+    if dir_is_writable(existing) {
+        Ok(())
+    } else {
+        Err(Error::Storage(format!(
+            "Failed to create storage dir: {} is not writable",
+            existing.display()
+        )))
+    }
+}
+
+/// Whether this process may create entries in `dir`, as the kernel answers
+/// it (ownership, mode, a read-only mount).
+#[cfg(unix)]
+fn dir_is_writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string that outlives the call,
+    // and `access` keeps no reference to it.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+/// No `access` here: the build's own write reports a refusal.
+#[cfg(not(unix))]
+fn dir_is_writable(_dir: &Path) -> bool {
+    true
+}
+
 /// `atomic_write` for a secret: the `.tmp` file is created through
 /// [`create_secret_file`], so the mode is set before a byte is written and
 /// the rename carries it into place. The private keys of a node (its
@@ -2894,5 +2965,89 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod check_storage_usable_tests {
+    use super::check_storage_usable;
+    use crate::error::Error;
+    use leviculum_core::Identity;
+
+    fn assert_storage_fault(result: crate::error::Result<()>, expected: &str) {
+        match result {
+            Err(Error::Storage(message)) => assert!(
+                message.contains(expected),
+                "expected {expected:?} in: {message}"
+            ),
+            other => panic!("expected a storage fault, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_directory_is_usable_and_stays_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("a/b/storage");
+        check_storage_usable(&base).unwrap();
+        assert!(!dir.path().join("a").exists(), "the check created a path");
+    }
+
+    #[test]
+    fn a_file_at_the_path_or_above_it_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("storage");
+        std::fs::write(&file, b"x").unwrap();
+        assert_storage_fault(check_storage_usable(&file), "is not a directory");
+        assert_storage_fault(
+            check_storage_usable(&file.join("below")),
+            "Failed to create storage dir",
+        );
+    }
+
+    #[test]
+    fn a_damaged_identity_is_a_fault_and_stays_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("transport_identity");
+        std::fs::write(&identity, b"short").unwrap();
+        assert_storage_fault(check_storage_usable(dir.path()), "wrong size");
+        assert_eq!(std::fs::read(&identity).unwrap(), b"short");
+    }
+
+    /// `load` narrows a wide mode; the check must not, it writes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_valid_identity_passes_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("transport_identity");
+        let key = Identity::generate(&mut rand_core::OsRng)
+            .private_key_bytes()
+            .unwrap();
+        std::fs::write(&identity, key).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o644)).unwrap();
+        check_storage_usable(dir.path()).unwrap();
+        let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    /// Root passes every `access` check, so this says nothing under root
+    /// (the forge's container) and returns there.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_take_the_identity_is_a_fault() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let in_place = check_storage_usable(&locked);
+        let below = check_storage_usable(&locked.join("storage"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_storage_fault(in_place, "is not writable");
+        assert_storage_fault(below, "is not writable");
     }
 }

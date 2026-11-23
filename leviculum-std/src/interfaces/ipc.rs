@@ -70,11 +70,9 @@ impl SharedInstanceTransport {
     /// (loquax's mailbox, 1354). Needs no runtime: on a loopback transport
     /// the connect succeeds or fails at once.
     pub fn answers(&self, instance_name: &str) -> bool {
-        match self.endpoint(&format!("rns/{instance_name}")) {
-            #[cfg(unix)]
-            IpcEndpoint::Unix(name) => connect_unix(&name).is_ok(),
-            IpcEndpoint::Tcp(addr) => std::net::TcpStream::connect(addr).is_ok(),
-        }
+        self.endpoint(&format!("rns/{instance_name}"))
+            .probe()
+            .is_ok()
     }
 
     /// The address of the channel `abstract_name` (`rns/<instance>` or
@@ -448,6 +446,21 @@ mod tests {
         assert!(t.answers(&name));
         drop(listener);
         assert!(!t.answers(&name));
+    }
+
+    /// The probe's TCP arm: a live listener answers, the same port closed
+    /// is refused with the kind `daemon_absent` keys on.
+    #[test]
+    fn audit_probe_tcp_arm_finds_a_listener_and_refuses_without_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = IpcEndpoint::Tcp(addr);
+        endpoint.probe().expect("a live listener answers the probe");
+        drop(listener);
+        let err = endpoint
+            .probe()
+            .expect_err("a closed port must fail the probe");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     /// A TCP endpoint binds and dials, and bytes cross it both ways.

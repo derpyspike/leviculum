@@ -58,18 +58,21 @@ pub fn shared_instance_rpc_socket_display(instance_name: &str) -> String {
 ///
 /// For a caller whose contract is "report an absent daemon at once" (order
 /// 1998): building the node first means minting a transport identity and
-/// fsyncing it durably before the first connect, and on a loaded disk that
-/// one fsync is the whole second such a caller promised not to take —
-/// measured at 4 s under an io.max write throttle, against a 13 µs refused
-/// connect. Probing first also makes a retry loop's failed attempt one
-/// refused connect instead of a full node build.
+/// fsyncing it before the first connect, which took 4.06 s under a local
+/// 1 KB/s io.max throttle, against a 13 µs refused connect. Probing first
+/// also makes a retry loop's failed attempt one refused connect instead of
+/// a full node build.
 ///
-/// Dials through the same [`shared_instance_transport`] and endpoint
-/// derivation as the real connect, and fails in the same shape: the
-/// platform's `ConnectionRefused`/`NotFound` kind preserved, the socket and
-/// the remedy named. A `TOCTOU` race is accepted by design — a daemon that
-/// appears right after a failed probe is the same daemon that appears right
-/// after a failed connect did before.
+/// Dials the process transport ([`shared_instance_transport`]) and nothing
+/// else. It does not apply to a node built with a config or an explicit
+/// transport, whose connect may go elsewhere: such a caller would be asking
+/// about the wrong socket.
+///
+/// Fails in the shape of the real connect: the platform's
+/// `ConnectionRefused`/`NotFound` kind preserved, the socket and the remedy
+/// named. A `TOCTOU` race is accepted by design — a daemon that appears
+/// right after a failed probe is the same daemon that appears right after a
+/// failed connect did before.
 pub fn probe_shared_instance(instance_name: &str) -> io::Result<()> {
     let endpoint = shared_instance_transport().endpoint(&format!("rns/{instance_name}"));
     endpoint
