@@ -455,7 +455,7 @@ fn a_fetch_past_the_funded_cap_is_served_in_part_and_finished_next_round() {
 /// plan feared — and the margin is what keeps that from being the panic
 /// again.
 ///
-/// The boot plan is every term at its maximum at once: 64 B of slack,
+/// The boot plan is every term at its maximum at once: 8 B of slack,
 /// 0 B of funded response (#661). A stored field message is 256 B stamped, so
 /// a board held to the floor lists 24 messages and serves **none** of
 /// them, which is what this test's first half measures. The heap that

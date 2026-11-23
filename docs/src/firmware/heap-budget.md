@@ -70,7 +70,7 @@ The field T114 on ed0754e4 (2026-10-07) printed `node_box=31152` and
 | of which fragmentation | | | 5 120 | `FRAG_RESERVE_BYTES` |
 | of which the shared BLE channels | 2 × 4 × 564 | | 4 512 | `CHANNEL_BUDGET_BYTES` |
 | of which one incoming resource | 8 192 | 1 | 8 192 | `MAX_INCOMING_RESOURCE_BYTES` |
-| **Total** | | | **98 288** | `budget_total` |
+| **Total** | | | **98 296** | `budget_total` |
 | **Heap** | | | **98 304** | `HEAP_SIZE` |
 | **Slack** | | | **8** | `budget_slack` |
 | **Boot serve cap** | | | **0** | `budget_serve_cap` |
@@ -108,7 +108,7 @@ HEAP_BUDGET_SERVE mode=live_gated reserve=0 need=17264 free_at_boot=<n>
 ```
 
 That is a decision (Lead, 2026-11-11, order 1676), not a gap. Funding
-the transient would take 17 248 B the plan does not have. With the four
+the transient would take 17 256 B the plan does not have. With the four
 BLE sessions fixed, the remainder the endpoint links are divided out of
 is 10 800 B, so no link would be left and the binaries'
 `links >= ble_links` assert would refuse the build; taken from links
