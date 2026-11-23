@@ -1666,10 +1666,14 @@ impl std::error::Error for EmptyCovered {}
 /// Whether the source's header declares coverage where `want` lies:
 /// its bounds touch the box, and the zooms asked reach into the zooms
 /// it holds. A box wholly coarser than the source's own minimum zoom,
-/// or wholly deeper than its maximum, is past its edge, not a hole.
+/// or wholly deeper than its maximum, is past its edge, not a hole. All
+/// four bounds zero is a writer that declared none, not the point 0/0
+/// (order 1995).
 fn declares(header: &leviculum_mapcut::pmtiles::Header, want: &MapWant) -> bool {
     let (b, w) = (&header.bounds, &want.bounds);
-    want.zooms.1 >= header.min_zoom
+    let declared = [b.west, b.south, b.east, b.north] != [0; 4];
+    declared
+        && want.zooms.1 >= header.min_zoom
         && want.zooms.0 <= header.max_zoom
         && w.west <= b.east
         && w.east >= b.west
@@ -2644,28 +2648,7 @@ mod tests {
     /// wholly coarser than the source's own minimum zoom stays quiet.
     #[test]
     fn a_box_with_no_tiles_inside_the_sources_coverage_speaks_once() {
-        use leviculum_map::region::TileId;
-        use leviculum_mapcut::cut::tile_range;
-        use leviculum_mapcut::pmtiles::write as write_archive;
-        use leviculum_mapcut::pmtiles::NONE;
-        // Two z14 clusters 0.7 degrees apart: the declared bounds (the
-        // tiles' union) cover the hole between them.
-        let mut tiles = std::collections::BTreeMap::new();
-        for west in [112_615_000, 119_615_000] {
-            let b = want(west).bounds;
-            let (xs, ys) = tile_range(&b, 14);
-            for x in xs.into_iter().flatten() {
-                for y in ys.clone() {
-                    tiles.insert(
-                        TileId { z: 14, x, y },
-                        b"the plan never reads this".to_vec(),
-                    );
-                }
-            }
-        }
-        let mut archive = Vec::new();
-        write_archive(&tiles, NONE, &serde_json::json!({}), &mut archive).expect("the archive");
-        let serve = Serve::start(vec![("h.pmtiles".into(), archive)]).expect("serve");
+        let serve = Serve::start(vec![("h.pmtiles".into(), two_clusters())]).expect("serve");
         let dir = tempfile::tempdir().expect("tmp");
         let maps = Maps::new(Some(dir.path().to_path_buf()));
         let mut loader = Loader::new(maps, Source::Url(serve.url("h.pmtiles")), 1 << 30);
@@ -2702,6 +2685,73 @@ mod tests {
             panic!("{edge:?}");
         };
         assert_eq!(*toast, None, "past the source's zooms: no toast");
+    }
+
+    /// An archive of two z14 clusters 0.7 degrees apart: the bounds it
+    /// declares (the tiles' union) cover the hole between them.
+    fn two_clusters() -> Vec<u8> {
+        use leviculum_map::region::TileId;
+        use leviculum_mapcut::cut::tile_range;
+        use leviculum_mapcut::pmtiles::write as write_archive;
+        use leviculum_mapcut::pmtiles::NONE;
+        let mut tiles = std::collections::BTreeMap::new();
+        for west in [112_615_000, 119_615_000] {
+            let b = want(west).bounds;
+            let (xs, ys) = tile_range(&b, 14);
+            for x in xs.into_iter().flatten() {
+                for y in ys.clone() {
+                    tiles.insert(
+                        TileId { z: 14, x, y },
+                        b"the plan never reads this".to_vec(),
+                    );
+                }
+            }
+        }
+        let mut archive = Vec::new();
+        write_archive(&tiles, NONE, &serde_json::json!({}), &mut archive).expect("the archive");
+        archive
+    }
+
+    /// The one toast of a box the source `archive` holds nothing in.
+    fn toast_of_an_empty_box(archive: Vec<u8>, box_: MapWant) -> Option<String> {
+        let serve = Serve::start(vec![("e.pmtiles".into(), archive)]).expect("serve");
+        let dir = tempfile::tempdir().expect("tmp");
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let mut loader = Loader::new(maps, Source::Url(serve.url("e.pmtiles")), 1 << 30);
+        loader.ask(box_, 0);
+        let steps = settle(&mut loader, 0);
+        let [Step::Failed { toast, detail, .. }] = steps.as_slice() else {
+            panic!("{steps:?}");
+        };
+        assert!(detail.contains("no tiles there"), "{detail}");
+        toast.clone()
+    }
+
+    /// Order 1995 (the audit of 1933): a box outside the bounds the source
+    /// declares, at zooms it declares, is its normal edge: no toast.
+    #[test]
+    fn an_empty_box_outside_the_declared_bounds_is_quiet() {
+        let outside = want(300_000_000);
+        assert_eq!(toast_of_an_empty_box(two_clusters(), outside), None);
+    }
+
+    /// Order 1995 (the audit of 1933): a header whose bounds are all zero
+    /// (older writers) declares nothing, not the point 0/0: a box over
+    /// the Gulf of Guinea is the source's edge, no hole in it.
+    #[test]
+    fn all_zero_bounds_declare_nothing_at_null_island() {
+        let mut archive = two_clusters();
+        archive[102..118].fill(0);
+        let over_zero = MapWant {
+            bounds: Bounds {
+                west: -100_000,
+                south: -100_000,
+                east: 100_000,
+                north: 100_000,
+            },
+            ..want(0)
+        };
+        assert_eq!(toast_of_an_empty_box(archive, over_zero), None);
     }
 
     #[test]
@@ -3213,7 +3263,13 @@ mod tests {
             evicted.iter().any(|n| auto_bounds(n) == Some(a.bounds)),
             "the paused load's file went first: {evicted:?}"
         );
-        assert!(!a_file(), "and it is gone");
+        // No look at the directory here: the dropped want is queued
+        // again, due at once, and a worker may already have begun a
+        // fresh file of the same name — the moment between the unlink
+        // and that restart is not observable from outside without
+        // racing it (one lost workspace run under full host load,
+        // order 2000). The eviction is asserted by its list above, the
+        // restart by the landing below.
         assert!(!landed(&steps, &a), "{steps:?}");
         // Nothing for the screen is left: a loads again and lands.
         loader.schedule(Vec::new(), Vec::new(), 30);

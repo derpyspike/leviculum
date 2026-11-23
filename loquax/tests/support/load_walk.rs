@@ -99,6 +99,7 @@ use loquax::mapload::{
 use loquax::picture::Maps;
 use loquax::ui::map::MapWant;
 use loquax::ui::maploading::{milli_of, Kind, Loads, STALL_MS as TREAT_STALL_MS};
+use loquax::ui::strings::Lang;
 use loquax::ui::viewload::{gaps, uncovered, GAP_SHARE, MIN_ZOOM};
 
 use super::first_tile;
@@ -244,6 +245,11 @@ pub struct FrameRec {
     /// Whether the frame drawn in this interval was blank
     /// ([`BLANK_SHARE`]); `None` when none was drawn (1821).
     pub blank: Option<bool>,
+    /// The view that frame was drawn for: during a wheel's glide the
+    /// target's, ahead of [`Self::zoom_milli`] (order 1995).
+    pub drawn_view: Option<(World, u32)>,
+    /// How long that frame took the worker to draw, ms (order 1995).
+    pub draw_ms: Option<f64>,
     /// The view lay inside the archive's box: past it the world is
     /// empty by design, and no picture rule judges the frame.
     pub inside: bool,
@@ -671,6 +677,8 @@ impl Walk {
         }
         let mut drew = false;
         let mut blank = None;
+        let mut drawn_view = None;
+        let mut draw_ms = None;
         let mut missing = self.frames.last().map_or(0, |f| f.missing);
         let mut treat = None;
         let mut idle_phase_draw = false;
@@ -730,6 +738,8 @@ impl Walk {
                     }
                 }
                 blank = Some(is_blank);
+                drawn_view = Some((shown.order.view.centre, shown.order.view.zoom_milli()));
+                draw_ms = Some(shown.ms);
                 self.app.apply(Message::Painted(shown));
             }
             Some(Job::Prefetch(now)) => {
@@ -844,25 +854,31 @@ impl Walk {
                 && shown.order.epoch == self.app.seen.maps
                 && shown.order.view == self.app.view;
             let settled = t.saturating_sub(self.last_input_ms) >= SETTLE_MS && !self.app.moving();
-            // A blending view draws the globe, which carries no flat
-            // treatment ([`loquax::ui::maploading::paint`] returns
-            // nothing there by design; the chip still says loading), so
-            // only flat frames are judged. Until 1933 MIN_ZOOM lay
-            // above the blend window and this case could not arise.
             if current
                 && settled
                 && self.app.view.tile_zoom() >= MIN_ZOOM
-                && !loquax::mapgesture::blends(&self.app.view)
                 && inside_archive(&self.area, &self.view_now().bounds())
             {
                 let lack = gaps(&self.view_now(), &self.maps.headers());
-                let bare = lack
-                    .iter()
-                    .filter(|&&p| {
-                        let (x, y) = shown.view.to_screen(p);
-                        !shown.painted.pieces.iter().any(|q| q.contains(x, y))
-                    })
-                    .count();
+                let bare = match loquax::mapgesture::blends(&self.app.view) {
+                    // The globe carries no flat treatment
+                    // ([`loquax::ui::maploading::paint`] returns nothing
+                    // there by design). Its indication is the line the
+                    // window's bar and the phone's chip show from the same
+                    // loads, so every point lacks it when that is silent
+                    // (order 1995, the audit of 1933).
+                    true => match loads.line(Lang::En) {
+                        Some(_) => 0,
+                        None => lack.len(),
+                    },
+                    false => lack
+                        .iter()
+                        .filter(|&&p| {
+                            let (x, y) = shown.view.to_screen(p);
+                            !shown.painted.pieces.iter().any(|q| q.contains(x, y))
+                        })
+                        .count(),
+                };
                 treat = Some((lack.len(), bare));
             }
         }
@@ -888,6 +904,8 @@ impl Walk {
             missing,
             drew,
             blank,
+            drawn_view,
+            draw_ms,
             inside: inside_archive(&self.area, &self.view_now().bounds()),
             busy_wake,
             loads,
@@ -1011,6 +1029,42 @@ impl Walk {
         self.app.apply(Message::Pointer(Pointer::Up));
         self.drag_curved_drawn += self.curved_drawn_now().saturating_sub(curved);
         self.dragging = false;
+        self.settle_left = SETTLE_STEPS;
+    }
+
+    /// [`Walk::drag`] without the release (1982): the pointer stops
+    /// after `frames` moves of `(dx, dy)` and stays pressed, still,
+    /// for `hold` more frames — so a shot after it is the last moving
+    /// frame, with the input fully drawn, before the mouse lets go.
+    /// The caller releases with [`Walk::release`].
+    pub fn drag_held(&mut self, dx: f32, dy: f32, frames: u32, hold: u32) {
+        self.dragging = true;
+        let (w, h) = self.app.view.size();
+        let (mut x, mut y) = (w as f32 / 2.0, h as f32 / 2.0);
+        self.app
+            .apply(Message::Pointer(Pointer::Down(Point::new(x, y))));
+        for _ in 0..frames {
+            self.last_input_ms = self.now_ms();
+            x += dx;
+            y += dy;
+            assert!(
+                x >= 10.0 && y >= 10.0 && x <= w as f32 - 10.0 && y <= h as f32 - 10.0,
+                "a held drag stays inside the pane"
+            );
+            self.app
+                .apply(Message::Pointer(Pointer::Move(Point::new(x, y))));
+            self.step();
+        }
+        for _ in 0..hold {
+            self.step();
+        }
+        self.dragging = false;
+    }
+
+    /// The pointer of a [`Walk::drag_held`] let go where it is (1982);
+    /// the steps after it are the settle, as after a drag.
+    pub fn release(&mut self) {
+        self.app.apply(Message::Pointer(Pointer::Up));
         self.settle_left = SETTLE_STEPS;
     }
 
@@ -1668,6 +1722,95 @@ fn hash_of(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+/// The drawn frames' times of a session, nearest-rank, for the report
+/// against the half-frame line (8.3 ms at 60 Hz, order 1853).
+fn frame_time_line(walk: &Walk) -> String {
+    let mut ms: Vec<f64> = walk.frames.iter().filter_map(|f| f.draw_ms).collect();
+    ms.sort_by(f64::total_cmp);
+    let at = |q: f64| {
+        let rank = (q * ms.len() as f64).ceil() as usize;
+        ms.get(rank.saturating_sub(1)).copied().unwrap_or(0.0)
+    };
+    format!(
+        "FRAME-TIMES {} frames={} p50={:.1} p95={:.1} max={:.1} ms (half frame 8.3 ms)",
+        walk.name,
+        ms.len(),
+        at(0.5),
+        at(0.95),
+        ms.last().copied().unwrap_or(0.0)
+    )
+}
+
+/// What [`lost_pictures`] reads of a drawn frame.
+#[derive(Clone, Copy)]
+struct DrawnFrame {
+    t: u64,
+    /// The view the frame was drawn for, not the one on screen while a
+    /// glide runs towards it.
+    view: Option<(World, u32)>,
+    inside: bool,
+    blank: Option<bool>,
+    treated_px: u64,
+}
+
+/// `frame_never_blank`'s per-frame half (1821): a frame blank at the very
+/// view the last drawn frame showed a picture of is a lost picture, as
+/// `(t, treated pixels of the frame before)`. A frame drawn for another
+/// view is not judged, the wheel's target among them: it may lie on
+/// ground not loaded yet (order 1995).
+fn lost_pictures(frames: impl Iterator<Item = DrawnFrame>) -> Vec<(u64, u64)> {
+    let mut lost = Vec::new();
+    let mut last: Option<DrawnFrame> = None;
+    for f in frames {
+        if let Some(prev) = last {
+            let same_view = f.view.is_some() && f.view == prev.view;
+            if f.inside && f.blank == Some(true) && prev.blank == Some(false) && same_view {
+                lost.push((f.t, prev.treated_px));
+            }
+        }
+        last = Some(f);
+    }
+    lost
+}
+
+/// Order 1995: the rule on the frame the walk flagged (the glide's frame
+/// drawn for the wheel's target, whose ground is still to come) and on a
+/// real lost picture at one view.
+#[test]
+fn a_blank_frame_is_lost_only_at_the_view_that_had_the_picture() {
+    let at = |zoom: u32| {
+        Some((
+            World {
+                x: 1 << 23,
+                y: 1 << 23,
+            },
+            zoom,
+        ))
+    };
+    let frame = |t, view, blank| DrawnFrame {
+        t,
+        view,
+        inside: true,
+        blank: Some(blank),
+        treated_px: 7,
+    };
+    let glide = [frame(1, at(12_000), false), frame(2, at(11_000), true)];
+    assert!(lost_pictures(glide.into_iter()).is_empty(), "another view");
+    let lost = [frame(1, at(12_000), false), frame(2, at(12_000), true)];
+    assert_eq!(lost_pictures(lost.into_iter()), [(2, 7)], "the same view");
+    let outside = [
+        frame(1, at(12_000), false),
+        DrawnFrame {
+            inside: false,
+            ..frame(2, at(12_000), true)
+        },
+    ];
+    assert!(
+        lost_pictures(outside.into_iter()).is_empty(),
+        "past the archive"
+    );
+}
+
 /// The verdicts of one finished walk, every rule applied to its trace.
 pub fn rules(walk: &Walk) -> Vec<Verdict> {
     let mut out = Vec::new();
@@ -2000,21 +2143,13 @@ pub fn rules(walk: &Walk) -> Vec<Verdict> {
             blank_checks.push(i + 1);
         }
     }
-    let mut blank_frames = Vec::new();
-    let mut last_drawn: Option<&FrameRec> = None;
-    for f in walk.frames.iter().filter(|f| f.drew) {
-        if let (Some(prev), Some(blank)) = (last_drawn, f.blank) {
-            if f.inside
-                && blank
-                && prev.blank == Some(false)
-                && prev.centre == f.centre
-                && prev.zoom_milli == f.zoom_milli
-            {
-                blank_frames.push((f.t, prev.treated_px));
-            }
-        }
-        last_drawn = Some(f);
-    }
+    let blank_frames = lost_pictures(walk.frames.iter().filter(|f| f.drew).map(|f| DrawnFrame {
+        t: f.t,
+        view: f.drawn_view,
+        inside: f.inside,
+        blank: f.blank,
+        treated_px: f.treated_px,
+    }));
     // no_busy_wake: the loader, polled and idle, never names a wake of
     // 0 ms (1835): the wake it names is an instant something can start.
     let busy_wakes: Vec<u64> = walk
@@ -3148,6 +3283,44 @@ pub fn patchwork() -> Walk {
     patchwork_sized("patchwork", 16, Inject::None)
 }
 
+/// A walk for 1982's release sequences deep in the blend window: the
+/// settle ladder's tiered store (z7 to z11 over [`BIG_BOX`], so a view
+/// at z9 shows drawn ground to track, which [`cut_patchwork`]'s spans,
+/// z10 up, cannot give), `count` overlapping cuts, the autoload off,
+/// on the desktop pane whose blend window is about z7.8 to z10.
+pub fn release_walk(name: &str, count: usize) -> Walk {
+    let tiers = [(BIG_BOX, 7..=11), (WIDE_BOX, 12..=15)];
+    let serve = Serve::start(vec![("w.pmtiles".into(), tiered(&tiers))]).expect("serve");
+    let at = RELEASE_AT;
+    let ground = Ground {
+        at: project(LatLon::from_degrees(at.0, at.1)),
+        zoom: 9,
+        cache_bytes: 1 << 30,
+        prefill: 0,
+        size: (1800, 1320),
+    };
+    let mut walk = Walk::over(serve, name, 0, 0, ground, Inject::None);
+    let dir = walk.maps.dir().expect("the maps directory").to_path_buf();
+    cut_store(
+        &dir,
+        count,
+        &tiered(&tiers),
+        &[(7, 11), (8, 12), (9, 13), (10, 15)],
+        &BIG_BOX,
+        3,
+    );
+    walk.maps.changed();
+    let mut seen = walk.app.seen.clone();
+    seen.autoload = false;
+    walk.app.apply(Message::Seen(Box::new(seen)));
+    walk.rest_bounded("settled-z9", 1_500, false);
+    walk
+}
+
+/// The tiered store's middle, as the settle ladder stands over it: its
+/// cuts lie about 12.0 to 13.6 E, 51.7 to 52.2 N.
+pub const RELEASE_AT: (f64, f64) = (51.95, 12.8);
+
 /// The sessions of a set: `short` is the per-batch `cargo test` default,
 /// `quick` what fits two minutes released, `full` everything.
 /// A desert place loaded as a user does (1868, the audit of 1863): the
@@ -3571,6 +3744,371 @@ fn window_row(
     ));
 }
 
+/// How far the picture moved between two frames of one pane (1982): the
+/// shift `(dx, dy)` in screen pixels, positive right and down. The
+/// margin-cut area is covered with [`SHIFT_BLOCK`]-px blocks; each block
+/// with texture (its luminance-gradient profiles carry at least
+/// [`SHIFT_ENERGY`] mean absolute gradient) is tracked by correlating
+/// its column and row profiles over ±[`SHIFT_RANGE`] px with a
+/// parabolic sub-pixel refinement, and the answer is the median over
+/// the tracked blocks — many landmark trackers, so one weakly textured
+/// patch cannot lock the measure onto a false peak, while a rigid step
+/// of the whole picture (the bug) moves every block and survives the
+/// median. Blocks whose match runs into the search range are dropped as
+/// unmatched; a pane with no trackable block panics, since it measures
+/// nothing.
+pub const SHIFT_RANGE: i64 = 128;
+/// A tracked block's side in pixels.
+pub const SHIFT_BLOCK: usize = 192;
+/// The least mean absolute profile gradient a tracked block carries.
+pub const SHIFT_ENERGY: f64 = 8.0;
+fn picture_shift(a: &[u8], b: &[u8], w: u32, h: u32, margin: (usize, usize)) -> (f64, f64) {
+    picture_shift_within(a, b, w, h, margin, SHIFT_RANGE)
+}
+
+/// [`picture_shift`] over a chosen search range: the release measure
+/// hunts a finger-width step over ±[`SHIFT_RANGE`] px, while the
+/// under-the-pointer measure (1982) knows the pointer's own 10 px step
+/// and searches near it — the walk's stores repeat one tile's picture,
+/// and on that doubly periodic ground a wide search can lock onto the
+/// pattern's period instead of the motion. A real deviation past the
+/// narrow range leaves every block unmatched and panics, never a quiet
+/// pass.
+fn picture_shift_within(
+    a: &[u8],
+    b: &[u8],
+    w: u32,
+    h: u32,
+    margin: (usize, usize),
+    range: i64,
+) -> (f64, f64) {
+    // The same bytes moved by nothing, however flat the picture: a flat
+    // pane has no block to track and would measure nothing (order 1995).
+    if a == b {
+        return (0.0, 0.0);
+    }
+    let (w, h) = (w as usize, h as usize);
+    assert_eq!(a.len(), w * h * 4);
+    assert_eq!(b.len(), w * h * 4);
+    let (mx, my) = (margin.0.max(w / 8), margin.1.max(h / 8));
+    let profiles = |img: &[u8], x0: usize, y0: usize| -> (Vec<f64>, Vec<f64>) {
+        let mut cols = vec![0f64; SHIFT_BLOCK];
+        let mut rows = vec![0f64; SHIFT_BLOCK];
+        for y in y0..y0 + SHIFT_BLOCK {
+            for x in x0..x0 + SHIFT_BLOCK {
+                let i = (y * w + x) * 4;
+                let l = 0.299 * f64::from(img[i])
+                    + 0.587 * f64::from(img[i + 1])
+                    + 0.114 * f64::from(img[i + 2]);
+                cols[x - x0] += l;
+                rows[y - y0] += l;
+            }
+        }
+        (cols, rows)
+    };
+    let grad = |p: &[f64]| -> Vec<f64> { p.windows(2).map(|w| w[1] - w[0]).collect() };
+    let energy = |g: &[f64]| g.iter().map(|v| v.abs()).sum::<f64>() / g.len().max(1) as f64;
+    // The shift that best explains `pb` as `pa` moved — b(x) = a(x - s)
+    // — when the best score lies clear of the search range's ends.
+    let best = |pa: &[f64], pb: &[f64]| -> Option<f64> {
+        let n = pa.len() as i64;
+        let score = |s: i64| -> f64 {
+            let (lo, hi) = (0.max(s), n.min(n + s));
+            let mut sum = 0.0;
+            let mut cnt = 0.0f64;
+            for x in lo..hi {
+                let d = pa[(x - s) as usize] - pb[x as usize];
+                sum += d * d;
+                cnt += 1.0;
+            }
+            sum / cnt.max(1.0)
+        };
+        let (mut at, mut low) = (0i64, f64::MAX);
+        for s in -range..=range {
+            let v = score(s);
+            if v < low {
+                (at, low) = (s, v);
+            }
+        }
+        if at.abs() > range - 8 {
+            return None;
+        }
+        let (l, c, r) = (score(at - 1), low, score(at + 1));
+        let denom = l - 2.0 * c + r;
+        let frac = match denom.abs() > 1e-12 {
+            true => (0.5 * (l - r) / denom).clamp(-1.0, 1.0),
+            false => 0.0,
+        };
+        Some(at as f64 + frac)
+    };
+    let (mut dxs, mut dys) = (Vec::new(), Vec::new());
+    let mut y0 = my;
+    while y0 + SHIFT_BLOCK <= h - my {
+        let mut x0 = mx;
+        while x0 + SHIFT_BLOCK <= w - mx {
+            let (ca, ra) = profiles(a, x0, y0);
+            let (cb, rb) = profiles(b, x0, y0);
+            let (gca, gra) = (grad(&ca), grad(&ra));
+            let (gcb, grb) = (grad(&cb), grad(&rb));
+            let textured = energy(&gca).min(energy(&gcb)) >= SHIFT_ENERGY
+                && energy(&gra).min(energy(&grb)) >= SHIFT_ENERGY;
+            if textured {
+                if let (Some(dx), Some(dy)) = (best(&gca, &gcb), best(&gra, &grb)) {
+                    dxs.push(dx);
+                    dys.push(dy);
+                }
+            }
+            x0 += SHIFT_BLOCK / 2;
+        }
+        y0 += SHIFT_BLOCK / 2;
+    }
+    let median = |v: &mut Vec<f64>| -> f64 {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    assert!(
+        !dxs.is_empty(),
+        "no textured block to track between the two frames"
+    );
+    (median(&mut dxs), median(&mut dys))
+}
+
+/// Order 1995: two equal frames did not move, even with no texture to
+/// track (the z12 forest of the window variant, which panicked the full
+/// render walk since 1982). A flat pair that differs still measures
+/// nothing and says so.
+#[test]
+fn equal_frames_have_no_shift_and_a_flat_pair_that_differs_panics() {
+    let flat = vec![0x80u8; 400 * 400 * 4];
+    assert_eq!(picture_shift(&flat, &flat, 400, 400, (0, 0)), (0.0, 0.0));
+    let mut other = flat.clone();
+    other[0] = 0x81;
+    let differs = std::panic::catch_unwind(|| picture_shift(&flat, &other, 400, 400, (0, 0)));
+    assert!(
+        differs.is_err(),
+        "a flat pair that differs measures nothing"
+    );
+}
+
+/// 1982 (P0): the release sequence at `zoom_milli`, on the window's own
+/// path. The view is put over `at` at that zoom and rests
+/// until the frame at rest has landed; then a drag west of 300 px in 30
+/// steps, the pointer held still for 100 ms, a shot of the last moving
+/// frame, the release, the settle until the frame at rest has landed,
+/// and a shot of it. Returns the picture's displacement between the two
+/// shots (`label-moving`, `label-rest` in [`Walk::shots`]) and the view
+/// centres at the hold and at rest — equal centres rule out a coast
+/// (hypothesis c of the order).
+fn release_shift(
+    walk: &mut Walk,
+    at: (f64, f64),
+    zoom_milli: u32,
+    label: &str,
+) -> ((f64, f64), (World, World)) {
+    let until_rest_frame = |walk: &mut Walk| {
+        for _ in 0..90 {
+            walk.step();
+            let landed = walk.frames.last().is_some_and(|f| f.drew && f.missing == 0);
+            if !walk.app.moving() && landed {
+                return;
+            }
+        }
+    };
+    walk.last_input_ms = walk.now_ms();
+    walk.app.settle();
+    let at = project(LatLon::from_degrees(at.0, at.1));
+    let (w, h) = walk.app.view.size();
+    // The pane's own floor may hold a control zoom up a little (z4
+    // asked, 4.018 held at 1800x1320): the held zoom is the measured one.
+    walk.app.view = ExactView::new(at, zoom_milli, w, h);
+    walk.app.hold();
+    // The audit of 1982 (assert.weakened): the pane holds the asked
+    // zoom, or its own floor where the asked zoom lies below it — the
+    // sequence must measure at the zoom it names.
+    assert_eq!(
+        walk.app.view.zoom_milli(),
+        zoom_milli.max(leviculum_map::blend::world_floor_milli(w, h)),
+        "{label}: the pane holds the asked zoom, or its floor"
+    );
+    until_rest_frame(walk);
+    walk.drag_held(-10.0, 0.0, 30, 7);
+    walk.shoot(&format!("{label}-moving"));
+    let held = walk.app.view.centre;
+    walk.release();
+    until_rest_frame(walk);
+    walk.shoot(&format!("{label}-rest"));
+    let rested = walk.app.view.centre;
+    let [.., (_, moving, _), (_, rest, _)] = walk.shots.as_slice() else {
+        panic!("two shots of the release sequence");
+    };
+    // The margins cut what only one frame can show: the strip the drag
+    // exposed, which the moving frame fills with the outline and the
+    // rest frame with the real ground, is no displacement of the
+    // picture both show. Inside them [`picture_shift`] tracks every
+    // textured block and takes the median, so the pane's parts off the
+    // store, whose flat ground tracks nothing, cannot fake a shift —
+    // while a rigid step, the bug, moves every block and stays red.
+    // `LOQUAX_RELEASE_PROBE=DIR` keeps the two frames as pictures, for
+    // the eye beside the numbers.
+    if let Some(dir) = std::env::var_os("LOQUAX_RELEASE_PROBE") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        write_png(&dir.join(format!("{label}-moving.png")), moving, (w, h));
+        write_png(&dir.join(format!("{label}-rest.png")), rest, (w, h));
+    }
+    (
+        picture_shift(moving, rest, w, h, (384, 128)),
+        (held, rested),
+    )
+}
+
+/// 1982, the order's second rule: while dragging, the picture under the
+/// pointer stays under the pointer. A 300 px drag west in 30 steps of
+/// 10 px at `zoom_milli` over `at`; after every step the shown frame is
+/// compared to the step before in a [`POINTER_WINDOW`] px window around
+/// the pointer, and the picture's shift there ([`picture_shift`]) is
+/// held against the pointer's own step over ±[`POINTER_RANGE`] px
+/// ([`picture_shift_within`]: the synthetic stores' doubly periodic
+/// picture aliases a wide search). Returns the largest deviation in px
+/// over the moving frames, the pairs measured, and the pairs of
+/// byte-equal frames — those show the window holding the last frame,
+/// not the mapping, and are counted apart.
+const POINTER_WINDOW: usize = 512;
+/// The under-the-pointer measure's search range in px: past the
+/// pointer's 10 px step and every deviation a frame could honestly
+/// show, short of the walk stores' repeated-tile period.
+const POINTER_RANGE: i64 = 32;
+fn drag_pointer_follow(
+    walk: &mut Walk,
+    at: (f64, f64),
+    zoom_milli: u32,
+    label: &str,
+) -> (f64, usize, usize) {
+    walk.last_input_ms = walk.now_ms();
+    walk.app.settle();
+    let at = project(LatLon::from_degrees(at.0, at.1));
+    let (w, h) = walk.app.view.size();
+    walk.app.view = ExactView::new(at, zoom_milli, w, h);
+    walk.app.hold();
+    for _ in 0..90 {
+        walk.step();
+        let landed = walk.frames.last().is_some_and(|f| f.drew && f.missing == 0);
+        if !walk.app.moving() && landed {
+            break;
+        }
+    }
+    let shot = |walk: &Walk| -> Option<Vec<u8>> {
+        walk.app.shown.as_ref().map(|s| present(s, &walk.app).0)
+    };
+    let crop = |frame: &[u8], cx: usize, cy: usize| -> Vec<u8> {
+        let mut out = vec![0u8; POINTER_WINDOW * POINTER_WINDOW * 4];
+        for row in 0..POINTER_WINDOW {
+            let src = ((cy + row) * w as usize + cx) * 4;
+            out[row * POINTER_WINDOW * 4..][..POINTER_WINDOW * 4]
+                .copy_from_slice(&frame[src..src + POINTER_WINDOW * 4]);
+        }
+        out
+    };
+    let (dx, dy) = (-10.0f32, 0.0f32);
+    let (mut x, mut y) = (w as f32 / 2.0, h as f32 / 2.0);
+    walk.dragging = true;
+    walk.app
+        .apply(Message::Pointer(Pointer::Down(Point::new(x, y))));
+    let mut last = shot(walk);
+    let (mut worst, mut pairs, mut held) = (0.0f64, 0usize, 0usize);
+    for _ in 0..30 {
+        walk.last_input_ms = walk.now_ms();
+        x += dx;
+        y += dy;
+        walk.app
+            .apply(Message::Pointer(Pointer::Move(Point::new(x, y))));
+        walk.step();
+        let now = shot(walk);
+        if let (Some(a), Some(b)) = (last.as_ref(), now.as_ref()) {
+            // The window around the pointer, the same screen cut of
+            // both frames: the midpoint of the pointer's step, clamped
+            // into the pane.
+            let mid_x = f64::from(x) - f64::from(dx) / 2.0;
+            let mid_y = f64::from(y) - f64::from(dy) / 2.0;
+            let cx = (mid_x as usize)
+                .saturating_sub(POINTER_WINDOW / 2)
+                .min(w as usize - POINTER_WINDOW);
+            let cy = (mid_y as usize)
+                .saturating_sub(POINTER_WINDOW / 2)
+                .min(h as usize - POINTER_WINDOW);
+            let (ca, cb) = (crop(a, cx, cy), crop(b, cx, cy));
+            if ca == cb {
+                held += 1;
+            } else {
+                let (sx, sy) = picture_shift_within(
+                    &ca,
+                    &cb,
+                    POINTER_WINDOW as u32,
+                    POINTER_WINDOW as u32,
+                    (0, 0),
+                    POINTER_RANGE,
+                );
+                let d = libm::hypot(sx - f64::from(dx), sy - f64::from(dy));
+                if d > 1.0 {
+                    eprintln!(
+                        "POINTER_PAIR store={label} zoom={:.1} pair={pairs} shift=({sx:.2}, {sy:.2})",
+                        f64::from(zoom_milli) / 1000.0
+                    );
+                }
+                worst = worst.max(d);
+                pairs += 1;
+            }
+        }
+        last = now;
+    }
+    walk.app.apply(Message::Pointer(Pointer::Up));
+    walk.dragging = false;
+    walk.settle_left = SETTLE_STEPS;
+    eprintln!(
+        "POINTER store={label} zoom={:.1} worst_px={worst:.2} pairs={pairs} held={held}",
+        f64::from(zoom_milli) / 1000.0
+    );
+    (worst, pairs, held)
+}
+
+/// 1982, the order's second rule measured (the audit's condition):
+/// while a 300 px drag runs at z9, z9.5 and z10 over the tiered store,
+/// the picture under the pointer moves with the pointer — each moving
+/// frame against the one before, in a window around the pointer, held
+/// to the pointer's own step. Measured on this walk: 0.00 px at z9.5
+/// and z10; at z9, the deepest warp, single frame pairs reach 1.25 px
+/// — the nearest-sampled ride snaps each region to whole memo pixels,
+/// and as the drag's offset crosses half-pixel lines, parts of the
+/// picture snap a frame apart, a breath of at most about a pixel that
+/// evens out on the next frame. The bound keeps that breath and no
+/// more; the bug this order calmed read tens of px. A pair of
+/// byte-equal frames is the window holding the last frame and measures
+/// nothing about the mapping; the drag must land fresh frames for most
+/// of its steps.
+#[test]
+fn the_picture_under_the_pointer_rides_with_it() {
+    let mut walk = release_walk("pointer-follow", 8);
+    let mut failed = Vec::new();
+    for zoom_milli in [9_000u32, 9_500, 10_000] {
+        let (worst, pairs, held) =
+            drag_pointer_follow(&mut walk, RELEASE_AT, zoom_milli, "pointer-follow");
+        assert!(
+            pairs >= 15,
+            "z{zoom_milli}: only {pairs} frame pairs measured ({held} held)"
+        );
+        if worst > 1.5 {
+            failed.push(format!(
+                "z{zoom_milli}: the picture under the pointer strayed {worst:.2} px from it"
+            ));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "while dragging, the picture left the pointer (1982):\n{}",
+        failed.join("\n")
+    );
+}
+
 /// The render walk's desktop `window` map variant (audit of 1943): the
 /// window's own path (the App, its tile cache with the curved memo on,
 /// headless), over the patchwork store, at the desktop pane and at
@@ -3742,6 +4280,41 @@ pub fn window_variant(out: &std::path::Path) -> Vec<String> {
         );
         walk.churn = false;
         assert_curved(&walk, Inject::None);
+        // 1982 (P0): after the mouse lets go, the map stands still. A
+        // drag of 300 px, the pointer held still, the release: the rest
+        // frame equals the last moving frame within a pixel, at every
+        // zoom — the blend window (z9.5 and z10 here; this store's
+        // ground draws from z10 and gives z9 nothing to track, the
+        // deep-window case is `release_stands_still_in_the_blend_window`'s
+        // tiered store) as much as the globe (z4) and Mercator (z12)
+        // controls.
+        for zoom_milli in [4_000u32, 9_500, 10_000, 12_000] {
+            walk.shots.clear();
+            let label = format!("window-release-{size}-z{zoom_milli}");
+            let ((sx, sy), (held, rested)) = release_shift(&mut walk, AREA_A, zoom_milli, &label);
+            assert_eq!(
+                held, rested,
+                "{label}: the view itself moved after the release"
+            );
+            let (w, h) = walk.app.view.size();
+            for (label, crop, _) in &walk.shots {
+                write_png(&full.join(format!("{label}.png")), crop, (w, h));
+            }
+            window_row(
+                &mut rows,
+                &mut failed,
+                "release",
+                size,
+                f64::from(zoom_milli) / 1000.0,
+                &format!("{label}-rest"),
+                "release_stands_still",
+                libm::hypot(sx, sy),
+                1.0,
+                &format!(
+                    "the picture moved ({sx:.2}, {sy:.2}) px between the last moving frame and the rest frame; the view centre did not move"
+                ),
+            );
+        }
     }
     std::fs::write(out.join("rows-window-map.tsv"), rows).expect("the rows");
     failed
@@ -3773,18 +4346,9 @@ pub fn autoload_variant(out: &std::path::Path) -> Vec<String> {
     };
     for walk in [zoom_out_from_visit(SLOW_RATE, 40), z6()] {
         let verdicts = rules(&walk);
+        eprintln!("{}", frame_time_line(&walk));
         for v in &verdicts {
-            // `frame_never_blank` judges the compositor, not the loader:
-            // at a deep zoom over ground not yet loaded the coarse-fill
-            // treatment is sparse diagonal stripes, so one frame can
-            // cross the 99 %-one-colour blank threshold while the view
-            // fills. That is the render-walk frame class the audit of
-            // 1933 scoped to a separate order (the globe frame rules,
-            // the same on the base); this variant gates the loader's
-            // own rules — the view fills, nothing is lost, no regress,
-            // the loading is visible — and writes every row to the
-            // sheet, blank frames among them, for the eye.
-            if !v.pass && v.rule != "frame_never_blank" {
+            if !v.pass {
                 failed.push(format!(
                     "{} {} {}: {} (limit {}) {}",
                     v.session, v.image, v.rule, v.value, v.limit, v.note
@@ -3795,6 +4359,35 @@ pub fn autoload_variant(out: &std::path::Path) -> Vec<String> {
     }
     std::fs::write(out.join("rows-autoload.tsv"), rows).expect("the rows");
     failed
+}
+
+/// Order 1995: `loading_is_visible` judges a view on the globe by the
+/// line the window shows for it, and goes red when the loads are hidden.
+#[test]
+fn loading_is_visible_judges_a_globe_view_by_its_line() {
+    let globe = |inject| {
+        let mut walk = tiered_walk(
+            "globe-line",
+            &[(MOROCCO_BOX, 3..=6)],
+            MOROCCO_BOX,
+            (31.5, -14.0),
+            6,
+            SLOW_RATE,
+            40,
+        );
+        walk.inject = inject;
+        walk.rest_bounded("z6", 2_000, true);
+        assert!(loquax::mapgesture::blends(&walk.app.view), "a globe view");
+        rules(&walk)
+            .into_iter()
+            .find(|v| v.rule == "loading_is_visible")
+            .expect("the rule")
+    };
+    let shown = globe(Inject::None);
+    assert!(shown.pass, "{}", shown.value);
+    assert!(!shown.value.contains(" of 0 rested"), "{}", shown.value);
+    let hidden = globe(Inject::HideTreatment);
+    assert!(!hidden.pass, "the hidden line is red: {}", hidden.value);
 }
 
 /// The render walk's autoload scenes, written when `LOQUAX_RENDER_WALK`
@@ -3826,6 +4419,83 @@ fn the_window_map_walks_inside_the_blend() {
     assert!(
         failed.is_empty(),
         "the window variant's rules failed:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// 1982 (P0), Lew on the desktop at a middle distance: "I drag with the
+/// mouse, let go, and then there is one more step, a finger's width,
+/// where the map moves again although I have just let go." The rule:
+/// with the pointer at rest before the release, nothing moves after it —
+/// the rest frame equals the last moving frame within 1 px, at every
+/// zoom and in the blend window in particular. Measured on the window's
+/// own path, over the patchwork store (z9.5 in the window, z4 and z12
+/// as the globe and Mercator controls), over the tiered store deep in
+/// the window (z9, t about 0.5, where the twitch was largest — the
+/// patchwork's ground starts at z10 and gives z9 nothing to track),
+/// and over a single-region store, so the patchwork is not the cause.
+/// The view centres at the hold and at rest are also equal: the
+/// desktop has no coast, a mouse drag released at rest stays put
+/// (hypothesis c).
+#[test]
+fn release_stands_still_in_the_blend_window() {
+    let mut failed: Vec<String> = Vec::new();
+    let mut measure = |walk: &mut Walk, name: &str, at: (f64, f64), zooms: &[u32]| {
+        for &zoom_milli in zooms {
+            walk.shots.clear();
+            let label = format!("{name}-z{zoom_milli}");
+            let ((sx, sy), (held, rested)) = release_shift(walk, at, zoom_milli, &label);
+            let shift = libm::hypot(sx, sy);
+            eprintln!(
+                "RELEASE store={name} zoom={:.1} shift_px=({sx:.2}, {sy:.2}) |{shift:.2}| centre_held={held:?} centre_rested={rested:?}",
+                f64::from(zoom_milli) / 1000.0
+            );
+            assert_eq!(
+                held, rested,
+                "{label}: the view itself moved after the release"
+            );
+            if shift > 1.0 {
+                failed.push(format!(
+                    "{label}: the picture moved ({sx:.2}, {sy:.2}) px after the release"
+                ));
+            }
+        }
+    };
+    // The patchwork store of Lew's desktop sessions: z9.5 and z10 lie
+    // in the blend window, z4 (the globe, the disk visible) and z12
+    // (Mercator, the tile path) are the controls that stand still
+    // either way. No z9 here: this store's ground starts at z10, so a
+    // z9 pane shows only a boundary line or two, and a nearly vertical
+    // line cannot anchor a vertical track (the aperture problem — the
+    // measure read a 120 px phantom from it).
+    let mut patch = patchwork_store_at("release-patch", 6, Inject::None, (1800, 1320));
+    measure(
+        &mut patch,
+        "release-patch",
+        AREA_A,
+        &[4_000, 9_500, 10_000, 12_000],
+    );
+    // The tiered store, whose ground draws at z9 too: z9 deep in the
+    // blend window (t about 0.5), where the twitch was largest, z9.5
+    // and z10 up to its top — the many-cut store and the single-region
+    // store alike (the audit of 1982), so the cuts are not the cause.
+    let mut deep = release_walk("release-deep", 8);
+    measure(
+        &mut deep,
+        "release-deep",
+        RELEASE_AT,
+        &[9_000, 9_500, 10_000],
+    );
+    let mut single = release_walk("release-single", 1);
+    measure(
+        &mut single,
+        "release-single",
+        RELEASE_AT,
+        &[9_000, 9_500, 10_000],
+    );
+    assert!(
+        failed.is_empty(),
+        "after the mouse let go, the map moved (1982):\n{}",
         failed.join("\n")
     );
 }

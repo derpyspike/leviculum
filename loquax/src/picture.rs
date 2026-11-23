@@ -571,6 +571,10 @@ pub struct DrawnRgba {
     /// the picture is not whole, and each file's cause was said once as
     /// `MAP_READ_FAILED` ([`Maps::read_failed`]).
     pub unreadable: usize,
+    /// No region laid a tile in it: the outline alone (order 1995). It
+    /// stands in for no other zoom, and while the view's data is on its
+    /// way a held picture of another zoom shows through it.
+    pub bare: bool,
 }
 
 /// One view drawn: its pixels, Rgb565 in the frame's byte order, and the
@@ -629,6 +633,8 @@ pub struct Painter {
     /// Region passes the last draw ran (order 1943): what the bench and
     /// the culling test read.
     drawn_last: usize,
+    /// Whether the last flat draw laid a tile of any region.
+    drew_data: bool,
 }
 
 /// The filler's storage for one region drawn ([`region_into`]). The filler
@@ -686,6 +692,7 @@ impl Painter {
             relief,
             ground,
             drawn_last: 0,
+            drew_data: false,
         }
     }
 
@@ -869,6 +876,7 @@ impl Painter {
         // Opaque black, as the Rgb565 frame's zeros widen.
         let mut rgba = [0u8, 0, 0, 0xff].repeat((w as usize) * (h as usize));
         let blend = self.world_blend(view);
+        self.drew_data = false;
         let (attribution, pending, unreadable) = match RgbaFrame::new(&mut rgba, w, h) {
             Some(frame) => match &blend {
                 Some(b) => {
@@ -878,11 +886,13 @@ impl Painter {
             },
             None => (outline::ATTRIBUTION.to_string(), 0, 0),
         };
+        let bare = blend.is_none() && !self.drew_data;
         DrawnRgba {
             rgba,
             attribution,
             pending,
             unreadable,
+            bare,
         }
     }
 
@@ -1021,9 +1031,15 @@ impl Painter {
         let mut attribution = outline::ATTRIBUTION.to_string();
         let mut shown: Vec<usize> = Vec::new();
         let mut pending = 0;
-        // The outline goes under the view unless one region fills it.
+        // The outline goes under the view unless one complete region
+        // fills it: a region still arriving draws only the squares of the
+        // tiles it has (1836), and the others would keep the buffer's
+        // black (order 1995).
         let whole = frame.bounding_box();
-        let filled = order.iter().any(|&i| self.regions[i].area(view) == whole);
+        let filled = order.iter().any(|&i| {
+            let region = &self.regions[i];
+            region.area(view) == whole && region.open().is_ok_and(|r| r.is_complete())
+        });
         if !filled {
             // Hard, as the tile cache draws it under a composed frame
             // (`tiles::outline_under`): the two pictures agree there.
@@ -1073,6 +1089,7 @@ impl Painter {
                     attribution = installed.attribution.clone();
                     shown.push(i);
                     pending += owed;
+                    self.drew_data |= !self.read.is_empty();
                     if owed == 0 {
                         let data = installed.header.max_zoom.min(view.zoom());
                         solid.push((area, data));
@@ -1122,13 +1139,38 @@ impl Painter {
     /// [`outline::NAMES_50M`] that the zoom shows, up to
     /// [`outline::MAX_ZOOM`], which is as deep as that view reaches.
     pub fn labels(&mut self, view: &Viewport, lines: bool) -> Vec<ViewLabel> {
+        self.labels_blended(view, None, lines)
+    }
+
+    /// [`labels`](Self::labels) anchored through a blend of the given
+    /// `t` in place of the view's own: the window's frame is drawn with
+    /// the screen's `t` ([`crate::tiles::TileCache::set_screen`]), not
+    /// the frame-with-margins' own, and a label warped with another `t`
+    /// than its picture stands beside its ground — and stepped sideways
+    /// when the mouse let go, since the carried names invert through
+    /// the screen-`t` blend (the audit of 1982: 9 px at z10 on the
+    /// 1440p pane). `t` at or past one anchors flat, as such a picture
+    /// is drawn.
+    pub fn labels_blended(
+        &mut self,
+        view: &Viewport,
+        t: Option<f64>,
+        lines: bool,
+    ) -> Vec<ViewLabel> {
         if self.names_off {
             return Vec::new();
         }
         // The blended world view's names and clocks anchor through the
         // blend (1710), the same condition as the picture's, so a name
         // sits on its blended ground.
-        let blend = self.world_blend(view);
+        let blend = match t {
+            Some(t) if t >= 1.0 => None,
+            Some(t) if self.world_blend => {
+                let (w, h) = view.size();
+                Some(Blend::with_t(view.centre, f64::from(view.zoom()), w, h, t))
+            }
+            _ => self.world_blend(view),
+        };
         if let Some(unix) = self.time_zones {
             return match &blend {
                 Some(b) => crate::zoneclock::labels_view(b, unix),
@@ -1781,7 +1823,7 @@ fn minus(r: Rectangle, cut: Rectangle) -> Vec<Rectangle> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Audit of 1818 condition 5: a region's features are cut at the
@@ -1926,7 +1968,11 @@ mod tests {
     /// Cut the oltrarno fixture's box at `zooms` into `path`, `rounds` of
     /// its rounds written: all of them for a whole region, fewer for one
     /// still arriving or paused (1836).
-    fn oltrarno_region(path: &Path, zooms: core::ops::RangeInclusive<u8>, rounds: usize) {
+    pub(crate) fn oltrarno_region(
+        path: &Path,
+        zooms: core::ops::RangeInclusive<u8>,
+        rounds: usize,
+    ) {
         use leviculum_mapcut::load::{plan, Loading, Want};
         use leviculum_mapcut::pmtiles::Archive;
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2216,6 +2262,35 @@ mod tests {
         painter.draw(&view, Ink::Colour, Style::PC, 100);
         assert_eq!(painter.regions_drawn(), 1, "the under region is hidden");
         assert!(fresh(&under), "the hidden region was not marked viewed");
+    }
+
+    /// Order 1995: a region still arriving whose box fills the view
+    /// leaves the squares it has no tile for to the world outline. They
+    /// stayed the buffer's opaque black, a black block under the loading
+    /// stripes for as long as the zoom-out's coarse box was on its way.
+    #[test]
+    fn an_arriving_region_filling_the_view_leaves_no_black_square() {
+        use leviculum_map::mercator::{project, LatLon};
+        let dir = tempfile::tempdir().expect("tmp");
+        oltrarno_region(&dir.path().join("auto-arriving.lmr"), 14..=14, 0);
+        let at = project(LatLon::from_degrees(43.7475, 11.272));
+        let view = Viewport::new(at, 14, 200, 200);
+        let mut painter = Painter::new(Maps::new(Some(dir.path().to_path_buf())));
+        let drawn = painter.draw_rgba(&view, Ink::Colour, Style::PC, 100, false);
+        assert!(drawn.pending > 0, "the region is still arriving");
+        let empty = tempfile::tempdir().expect("tmp");
+        let mut world = Painter::new(Maps::new(Some(empty.path().to_path_buf())));
+        let outline = world.draw_rgba(&view, Ink::Colour, Style::PC, 100, false);
+        let black = drawn
+            .rgba
+            .chunks_exact(4)
+            .filter(|px| px[..3] == [0, 0, 0])
+            .count();
+        assert_eq!(black, 0, "pixels left the buffer's black");
+        assert!(
+            drawn.rgba == outline.rgba,
+            "the squares with no tile yet show the world outline"
+        );
     }
 
     /// The audit of 1943, round 1: only a complete region hides what lies
@@ -2817,6 +2892,48 @@ mod tests {
         assert!(
             labels.iter().all(|l| !matches!(l.kind, LabelKind::Country)),
             "a region's view took the world's country names: {labels:?}"
+        );
+    }
+
+    /// The audit of 1982: a label anchors through the `t` it is given —
+    /// the frame's, whose picture carries the screen's `t` — not the
+    /// view's own. With the view's own `t` passed, the anchors are the
+    /// view's own; with a flat `t`, they are the flat ones, which
+    /// disagree away from the centre on a curved view.
+    #[test]
+    fn labels_anchor_with_the_t_they_are_given() {
+        use leviculum_map::mercator::{project, LatLon};
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut painter = Painter::new(Maps::new(Some(dir.path().to_path_buf())));
+        painter.set_world_blend(true);
+        let at = project(LatLon::from_degrees(50.0, 10.0));
+        let view = Viewport::new(at, 4, 1800, 1320);
+        let own = painter.labels(&view, false);
+        assert!(!own.is_empty(), "the world view names itself");
+        let t = Blend::new(at, 4.0, 1800, 1320).t();
+        let same = painter.labels_blended(&view, Some(t), false);
+        let anchors = |ls: &[ViewLabel]| -> Vec<(String, (i64, i64))> {
+            ls.iter().map(|l| (l.text.clone(), l.anchor)).collect()
+        };
+        assert_eq!(
+            anchors(&own),
+            anchors(&same),
+            "the view's own t anchors as the view does"
+        );
+        let flat = painter.labels_blended(&view, Some(1.0), false);
+        assert!(!flat.is_empty(), "a flat t still names the view");
+        let moved = flat
+            .iter()
+            .filter_map(|f| {
+                own.iter()
+                    .find(|o| o.text == f.text)
+                    .map(|o| (f.anchor.0 - o.anchor.0, f.anchor.1 - o.anchor.1))
+            })
+            .filter(|&(dx, dy)| dx.abs() + dy.abs() > i64::from(leviculum_mapfill::SUBPIXEL))
+            .count();
+        assert!(
+            moved > 0,
+            "a flat t and the curved view agree everywhere: t was not used"
         );
     }
 

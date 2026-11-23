@@ -164,6 +164,13 @@ struct Entry {
     /// Drawn while a region in it was still arriving (1291): dropped on
     /// the next progress.
     provisional: bool,
+    /// The outline alone, no region's tile (order 1995): it stands in for
+    /// no other step.
+    bare: bool,
+    /// Provisional and passed by a progress since: drawn again for its
+    /// own step, and until then still a picture to stand in with
+    /// (order 1995).
+    stale: bool,
     /// Drawn without its edges smoothed, while the view moved at a rung
     /// that leaves them out (1422): a frame that smooths draws it again.
     draft: bool,
@@ -321,6 +328,10 @@ pub struct TileCache {
     /// A frame's buffer handed back ([`recycle`](Self::recycle)), composed
     /// into next.
     spare: Vec<u8>,
+    /// The view's data is on its way ([`Self::set_awaiting`]).
+    awaiting: bool,
+    /// How many regions the last progress found.
+    regions_seen: Option<usize>,
     /// Compose as before 1154, no buffer reused and no fast path: the
     /// reference a test holds the fast path to.
     #[cfg(test)]
@@ -351,6 +362,8 @@ impl TileCache {
             curved: None,
             memo_on: true,
             spare: Vec::new(),
+            awaiting: false,
+            regions_seen: None,
             #[cfg(test)]
             reference: false,
         }
@@ -403,11 +416,10 @@ impl TileCache {
         if !self.world_blend {
             return None;
         }
-        let zoom = view.zoom();
-        let (w, h) = view.size();
-        let (sw, sh) = self.screen.unwrap_or((w, h));
-        let t = Blend::new(view.centre, zoom, sw, sh).t();
-        let blend = Blend::with_t(view.centre, zoom, w, h, t);
+        // The one construction of a view's blend ([`blend_of`], the
+        // audit of 1982 finding 8): the memo's anchor and the real
+        // frame must never diverge, which was this bug's mechanism.
+        let blend = blend_of(view, self.screen);
         if blend.t() >= 1.0 {
             return None;
         }
@@ -451,7 +463,13 @@ impl TileCache {
 
     /// Whether the tile of `key` is held.
     pub fn holds(&self, key: &TileKey) -> bool {
-        self.entries.contains_key(key)
+        self.entries.get(key).is_some_and(|e| !e.stale)
+    }
+
+    /// Whether the view's data is still on its way (order 1995): bare
+    /// tiles then give way to a held picture of another step.
+    pub fn set_awaiting(&mut self, on: bool) {
+        self.awaiting = on;
     }
 
     /// Tiles the last frame showed that were drawn while a region in them
@@ -477,9 +495,27 @@ impl TileCache {
         if progress != self.progress {
             self.progress = progress;
             let before = self.entries.len();
-            self.entries.retain(|_, e| !e.provisional);
+            // A bare tile that owes a region's data goes. So does every
+            // bare tile when a region file appeared: it may have been
+            // drawn before that region reached it. Not on every progress,
+            // which would draw the whole view's outline again under a
+            // moving finger. A provisional tile with data is drawn again
+            // for its own step but stays a stand-in until then, or the
+            // picture on screen would go with it (order 1995).
+            let regions = self.painters.first_mut().map(|p| {
+                p.refresh();
+                p.regions().len()
+            });
+            let appeared = regions.is_some() && regions != self.regions_seen;
+            self.regions_seen = regions.or(self.regions_seen);
+            self.entries
+                .retain(|_, e| !(e.bare && (e.provisional || appeared)));
+            for e in self.entries.values_mut() {
+                e.stale |= e.provisional;
+            }
             self.bytes = self.entries.values().map(|e| e.rgba.len()).sum();
-            self.stats.redrawn += (before - self.entries.len()) as u64;
+            let stale = self.entries.values().filter(|e| e.stale).count();
+            self.stats.redrawn += (before - self.entries.len() + stale) as u64;
             // A curved memo that owed anything stays: it serves no frame
             // at rest anyway, which is drawn again as the regions gain
             // tiles, and a moving frame rides it instead of a whole draw
@@ -560,8 +596,8 @@ impl TileCache {
                         return Some((credit, 0));
                     }
                     if frame.moving && on_globe(&blend) {
-                        let exposed =
-                            ride_memo(&memo.view, &memo.rgba, &frame.view, rgba, self.workers);
+                        let from = blend_of(&memo.view, self.screen);
+                        let exposed = ride_memo(&from, &memo.rgba, &blend, rgba, self.workers);
                         let credit = memo.attribution.clone();
                         if !exposed.is_empty() {
                             // Where the memo does not reach, the world
@@ -656,9 +692,9 @@ impl TileCache {
         let drawn = self.render(&wanted, smooth);
         self.stats.rendered += draw.len() as u64;
         self.stats.smoothed += redraw.len() as u64;
-        for (&i, (key, rgba, attribution, provisional)) in draw.iter().chain(redraw).zip(drawn) {
+        for (&i, (key, rgba, attribution, drew)) in draw.iter().chain(redraw).zip(drawn) {
             let tile = (Arc::new(rgba), Arc::<str>::from(attribution));
-            self.put(key, tile.0.clone(), tile.1.clone(), provisional, !smooth);
+            self.put(key, tile.0.clone(), tile.1.clone(), drew, !smooth);
             got[i] = Some(tile);
         }
         self.filling = keys
@@ -668,14 +704,34 @@ impl TileCache {
             .count();
         // Every tile there: the grid writes every pixel, so the buffer
         // need not start blank and nothing is left to cover after.
+        // A tile with only the outline in it (a region still arriving
+        // holds nothing there yet) gives way to a held step that has a
+        // picture: the frame at rest keeps what the moving frames showed
+        // (order 1995). It is owed nothing: the next progress redraws it.
+        let (through, bare) = self.show_through(frame, percent, &keys, &mut got);
+        // A stale tile not drawn again in this frame stays on screen, and
+        // stays owed.
+        let owed_tiles = left.len();
+        for &i in left {
+            if let Some(k) = keys[i].filter(|k| self.entries.get(k).is_some_and(|e| e.stale)) {
+                got[i] = self.touch(&k);
+            }
+        }
+        let uncovered: Vec<usize> = left
+            .iter()
+            .filter(|&&i| got[i].is_none())
+            .chain(&through)
+            .copied()
+            .collect();
+        let left = uncovered.as_slice();
         let whole = got.iter().all(Option::is_some);
         #[cfg(test)]
         let whole = whole && !self.reference;
         match (&spans, frame.moving && (!left.is_empty() || unasked)) {
             (Some(spans), true) => {
-                self.cover_gaps(frame, percent, &grid, spans, &got, left, rgba, blank);
+                self.cover_gaps(frame, percent, &grid, spans, &got, &bare, left, rgba, blank);
             }
-            _ => self.cover_frame(frame, percent, &grid, &got, left, rgba, blank, whole),
+            _ => self.cover_frame(frame, percent, &grid, &got, &bare, left, rgba, blank, whole),
         }
         let attribution = got
             .iter()
@@ -683,9 +739,9 @@ impl TileCache {
             .map(|(_, a)| a)
             .find(|a| a.as_ref() != outline::ATTRIBUTION)
             .map_or_else(|| outline::ATTRIBUTION.to_string(), |a| a.to_string());
-        let owed = left.len() + drafts_left.len();
+        let owed = owed_tiles + drafts_left.len();
         // At rest and whole, no tile of another step stands in any more.
-        if !frame.moving && owed == 0 {
+        if !frame.moving && owed == 0 && through.is_empty() {
             self.keep_near(frame.zoom);
         }
         Some((attribution, owed))
@@ -701,6 +757,7 @@ impl TileCache {
         percent: u32,
         grid: &Grid,
         got: &[Option<Held>],
+        bare: &[Option<Held>],
         left: &[usize],
         rgba: &mut [u8],
         blank: bool,
@@ -722,13 +779,20 @@ impl TileCache {
                 }
                 let under = Grid::of(&frame.view, z);
                 let keys = under.keys(frame.style, percent);
-                if !keys.iter().flatten().any(|k| self.holds(k)) {
+                if !keys.iter().flatten().any(|k| self.pictures(k)) {
                     continue;
                 }
-                let tiles: Vec<Option<Held>> =
-                    keys.iter().map(|k| k.and_then(|k| self.get(&k))).collect();
+                let tiles: Vec<Option<Held>> = keys
+                    .iter()
+                    .map(|k| k.and_then(|k| self.stand_in_tile(&k)))
+                    .collect();
                 under.sample(&frame.view, &tiles, rgba, self.workers, Fill::Under);
             }
+        }
+        // What no stand-in covered of a bare tile is that tile's outline,
+        // already drawn: no second pass over the world for it.
+        if bare.iter().any(Option::is_some) {
+            grid.sample(&frame.view, bare, rgba, self.workers, Fill::Under);
         }
         if !whole && !covered(rgba) {
             match left.is_empty() {
@@ -758,6 +822,7 @@ impl TileCache {
         grid: &Grid,
         spans: &Spans,
         got: &[Option<Held>],
+        bare: &[Option<Held>],
         left: &[usize],
         rgba: &mut [u8],
         blank: bool,
@@ -813,7 +878,7 @@ impl TileCache {
                     for col in c0..=c1 {
                         let i = row * under.cols + col;
                         if tiles[i].is_none() {
-                            tiles[i] = keys[i].and_then(|k| self.get(&k));
+                            tiles[i] = keys[i].and_then(|k| self.stand_in_tile(&k));
                             any |= tiles[i].is_some();
                         }
                     }
@@ -822,6 +887,9 @@ impl TileCache {
             if any {
                 under.stand_in(&tiles, &cols, &rows, rgba, &owed, self.workers);
             }
+        }
+        if bare.iter().any(Option::is_some) && !covered_in(rgba, w, &owed) {
+            grid.sample(&frame.view, bare, rgba, self.workers, Fill::Under);
         }
         if !covered_in(rgba, w, &owed) {
             outline_under(
@@ -834,7 +902,70 @@ impl TileCache {
         }
     }
 
+    /// While the view's data is on its way ([`Self::set_awaiting`]), the
+    /// tiles of `got` that are [`Entry::bare`] where a step [`stand_ins`]
+    /// names holds a picture in the view: taken out of `got`, for the
+    /// stand-ins to cover, and returned by index and as tiles, whose own
+    /// outline fills what no stand-in reaches.
+    fn show_through(
+        &self,
+        frame: &Frame,
+        percent: u32,
+        keys: &[Option<TileKey>],
+        got: &mut [Option<Held>],
+    ) -> (Vec<usize>, Vec<Option<Held>>) {
+        if !self.awaiting {
+            return (Vec::new(), Vec::new());
+        }
+        let thin: Vec<usize> = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| {
+                got[*i].is_some() && k.is_some_and(|k| self.entries.get(&k).is_some_and(|e| e.bare))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if thin.is_empty() {
+            return (thin, Vec::new());
+        }
+        let pictured = stand_ins(frame).into_iter().any(|z| {
+            let under = Grid::of(&frame.view, z);
+            let keys = under.keys(frame.style, percent);
+            keys.iter().flatten().any(|k| self.pictures(k))
+        });
+        if !pictured {
+            return (Vec::new(), Vec::new());
+        }
+        let mut bare = vec![None; got.len()];
+        for &i in &thin {
+            bare[i] = got[i].take();
+        }
+        (thin, bare)
+    }
+
+    /// Whether `key` is held with a picture to stand in with.
+    fn pictures(&self, key: &TileKey) -> bool {
+        self.entries.get(key).is_some_and(|e| !e.bare)
+    }
+
+    /// The tile of `key` to stand in with: none for a bare one, a stale
+    /// one still.
+    fn stand_in_tile(&mut self, key: &TileKey) -> Option<Held> {
+        match self.pictures(key) {
+            true => self.touch(key),
+            false => None,
+        }
+    }
+
+    /// The tile of `key` for its own step: a stale one is drawn again.
     fn get(&mut self, key: &TileKey) -> Option<Held> {
+        match self.entries.get(key) {
+            Some(e) if !e.stale => self.touch(key),
+            _ => None,
+        }
+    }
+
+    fn touch(&mut self, key: &TileKey) -> Option<Held> {
         self.tick += 1;
         let tick = self.tick;
         let entry = self.entries.get_mut(key)?;
@@ -851,7 +982,7 @@ impl TileCache {
         key: TileKey,
         rgba: Arc<Vec<u8>>,
         attribution: Arc<str>,
-        provisional: bool,
+        drew: Drew,
         draft: bool,
     ) {
         self.tick += 1;
@@ -863,7 +994,9 @@ impl TileCache {
                 attribution,
                 used: self.tick,
                 prefetched: false,
-                provisional,
+                provisional: drew.provisional,
+                bare: drew.bare,
+                stale: false,
                 draft,
             },
         );
@@ -921,7 +1054,7 @@ impl TileCache {
         key: TileKey,
         rgba: Vec<u8>,
         attribution: String,
-        provisional: bool,
+        drew: Drew,
     ) -> bool {
         let shown_from = self.shown_from;
         while self.bytes + rgba.len() > self.budget {
@@ -938,7 +1071,9 @@ impl TileCache {
                 attribution: Arc::from(attribution),
                 used: self.tick,
                 prefetched: true,
-                provisional,
+                provisional: drew.provisional,
+                bare: drew.bare,
+                stale: false,
                 draft: false,
             },
         );
@@ -975,8 +1110,8 @@ impl TileCache {
             batch.push(want.key);
         }
         let mut stored = 0;
-        for (key, rgba, attribution, provisional) in self.render(&batch, true) {
-            if !self.put_prefetched(key, rgba, attribution, provisional) {
+        for (key, rgba, attribution, drew) in self.render(&batch, true) {
+            if !self.put_prefetched(key, rgba, attribution, drew) {
                 plan.next = plan.wants.len();
                 break;
             }
@@ -1048,24 +1183,36 @@ fn on_globe(blend: &Blend) -> bool {
         .all(|&(x, y)| blend.to_world(x, y).is_some())
 }
 
+/// The blend a view's frame was drawn with: `t` from the screen's
+/// window, as [`TileCache::world_blend`] takes it, the mapping at the
+/// view's own size. What the ride anchors on — the same construction
+/// that drew the memo and draws the real frame.
+fn blend_of(view: &ExactView, screen: Option<(u32, u32)>) -> Blend {
+    let (w, h) = view.size();
+    let (sw, sh) = screen.unwrap_or((w, h));
+    let t = Blend::new(view.centre, view.zoom(), sw, sh).t();
+    Blend::with_t(view.centre, view.zoom(), w, h, t)
+}
+
 /// The curved memo's picture carried into a moving frame's pixels
-/// (order 1943) along the world-linear mapping of the two views'
-/// centres and zooms, rows split over `workers`. A pan at the memo's
-/// zoom copies whole rows shifted; a zoom samples bilinear in fixed
-/// point, so a wheel step in shows no nearest-neighbour blocks. The
-/// pixels the memo does not reach are left clear (alpha 0) for the
-/// outline under them, never a sea-coloured strip (audit of 1943); the
-/// rectangles they lie in are returned. The blend's own warp differs
-/// between the two views; while a finger moves that difference is
-/// taken, as the tile path takes a scaled stand-in (1163), and the
-/// frame is owed, so the real one is drawn at rest.
-fn ride_memo(
-    from: &ExactView,
-    src: &[u8],
-    to: &ExactView,
-    dst: &mut [u8],
-    workers: usize,
-) -> Vec<Rect> {
+/// (order 1943) along the projections' own mapping (1982): each target
+/// pixel samples the memo where the memo drew that pixel's ground —
+/// [`Blend::to_world`] through the new view, [`Blend::to_screen`]
+/// through the memo's, exact on a mesh of [`RIDE_MESH`] px and
+/// interpolated between — so a ridden frame is the real frame's
+/// picture up to resampling, at the centre and at the pane's edge
+/// alike. Riding by the Mercator-linear centre delta instead moved the
+/// picture `1/cos φ^(1-t)` of what the real frame draws for the same
+/// drag, a finger's width over 300 px deep in the blend window, which
+/// the rest frame then took back as one visible step after the mouse
+/// let go. Rows split over `workers`. A pan samples nearest, crisp; a
+/// zoom samples bilinear in fixed point, so a wheel step in shows no
+/// nearest-neighbour blocks. The pixels the memo does not reach are
+/// left clear (alpha 0) for the outline under them, never a
+/// sea-coloured strip (audit of 1943); rectangles around them are
+/// returned. The ridden frame stays owed, so the real one is drawn at
+/// rest.
+fn ride_memo(from: &Blend, src: &[u8], to: &Blend, dst: &mut [u8], workers: usize) -> Vec<Rect> {
     let (fw, fh) = from.size();
     let (tw, th) = to.size();
     if src.len() != fw as usize * fh as usize * 4 || dst.len() != tw as usize * th as usize * 4 {
@@ -1074,25 +1221,120 @@ fn ride_memo(
     if fw == 0 || fh == 0 {
         return Vec::new();
     }
-    // Memo pixels per target pixel, and the centres' offset in memo
-    // pixels; x wraps at the antimeridian, nearest copy taken.
-    let k = libm::exp2(from.zoom() - to.zoom());
-    let dx = f64::from(to.centre.x.wrapping_sub(from.centre.x) as i32) / from.unit();
-    let dy = (f64::from(to.centre.y) - f64::from(from.centre.y)) / from.unit();
-    // Memo coordinates of a target pixel's centre, in units of memo
-    // pixel centres: 0.0 is the first memo pixel's centre.
-    let x0 = (0.5 - f64::from(tw) / 2.0) * k + dx + f64::from(fw) / 2.0 - 0.5;
-    let y0 = (0.5 - f64::from(th) / 2.0) * k + dy + f64::from(fh) / 2.0 - 0.5;
-    // The target pixels the memo reaches, a rectangle: those whose
-    // memo coordinate lies inside (-0.5, n - 0.5).
-    let reach = |o: f64, n: u32, t: u32| {
-        let first = ((-0.5 - o) / k).floor() + 1.0;
-        let end = ((f64::from(n) - 0.5 - o) / k).ceil();
-        let first = first.clamp(0.0, f64::from(t)) as u32;
-        (first, (end.clamp(0.0, f64::from(t)) as u32).max(first))
-    };
-    let (cx0, cx1) = reach(x0, fw, tw);
-    let (cy0, cy1) = reach(y0, fh, th);
+    if tw < 2 || th < 2 {
+        return Vec::new();
+    }
+    // The mapping is taken exactly on a mesh every [`RIDE_MESH`] px —
+    // one Newton inverse each ([`Blend::to_world`]), the forward
+    // through the memo's own blend, so the warp between the two views
+    // is the projections', not an affine guess — and interpolated
+    // bilinearly between mesh points: over one cell the warp bends by
+    // hundredths of a pixel. `to_screen` takes the x copy nearest the
+    // centre, so the antimeridian wraps as before.
+    let xs: Vec<u32> = (0..)
+        .map(|i| i * RIDE_MESH)
+        .take_while(|&v| v < tw - 1)
+        .chain([tw - 1])
+        .collect();
+    let ys: Vec<u32> = (0..)
+        .map(|j| j * RIDE_MESH)
+        .take_while(|&v| v < th - 1)
+        .chain([th - 1])
+        .collect();
+    let (gw, gh) = (xs.len(), ys.len());
+    // Per mesh point: the target pixel centre's place in the memo,
+    // corner units, and whether the point lies on the world at all —
+    // off the world there is nothing to interpolate. Whether a pixel's
+    // sample lies IN the memo is decided per pixel below (the audit of
+    // 1982, finding 3): a cell with one corner a pixel outside must
+    // not drop its whole 64 px of ridden map.
+    let grid: Vec<(f64, f64, bool)> = ys
+        .iter()
+        .flat_map(|&gy| xs.iter().map(move |&gx| (gx, gy)))
+        .map(|(gx, gy)| {
+            match to.to_world(f64::from(gx) + 0.5, f64::from(gy) + 0.5) {
+                Some(ground) => {
+                    let (mx, my) = from.to_screen(ground);
+                    (mx, my, true)
+                }
+                // Off the world: nothing to ride there.
+                None => (0.0, 0.0, false),
+            }
+        })
+        .collect();
+    // Per row, the pixels whose own sample lies in the memo, exact to
+    // the pixel: within one mesh cell the interpolated sample is
+    // linear along the row, so each of the four memo-bounds
+    // inequalities cuts the cell's pixel range to an interval, solved
+    // per cell — O(cells) a row, never a per-pixel scan (a wheel step
+    // out leaves whole margins unreached, and scanning them pixel by
+    // pixel cost the ride its frame budget).
+    let spans: Vec<(u32, u32)> = (0..th)
+        .map(|y| {
+            let j = ((y / RIDE_MESH) as usize).min(gh - 2);
+            let v = (f64::from(y) - f64::from(ys[j])) / (f64::from(ys[j + 1]) - f64::from(ys[j]));
+            let (mut first, mut last) = (tw, 0u32);
+            for i in 0..gw - 1 {
+                let (a, b, c, d) = (
+                    grid[j * gw + i],
+                    grid[j * gw + i + 1],
+                    grid[(j + 1) * gw + i],
+                    grid[(j + 1) * gw + i + 1],
+                );
+                if !(a.2 && b.2 && c.2 && d.2) {
+                    continue;
+                }
+                // The cell's sample along this row: (ax, ay) at u = 0,
+                // (bx, by) at u = 1, u = (x - xs[i]) / (xs[i+1] - xs[i]).
+                let (ax, ay) = (a.0 + (c.0 - a.0) * v, a.1 + (c.1 - a.1) * v);
+                let (bx, by) = (b.0 + (d.0 - b.0) * v, b.1 + (d.1 - b.1) * v);
+                let (mut lo, mut hi) = (0.0f64, 1.0f64);
+                // p + q*u > 0 tightens [lo, hi].
+                let mut cut = |p: f64, q: f64| {
+                    if q.abs() < 1e-12 {
+                        if p <= 0.0 {
+                            (lo, hi) = (1.0, 0.0);
+                        }
+                    } else if q > 0.0 {
+                        lo = lo.max(-p / q);
+                    } else {
+                        hi = hi.min(-p / q);
+                    }
+                };
+                cut(ax, bx - ax);
+                cut(f64::from(fw) - ax, ax - bx);
+                cut(ay, by - ay);
+                cut(f64::from(fh) - ay, ay - by);
+                if lo > hi {
+                    continue;
+                }
+                let width = f64::from(xs[i + 1]) - f64::from(xs[i]);
+                let x_lo = (f64::from(xs[i]) + lo * width).ceil().max(0.0) as u32;
+                let x_hi = ((f64::from(xs[i]) + hi * width).floor() as u32).min(tw - 1);
+                if x_lo <= x_hi {
+                    first = first.min(x_lo);
+                    last = last.max(x_hi + 1);
+                }
+            }
+            match first < last {
+                true => (first, last),
+                false => (0, 0),
+            }
+        })
+        .collect();
+    // What the outline fills under, conservatively rectangular: the
+    // frame around the reached rows' common span. It only ever fills
+    // pixels the ride left clear.
+    let cy0 = spans.iter().position(|&(a, b)| a < b).unwrap_or(0) as u32;
+    let cy1 = th
+        - spans
+            .iter()
+            .rev()
+            .position(|&(a, b)| a < b)
+            .unwrap_or(th as usize) as u32;
+    let reached: Vec<&(u32, u32)> = spans.iter().filter(|&&(a, b)| a < b).collect();
+    let cx0 = reached.iter().map(|s| s.0).max().unwrap_or(0);
+    let cx1 = reached.iter().map(|s| s.1).min().unwrap_or(0).max(cx0);
     let exposed: Vec<Rect> = [
         Rect {
             x0: 0,
@@ -1123,51 +1365,55 @@ fn ride_memo(
     .filter(|r| r.x0 < r.x1 && r.y0 < r.y1)
     .collect();
     let stride = fw as usize * 4;
-    let shift = (k - 1.0).abs() < 1e-9;
-    // Per reached column: the memo columns either side and the weight
-    // of the right one, in 256ths.
-    let cols: Vec<(usize, usize, u32)> = (cx0..cx1)
-        .map(|x| {
-            let sx = x0 + f64::from(x) * k;
-            let a = sx.floor().clamp(0.0, f64::from(fw - 1));
-            let b = (a + 1.0).min(f64::from(fw - 1));
-            let f = ((sx - sx.floor()).clamp(0.0, 1.0) * 256.0).round() as u32;
-            (a as usize, b as usize, f)
-        })
-        .collect();
+    // A pan samples nearest, so the picture stays crisp under the
+    // finger and every ridden pixel is a memo pixel; a zoom samples
+    // bilinear, so a wheel step in shows no nearest-neighbour blocks.
+    // The choice hangs on the zoom alone (the audit of 1982, finding
+    // 4): the blends' `unit` carries the centre's latitude, so a pan
+    // with a north-south component moved their ratio past any
+    // threshold and softened the picture under the finger.
+    let nearest = (to.zoom() - from.zoom()).abs() < 1e-9;
+    let (fwf, fhf) = (f64::from(fw), f64::from(fh));
     let one_row = |y: u32, out: &mut [u8]| {
-        if y < cy0 || y >= cy1 {
-            out.fill(0);
+        let (sx0, sx1) = spans[y as usize];
+        out[..sx0 as usize * 4].fill(0);
+        out[sx1 as usize * 4..].fill(0);
+        if sx0 >= sx1 {
             return;
         }
-        out[..cx0 as usize * 4].fill(0);
-        out[cx1 as usize * 4..].fill(0);
-        if cx0 == cx1 {
-            return;
-        }
-        let sy = y0 + f64::from(y) * k;
-        let inside = &mut out[cx0 as usize * 4..cx1 as usize * 4];
-        if shift {
-            // A pan: the memo's row, shifted by whole pixels.
-            let row = (sy.round().clamp(0.0, f64::from(fh - 1))) as usize;
-            let from_x = (x0 + f64::from(cx0)).round().max(0.0) as usize;
-            let n = inside.len().min(stride.saturating_sub(from_x * 4));
-            inside[..n].copy_from_slice(&src[row * stride + from_x * 4..][..n]);
-            for px in inside.chunks_exact_mut(4) {
-                px[3] = 0xff;
-            }
-            return;
-        }
-        let ya = sy.floor().clamp(0.0, f64::from(fh - 1)) as usize;
-        let yb = (ya + 1).min(fh as usize - 1);
-        let fy = ((sy - sy.floor()).clamp(0.0, 1.0) * 256.0).round() as u32;
-        let (top, bottom) = (&src[ya * stride..][..stride], &src[yb * stride..][..stride]);
-        for (px, &(a, b, fx)) in inside.chunks_exact_mut(4).zip(&cols) {
-            for c in 0..3 {
-                let t = u32::from(top[a * 4 + c]) * (256 - fx) + u32::from(top[b * 4 + c]) * fx;
-                let u =
-                    u32::from(bottom[a * 4 + c]) * (256 - fx) + u32::from(bottom[b * 4 + c]) * fx;
-                px[c] = ((t * (256 - fy) + u * fy + (1 << 15)) >> 16) as u8;
+        let j = ((y / RIDE_MESH) as usize).min(gh - 2);
+        let v = (f64::from(y) - f64::from(ys[j])) / (f64::from(ys[j + 1]) - f64::from(ys[j]));
+        // The mesh row at this y, each mesh column lerped vertically.
+        let row: Vec<(f64, f64)> = (0..gw)
+            .map(|i| {
+                let (a, b) = (grid[j * gw + i], grid[(j + 1) * gw + i]);
+                (a.0 + (b.0 - a.0) * v, a.1 + (b.1 - a.1) * v)
+            })
+            .collect();
+        let inside = &mut out[sx0 as usize * 4..sx1 as usize * 4];
+        for (px, x) in inside.chunks_exact_mut(4).zip(sx0..sx1) {
+            let i = ((x / RIDE_MESH) as usize).min(gw - 2);
+            let u = (f64::from(x) - f64::from(xs[i])) / (f64::from(xs[i + 1]) - f64::from(xs[i]));
+            let ((ax, ay), (bx, by)) = (row[i], row[i + 1]);
+            // The sample in memo pixel indices: corner units less half.
+            let mx = (ax + (bx - ax) * u - 0.5).clamp(0.0, fwf - 1.0);
+            let my = (ay + (by - ay) * u - 0.5).clamp(0.0, fhf - 1.0);
+            if nearest {
+                let s = (my.round() as usize) * stride + (mx.round() as usize) * 4;
+                px[..3].copy_from_slice(&src[s..s + 3]);
+            } else {
+                let (xa, ya) = (mx.floor() as usize, my.floor() as usize);
+                let (xb, yb) = ((xa + 1).min(fw as usize - 1), (ya + 1).min(fh as usize - 1));
+                let fx = ((mx - xa as f64) * 256.0).round() as u32;
+                let fy = ((my - ya as f64) * 256.0).round() as u32;
+                let (top, bottom) = (&src[ya * stride..], &src[yb * stride..]);
+                for c in 0..3 {
+                    let t =
+                        u32::from(top[xa * 4 + c]) * (256 - fx) + u32::from(top[xb * 4 + c]) * fx;
+                    let u = u32::from(bottom[xa * 4 + c]) * (256 - fx)
+                        + u32::from(bottom[xb * 4 + c]) * fx;
+                    px[c] = ((t * (256 - fy) + u * fy + (1 << 15)) >> 16) as u8;
+                }
             }
             px[3] = 0xff;
         }
@@ -1175,6 +1421,11 @@ fn ride_memo(
     by_rows(dst, tw, workers, one_row);
     exposed
 }
+
+/// The ride's mesh spacing in pixels: the exact mapping is inverted
+/// once per mesh point and interpolated between them, where the warp
+/// bends by hundredths of a pixel over a cell.
+const RIDE_MESH: u32 = 64;
 
 /// The steps whose cached tiles stand in for those `frame` does not draw,
 /// the first wanted first (1143): the coarser steps from the nearest, then
@@ -1304,9 +1555,17 @@ fn outline_under(
     by_rows(rgba, w, workers, one_row);
 }
 
-/// A tile drawn: its key, RGBA, its credit, and whether a region in it
-/// was still arriving.
-type Rendered = (TileKey, Vec<u8>, String, bool);
+/// What a drawn tile is, beyond its pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Drew {
+    /// A region in it was still arriving.
+    provisional: bool,
+    /// The outline alone ([`DrawnRgba::bare`]).
+    bare: bool,
+}
+
+/// A tile drawn: its key, RGBA, its credit, and what it is.
+type Rendered = (TileKey, Vec<u8>, String, Drew);
 
 /// The tile of `key` drawn: RGBA, its credit, and whether a region in it
 /// was still arriving (1291).
@@ -1327,7 +1586,11 @@ fn draw_tile(painter: &mut Painter, key: &TileKey, smooth: bool) -> Rendered {
     // A region that could not be read keeps the tile provisional too
     // (order 1942 item 5): drawn again rather than cached incomplete.
     let provisional = drawn.pending > 0 || drawn.unreadable > 0;
-    (*key, drawn.rgba, drawn.attribution, provisional)
+    let drew = Drew {
+        provisional,
+        bare: drawn.bare,
+    };
+    (*key, drawn.rgba, drawn.attribution, drew)
 }
 
 /// The pan's velocity, a moving average in screen pixels a second that
@@ -1980,8 +2243,27 @@ mod tests {
             "a moving curved frame rides the memo, not a draw"
         );
         assert!(moved.missing > 0, "the blit owes the real frame");
-        for (x, y) in [(10u32, 200u32), (300, 100), (500, 399)] {
-            let src = ((y * w + x + 50) * 4) as usize;
+        // The ride's mapping is the projections' own, not the linear
+        // 50 px (1982): a ridden pixel shows the memo's pixel under
+        // the same ground.
+        let bf = Blend::new(centre, 7.0, w, h);
+        let bt = Blend::new(east, 7.0, w, h);
+        // The probes reach within 10 px of the pane's edges (the audit
+        // of 1982): the ride serves the memo to the pixel it truly
+        // reaches, not to the mesh cell.
+        for (x, y) in [
+            (10u32, 200u32),
+            (150, 200),
+            (300, 100),
+            (480, 350),
+            (500, 399),
+        ] {
+            let ground = bt
+                .to_world(f64::from(x) + 0.5, f64::from(y) + 0.5)
+                .expect("on the world");
+            let (mx, my) = bf.to_screen(ground);
+            let (sx, sy) = ((mx - 0.5).round() as u32, (my - 0.5).round() as u32);
+            let src = ((sy * w + sx) * 4) as usize;
             let dst = ((y * w + x) * 4) as usize;
             assert_eq!(
                 moved.rgba[dst..dst + 3],
@@ -1994,6 +2276,135 @@ mod tests {
         let rested = cache.compose(&rest(ExactView::new(east, 7 * MILLI, w, h)));
         assert_eq!(cache.stats.curved_drawn, 2);
         assert_eq!(rested.missing, 0);
+    }
+
+    /// 1982 (P0, "after the mouse lets go, the map stands still"): the
+    /// ride carries the memo along the projections' own mapping, not by
+    /// the Mercator-linear centre delta. In the blend window the two
+    /// differ by the blend's own scale at the centre (`cos φ^(1-t)`,
+    /// `Blend::unit`) and by the warp away from it, and that
+    /// difference, summed over a drag, was the finger-width step the
+    /// rest frame took after the mouse let go. The contract: a ridden
+    /// pixel is the memo's pixel under the same ground — `to_world`
+    /// through the moved view, `to_screen` through the memo's —
+    /// sampled here over a probe grid of the memo's solid interior,
+    /// ambiguous half-pixel ties left out.
+    #[test]
+    fn the_ride_moves_the_picture_as_the_projection_does() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let mut cache = curved(maps);
+        let (w, h) = (600u32, 400u32);
+        let centre = europe();
+        let first = cache.compose(&curved_frame(centre, false));
+        assert_eq!(first.missing, 0);
+        let east = east_of(centre, 300);
+        let moved = cache.compose(&curved_frame(east, true));
+        assert_eq!(cache.stats.curved_blit, 1, "the pan rode the memo");
+        let b_from = Blend::new(centre, 7.0, w, h);
+        let b_to = Blend::new(east, 7.0, w, h);
+        let (mut off, mut seen) = (0usize, 0usize);
+        for y in (0..h).step_by(7) {
+            for x in (0..w).step_by(7) {
+                let Some(ground) = b_to.to_world(f64::from(x) + 0.5, f64::from(y) + 0.5) else {
+                    continue;
+                };
+                let (mx, my) = b_from.to_screen(ground);
+                let (sx, sy) = (mx - 0.5, my - 0.5);
+                // Only samples the memo truly holds: the ride reaches
+                // to the pixel (the audit of 1982), so only the memo's
+                // outermost pixels, where the clamp off the half-pixel
+                // rim can move a sample, are left out.
+                let interior = (2.0..f64::from(w) - 2.0).contains(&sx)
+                    && (2.0..f64::from(h) - 2.0).contains(&sy);
+                // A sample almost halfway between two memo pixels may
+                // round either way between the exact mapping and the
+                // ride's interpolated one: no probe.
+                let tie = (sx - sx.round()).abs() > 0.45 || (sy - sy.round()).abs() > 0.45;
+                if !interior || tie {
+                    continue;
+                }
+                seen += 1;
+                let d = ((y * w + x) * 4) as usize;
+                let s = ((sy.round() as u32 * w + sx.round() as u32) * 4) as usize;
+                off += usize::from(moved.rgba[d..d + 3] != first.rgba[s..s + 3]);
+            }
+        }
+        assert!(
+            seen > 1_000,
+            "the probe grid found only {seen} interior points"
+        );
+        assert!(
+            off * 500 <= seen,
+            "{off} of {seen} ridden pixels are not the memo's pixel under \
+             the same ground: the ride does not move the picture as the \
+             projection does"
+        );
+    }
+
+    /// The audit of 1982, finding 3: the ride dropped a whole 64 px
+    /// mesh cell at an edge when one corner left the memo, so a 2 px
+    /// pan replaced up to 64 px of drawn map with the coarse outline —
+    /// a visible band in the very gesture the order set out to calm.
+    /// Every target pixel whose own sample lies inside the memo is
+    /// ridden: a 2 px pan leaves at most the 2 px the memo truly does
+    /// not reach.
+    #[test]
+    fn audit_1982_a_small_pan_keeps_the_memo_up_to_the_edge() {
+        let (w, h) = (600u32, 400u32);
+        let memo = Blend::new(east_of(europe(), 2), 7.0, w, h);
+        let moved = Blend::new(europe(), 7.0, w, h);
+        let src = vec![0x80u8; (w * h * 4) as usize];
+        let mut dst = vec![0u8; (w * h * 4) as usize];
+        let _ = ride_memo(&memo, &src, &moved, &mut dst, 1);
+        let y = h / 2;
+        let clear = (0..w)
+            .filter(|&x| dst[((y * w + x) * 4 + 3) as usize] == 0)
+            .count();
+        assert!(
+            clear <= 3,
+            "a 2 px pan left {clear} pixels of the middle row unridden"
+        );
+    }
+
+    /// The audit of 1982, finding 4: the nearest-or-bilinear choice
+    /// hung on the ratio of the two blends' `unit`, which depends on
+    /// the centre's latitude, so a pan with a north-south component
+    /// switched to bilinear and softened the picture under the finger.
+    /// The choice depends on whether the zoom changed: a pan in any
+    /// direction samples nearest, and every ridden pixel is a memo
+    /// pixel.
+    #[test]
+    fn audit_1982_a_north_south_pan_samples_memo_pixels() {
+        let (w, h) = (600u32, 400u32);
+        let centre = europe();
+        let south = World {
+            x: centre.x,
+            y: centre.y + (100u32 << (24 - 7)),
+        };
+        let memo = Blend::new(centre, 7.0, w, h);
+        let moved = Blend::new(south, 7.0, w, h);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+                src[i..i + 3].fill(v);
+                src[i + 3] = 0xff;
+            }
+        }
+        let mut dst = vec![0u8; (w * h * 4) as usize];
+        let _ = ride_memo(&memo, &src, &moved, &mut dst, 1);
+        let ridden = dst.chunks_exact(4).filter(|p| p[3] == 0xff).count();
+        let blended = dst
+            .chunks_exact(4)
+            .filter(|p| p[3] == 0xff && p[0] != 0 && p[0] != 255)
+            .count();
+        assert!(ridden > 0, "the pan rode nothing");
+        assert_eq!(
+            blended, 0,
+            "{blended} of {ridden} ridden pixels are not memo pixels"
+        );
     }
 
     /// The curved test pane of order 1943's audit: a cache over `maps`
@@ -2519,6 +2930,112 @@ mod tests {
             stood_in += usize::from(in_owed);
         }
         assert!(stood_in > 0 && stood_in < 500 * 400);
+    }
+
+    /// Order 1995: after a zoom out the view rests at a step whose region
+    /// is still arriving and holds no tile there yet. The tile drawn for
+    /// it is the bare outline, and it took the place of the finer picture
+    /// that stood in while the view moved: the map went blank at a steady
+    /// view (`frame_never_blank`, zoom-out-visit) until the coarse data
+    /// landed. Such a tile hides nothing a held step can show.
+    #[test]
+    fn a_tile_with_no_data_yet_keeps_the_stand_in_at_rest() {
+        use crate::picture::tests::oltrarno_region;
+        let dir = tempfile::tempdir().expect("tmp");
+        oltrarno_region(&dir.path().join("auto-detail.lmr"), 15..=15, usize::MAX);
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let centre = on_pixel(project(LatLon::from_degrees(43.7475, 11.272)), 15);
+        let detail = ExactView::new(centre, 15 * MILLI, 200, 200);
+        let mut cache = TileCache::new(maps.clone(), BUDGET_MB << 20);
+        assert_eq!(cache.compose(&frame(detail, 15)).missing, 0);
+        // The coarse box of the zoom out begins to arrive: no tile yet.
+        // A file that grows says so by progress, which keeps the cache.
+        oltrarno_region(&dir.path().join("auto-coarse.lmr"), 14..=14, 0);
+        maps.arrived();
+        cache.set_awaiting(true);
+        let view = ExactView::new(on_pixel(centre, 14), 14 * MILLI, 200, 200);
+        let shown = cache.compose(&frame(view, 14));
+        assert_eq!(shown.missing, 0, "the frame owes the window nothing");
+        let empty = tempfile::tempdir().expect("tmp");
+        let bare = Maps::new(Some(empty.path().to_path_buf()));
+        let outline = TileCache::new(bare, BUDGET_MB << 20).compose(&frame(view, 14));
+        let kept = shown
+            .rgba
+            .chunks_exact(4)
+            .zip(outline.rgba.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        // The z15 view's 200 pixels are 100 at z14: at least that square.
+        assert!(
+            kept >= 100 * 100,
+            "the finer picture still stands in: {kept} of {} pixels differ from the outline",
+            200 * 200
+        );
+        // And it is still there on the next frame at rest: nothing evicted it.
+        let again = cache.compose(&frame(view, 14));
+        assert!(again.rgba == shown.rgba, "the next frame at rest keeps it");
+    }
+
+    /// Order 1995: the progress that makes a provisional tile due again
+    /// does not take its picture off the screen. It is drawn again for
+    /// its own step and stands in for another until then.
+    #[test]
+    fn a_provisional_tile_passed_by_progress_still_stands_in() {
+        use crate::picture::tests::oltrarno_region;
+        let dir = tempfile::tempdir().expect("tmp");
+        // One round: the z14 tiles are there, z15 draws them as stand-ins
+        // and still owes its own.
+        oltrarno_region(&dir.path().join("auto-arriving.lmr"), 14..=15, 1);
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let centre = on_pixel(project(LatLon::from_degrees(43.7475, 11.272)), 15);
+        let detail = ExactView::new(centre, 15 * MILLI, 200, 200);
+        let mut cache = TileCache::new(maps.clone(), BUDGET_MB << 20);
+        cache.compose(&frame(detail, 15));
+        let keys: Vec<TileKey> = cache.entries.keys().copied().collect();
+        assert!(
+            keys.iter()
+                .any(|k| !cache.entries[k].bare && cache.entries[k].provisional),
+            "a provisional tile with data"
+        );
+        maps.arrived();
+        cache.set_awaiting(true);
+        let view = ExactView::new(on_pixel(centre, 13), 13 * MILLI, 200, 200);
+        let shown = cache.compose(&frame(view, 13));
+        let empty = tempfile::tempdir().expect("tmp");
+        let bare = Maps::new(Some(empty.path().to_path_buf()));
+        let outline = TileCache::new(bare, BUDGET_MB << 20).compose(&frame(view, 13));
+        assert!(
+            shown.rgba != outline.rgba,
+            "the passed tile still stands in"
+        );
+        let due = keys
+            .iter()
+            .find(|k| cache.entries.get(k).is_some_and(|e| e.stale));
+        assert!(
+            due.is_some_and(|k| !cache.holds(k)),
+            "and is due for its own step"
+        );
+    }
+
+    /// Order 1995, the other side: with nothing arriving a bare tile is
+    /// the map's answer there. A complete region's finer tiles held from
+    /// an earlier view do not patch it at rest.
+    #[test]
+    fn a_bare_tile_with_nothing_arriving_shows_no_stand_in() {
+        use crate::picture::tests::oltrarno_region;
+        let dir = tempfile::tempdir().expect("tmp");
+        oltrarno_region(&dir.path().join("auto-detail.lmr"), 15..=15, usize::MAX);
+        let maps = Maps::new(Some(dir.path().to_path_buf()));
+        let centre = on_pixel(project(LatLon::from_degrees(43.7475, 11.272)), 15);
+        let detail = ExactView::new(centre, 15 * MILLI, 200, 200);
+        let mut cache = TileCache::new(maps, BUDGET_MB << 20);
+        assert_eq!(cache.compose(&frame(detail, 15)).missing, 0);
+        let view = ExactView::new(on_pixel(centre, 14), 14 * MILLI, 200, 200);
+        let shown = cache.compose(&frame(view, 14));
+        let empty = tempfile::tempdir().expect("tmp");
+        let bare = Maps::new(Some(empty.path().to_path_buf()));
+        let outline = TileCache::new(bare, BUDGET_MB << 20).compose(&frame(view, 14));
+        assert!(shown.rgba == outline.rgba, "the outline, unpatched");
     }
 
     /// 1163: a tile wholly outside the pixels a frontend shows is neither
