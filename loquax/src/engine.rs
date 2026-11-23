@@ -142,6 +142,27 @@ const STAMP_PROGRESS_EVERY_MS: u64 = 5_000;
 /// without in the meantime.
 const UNHEARD_PATH_REQUEST_INTERVAL_MS: u64 = 5 * 60_000;
 
+/// How long an unanswered resolve keeps asking before it ends with
+/// [`OutboxEvent::Unresolved`] (order 2005). With the backoff of
+/// [`resolve_wait_ms`] that is at most ten requests per address.
+const RESOLVE_GIVE_UP_MS: u64 = 30 * 60_000;
+
+/// The longest wait between two path requests of one resolve.
+const RESOLVE_MAX_WAIT_MS: u64 = 5 * 60_000;
+
+/// How long a resolve waits after its `sent`-th path request: the
+/// reference's wait once, for a first packet lost to an interface still
+/// coming up (leviculum#699), then from the core's per-destination interval
+/// upward, doubling to [`RESOLVE_MAX_WAIT_MS`].
+fn resolve_wait_ms(sent: u32) -> u64 {
+    if sent <= 1 {
+        return PATH_REQUEST_WAIT_MS;
+    }
+    leviculum_core::constants::PATH_REQUEST_MIN_INTERVAL_MS
+        .saturating_mul(1u64 << (sent - 2).min(16))
+        .min(RESOLVE_MAX_WAIT_MS)
+}
+
 /// One proof-of-work job on its way to the miner.
 ///
 /// Each job carries the handle that calls it off. The terminal's miner is one
@@ -198,16 +219,19 @@ pub enum StampAnswer {
 struct Resolve {
     destination: [u8; 16],
     /// When the path is next asked for, on the tick clock; `None` until the
-    /// first request. Repeated every `PATH_REQUEST_WAIT_MS` while no path has
-    /// come, the reference's wait between a path request and the next attempt
+    /// first request. The first repeat comes after `PATH_REQUEST_WAIT_MS`,
+    /// the reference's wait between a path request and the next attempt
     /// (`reference/LXMF/LXMF/LXMRouter.py:33`, `:1779`): one request is one
     /// packet, and a packet lost to a daemon whose interface is still
-    /// reconnecting must not cost the whole send (leviculum#699).
-    ///
-    /// There is no deadline here on purpose: the repeat runs until the
-    /// frontend's own budget (`loquax send --timeout`) ends the run, the rule
-    /// a fetch's path phase follows too (leviculum#719).
+    /// reconnecting must not cost the whole send (leviculum#699). Later ones
+    /// back off ([`resolve_wait_ms`]).
     next_path_request_ms: Option<u64>,
+    /// When this resolve gives up, on the tick clock; `None` until its next
+    /// poll sets it, which is also how a repeated ask extends it. A frontend
+    /// whose budget is longer asks again on [`OutboxEvent::Unresolved`], so
+    /// its budget still decides (leviculum#719) while an entry whose asker
+    /// has gone ends by itself.
+    give_up_ms: Option<u64>,
     /// When the first path request went out, and how many have, for the
     /// `PATH found` log line.
     first_path_request_ms: Option<u64>,
@@ -771,13 +795,7 @@ impl Engine {
     ) {
         while let Some(command) = self.commands.pop_front() {
             match command {
-                Command::Resolve { destination } => self.resolves.push(Resolve {
-                    destination,
-                    next_path_request_ms: None,
-                    first_path_request_ms: None,
-                    path_requests: 0,
-                    answered: false,
-                }),
+                Command::Resolve { destination } => self.ask_resolve(destination),
                 Command::Send(request) => self.send(ready, core, *request, out),
                 Command::SelectPn { preferred, mailbox } => {
                     self.select_pn(ready, core, preferred, mailbox, out);
@@ -1690,6 +1708,27 @@ impl Engine {
         due
     }
 
+    /// Take one resolve: an address already being asked for stays one entry
+    /// and one stream of requests, its deadline starting over.
+    fn ask_resolve(&mut self, destination: [u8; 16]) {
+        if let Some(resolve) = self
+            .resolves
+            .iter_mut()
+            .find(|resolve| resolve.destination == destination)
+        {
+            resolve.give_up_ms = None;
+            return;
+        }
+        self.resolves.push(Resolve {
+            destination,
+            next_path_request_ms: None,
+            give_up_ms: None,
+            first_path_request_ms: None,
+            path_requests: 0,
+            answered: false,
+        });
+    }
+
     /// Answer every resolve that can be answered now.
     ///
     /// A destination counts as resolved when its identity is known *and* a
@@ -1728,22 +1767,39 @@ impl Engine {
                 self.emit(OutboxEvent::Resolved { destination });
                 continue;
             }
-            if self.resolves[index]
-                .next_path_request_ms
-                .is_none_or(|due| now_ms >= due)
-            {
-                let resolve = &mut self.resolves[index];
-                resolve.next_path_request_ms = Some(now_ms.saturating_add(PATH_REQUEST_WAIT_MS));
+            let resolve = &mut self.resolves[index];
+            let give_up_ms = *resolve
+                .give_up_ms
+                .get_or_insert(now_ms.saturating_add(RESOLVE_GIVE_UP_MS));
+            if now_ms >= give_up_ms {
+                resolve.answered = true;
+                crate::events::path_given_up(
+                    &destination,
+                    resolve.path_requests,
+                    resolve
+                        .first_path_request_ms
+                        .map_or(0, |first| now_ms.saturating_sub(first)),
+                );
+                self.emit(OutboxEvent::Unresolved { destination });
+                continue;
+            }
+            if resolve.next_path_request_ms.is_none_or(|due| now_ms >= due) {
                 resolve.first_path_request_ms.get_or_insert(now_ms);
                 resolve.path_requests = resolve.path_requests.saturating_add(1);
+                let sent = resolve.path_requests;
+                resolve.next_path_request_ms = Some(now_ms.saturating_add(resolve_wait_ms(sent)));
                 // Through `absorb` rather than merged straight into `out`:
                 // `request_path` ends in `process_events_and_actions`, so its
                 // output can carry events, and every other core call made from
                 // a hook here has them re-fed to the router for the reason
-                // `MAX_ABSORB_ROUNDS` gives. Unthrottled, because the core's
-                // per-destination interval (20 s) would drop the repeat this
-                // resolve paces itself.
-                let output = core.request_path_unthrottled(&hash);
+                // `MAX_ABSORB_ROUNDS` gives. Only the first repeat skips the
+                // core's per-destination interval (20 s), which would drop
+                // it; every later wait is at least that interval.
+                let output = if sent == 2 {
+                    core.request_path_unthrottled(&hash)
+                } else {
+                    core.request_path(&hash)
+                };
                 self.absorb(
                     ready,
                     core,
@@ -3888,6 +3944,108 @@ mod tests {
         assert!(!drain(&mut engine)
             .iter()
             .any(|event| matches!(event, OutboxEvent::Verified { .. })));
+    }
+
+    /// Order 2005 item 1: two sends to one address are one question.
+    #[test]
+    fn two_sends_to_one_address_ask_for_its_path_as_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let destination = [0x24; 16];
+        engine.submit(Command::Resolve { destination });
+        engine.submit(Command::Resolve { destination });
+        let start = core.now_ms();
+        let out = engine.on_tick(&mut core, start);
+        let asked = out
+            .actions
+            .iter()
+            .filter(|action| match action {
+                leviculum_core::Action::SendPacket { data, .. }
+                | leviculum_core::Action::Broadcast { data, .. } => {
+                    data.windows(16).any(|window| window == destination)
+                }
+            })
+            .count();
+        assert_eq!(asked, 1, "one address, one request");
+        assert_eq!(engine.resolves.len(), 1, "one address, one entry");
+    }
+
+    /// Order 2005 item 1: the stated schedule, and its bound of ten
+    /// requests inside the give-up time.
+    #[test]
+    fn the_resolve_backoff_keeps_its_stated_schedule() {
+        let waits: Vec<u64> = (1..=7).map(resolve_wait_ms).collect();
+        assert_eq!(
+            waits,
+            [7_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000]
+        );
+        assert_eq!(resolve_wait_ms(u32::MAX), RESOLVE_MAX_WAIT_MS);
+        let (mut at, mut sent) = (0, 0);
+        while at < RESOLVE_GIVE_UP_MS {
+            sent += 1;
+            at += resolve_wait_ms(sent);
+        }
+        assert_eq!(sent, 10);
+    }
+
+    /// Order 2005 item 1: a second ask for an address starts its deadline
+    /// over, so a send made late in the first one's wait gets its full time.
+    #[test]
+    fn a_repeated_resolve_starts_its_deadline_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        let destination = [0x25; 16];
+        let gave_up = |engine: &mut Engine| {
+            drain(engine)
+                .iter()
+                .any(|event| matches!(event, OutboxEvent::Unresolved { .. }))
+        };
+        engine.submit(Command::Resolve { destination });
+        let start = core.now_ms();
+        let _ = engine.on_tick(&mut core, start);
+        engine.submit(Command::Resolve { destination });
+        let _ = engine.on_tick(&mut core, start + RESOLVE_GIVE_UP_MS - 1);
+        let _ = engine.on_tick(&mut core, start + RESOLVE_GIVE_UP_MS);
+        assert!(!gave_up(&mut engine), "the second ask moved the deadline");
+        let _ = engine.on_tick(&mut core, start + 2 * RESOLVE_GIVE_UP_MS - 1);
+        assert!(gave_up(&mut engine));
+        assert!(engine.resolves.is_empty());
+    }
+
+    /// Order 2005 item 1: a resolve nobody answers asks less and less often,
+    /// ends inside its stated time, and says so.
+    #[test]
+    fn an_unanswered_resolve_backs_off_and_gives_up_visibly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = engine();
+        engine.submit(Command::Resolve {
+            destination: [0x23; 16],
+        });
+        let start = core.now_ms();
+        let mut asked = 0;
+        let mut gave_up_at = None;
+        for second in 0..=7_200u64 {
+            let _ = engine.on_tick(&mut core, start + second * 1_000);
+            if let Some(resolve) = engine.resolves.first() {
+                asked = resolve.path_requests;
+            }
+            if drain(&mut engine)
+                .iter()
+                .any(|event| format!("{event:?}").starts_with("Unresolved"))
+            {
+                gave_up_at.get_or_insert(second);
+            }
+        }
+        assert!(
+            engine.resolves.is_empty(),
+            "still asking after two hours, {asked} requests so far"
+        );
+        assert!(asked <= 12, "{asked} requests");
+        let gave_up_at = gave_up_at.expect("the give-up is said");
+        assert!(gave_up_at <= 30 * 60, "gave up after {gave_up_at} s");
     }
 
     /// Bytes that no longer parse as a message are not one the key signed.

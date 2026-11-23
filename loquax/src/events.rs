@@ -305,6 +305,17 @@ pub fn path_not_found(to: &[u8; 16], waited: core::time::Duration) {
     );
 }
 
+/// A resolve stopped asking for a path nobody answered.
+pub fn path_given_up(to: &[u8; 16], requests: u32, wait_ms: u64) {
+    tracing::info!(
+        target: "loquax::send",
+        "PATH gave_up to={} requests={} wait_ms={}",
+        short_hex(to),
+        requests,
+        wait_ms
+    );
+}
+
 /// A received message's sender is not known, so its path is asked for:
 /// `VERIFY path_request src=<8 hex> held=<messages waiting on its key>
 /// requests=<asked so far>`.
