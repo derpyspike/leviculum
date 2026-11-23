@@ -182,7 +182,7 @@ over instead (`lnomad/src/app/event.rs:1658-1661`), and Loquax opens that chat.
 ## 2. `leviculum-lxmf`: what it gives and what it does not
 
 Three layers, all sans-IO: `NodeCore` (Reticulum transport, owned by the
-app), `LxmfNode` (`leviculum-lxmf/src/node.rs:397`, the `lxmf.delivery`
+app), `LxmfNode` (`leviculum-lxmf/src/node.rs:402`, the `lxmf.delivery`
 destination adapter), and `LxmfRouter`
 (`leviculum-lxmf/src/router.rs:505`, the queue, retry scheduler, stamp and
 ticket policy, dedup caches and propagation client). The application builds
@@ -245,8 +245,8 @@ peer as a live one does, but says nothing of whether the peer is there.
 
 `Sending` does arrive, on the event every verdict travels on:
 `RouterEvent::MessageState`, from all three sites that enter the state —
-the composed send (`leviculum-lxmf/src/router.rs:2084-2089`), the
-built-transfer commit (`leviculum-lxmf/src/router.rs:1201-1206`) and the
+the composed send (`leviculum-lxmf/src/router.rs:2099-2104`), the
+built-transfer commit (`leviculum-lxmf/src/router.rs:1215-1220`) and the
 upload the transport reports through `UploadSubmitted`
 (`leviculum-lxmf/src/router/propagation_runtime.rs:415-427`) — and on the
 transition only: a submission onto an entry already in that state reports
@@ -259,7 +259,7 @@ tick, and *that* transition is reported nowhere.
 
 There is still no event for `Outbound` and none for progress: the router
 folds `LxmfNodeEvent::Progress` into `OutboundEntry::progress` without
-emitting anything (`leviculum-lxmf/src/router.rs:1654-1665`), so progress
+emitting anything (`leviculum-lxmf/src/router.rs:1668-1679`), so progress
 must be polled through `outbound()`
 (`leviculum-lxmf/src/router.rs:863`).
 
@@ -275,20 +275,20 @@ pub enum MessageState {          // leviculum-lxmf/src/router.rs:60-69
 Discriminants are the Python `LXMessage` constants. Four traps:
 
 1. **`Generating` is dead.** It is only ever produced by snapshot decoding
-   (`leviculum-lxmf/src/router.rs:2584`); nothing assigns it.
+   (`leviculum-lxmf/src/router.rs:2599`); nothing assigns it.
 2. **`Sent` means two different things and never applies to direct
    delivery.** For opportunistic messages it means the packet was handed to
    Reticulum unproven, and the message is still queued and still retryable
-   (`leviculum-lxmf/src/router.rs:1556-1570`). For propagated messages it
+   (`leviculum-lxmf/src/router.rs:1570-1584`). For propagated messages it
    means the propagation node accepted the upload, and the entry is
    *deleted* (`leviculum-lxmf/src/router/propagation_runtime.rs:447-460`).
    Direct delivery goes `Outbound -> Sending -> Delivered | Rejected |
    Failed` and never passes through `Sent`, because the `Submitted` handler
    matches only `DeliveryMethod::Opportunistic`
-   (`leviculum-lxmf/src/router.rs:1639-1643`).
+   (`leviculum-lxmf/src/router.rs:1653-1657`).
 3. **`Delivered` is a Reticulum transport proof, not an application
    receipt.** It comes from `PacketDeliveryConfirmed` /
-   `LinkDeliveryConfirmed` (`leviculum-lxmf/src/node.rs:1400-1422`) or from
+   `LinkDeliveryConfirmed` (`leviculum-lxmf/src/node.rs:1417-1439`) or from
    `ResourceCompleted { is_sender: true }`
    (`leviculum-lxmf/src/node.rs:1324-1335`). It proves the bytes arrived at
    the destination identity. It does not prove an LXMF client parsed them
@@ -296,7 +296,7 @@ Discriminants are the Python `LXMessage` constants. Four traps:
    read-receipt field in LXMF at all
    (`leviculum-lxmf/src/constants.rs:60-86`).
 4. **`Rejected` is ambiguous.** It means either "the receiver cancelled the
-   Resource transfer" (`leviculum-lxmf/src/router.rs:1461-1527`) or "the
+   Resource transfer" (`leviculum-lxmf/src/router.rs:1475-1541`) or "the
    propagation node refused the upload for an insufficient stamp"
    (`leviculum-lxmf/src/router/propagation_runtime.rs:514-526`), and the
    event alone cannot distinguish them.
@@ -365,7 +365,7 @@ What the router will not do:
 - **It does not persist known propagation nodes.** They live in an
   in-memory map (`known_nodes`,
   `leviculum-lxmf/src/propagation_client.rs:267`) and are absent from the
-  router snapshot (`snapshot`, `leviculum-lxmf/src/router.rs:2354-2371`).
+  router snapshot (`snapshot`, `leviculum-lxmf/src/router.rs:2369-2386`).
   The client must persist and replay them via
   `restore_known_propagation_node`
   (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::known_propagation_nodes`). The selected
@@ -411,12 +411,12 @@ crate is `no_std`.
 The router writes exactly one key, `b"lxmf/router-state"`
 (`ROUTER_STATE_KEY`, `leviculum-lxmf/src/router.rs:65`), holding the
 outbound queue, delivered and processed ID windows, stamp costs, tickets
-and the ignore set (`leviculum-lxmf/src/router.rs:2354-2371`). A client
+and the ignore set (`leviculum-lxmf/src/router.rs:2369-2386`). A client
 should stay off the `lxmf/` prefix and is otherwise free.
 
 Restore resets every queued message to `Outbound` with
 `next_attempt_ms = 0` and `progress = 0.01`
-(`leviculum-lxmf/src/router.rs:2339-2342`), because in-flight correlation
+(`leviculum-lxmf/src/router.rs:2354-2357`), because in-flight correlation
 is expressed in a process-local monotonic clock that does not survive a
 restart. A UI therefore cannot show a stable "sending" progress across
 restarts, and must not pretend to.
@@ -429,7 +429,7 @@ restarts, and must not pretend to.
   (`leviculum-lxmf/src/attachments.rs:86`). Attachments are inline bytes in
   the message, so anything with a real attachment exceeds the packet MDU
   and forces link or Resource delivery (`representation`,
-  `leviculum-lxmf/src/node.rs:607-635`).
+  `leviculum-lxmf/src/node.rs:614-642`).
 - **Paper messages** (`leviculum-lxmf/src/paper.rs`): a message encrypted
   to a destination and rendered as an `lxm://` base64 URI (`to_uri`,
   `leviculum-lxmf/src/paper.rs:172`), capped at `PAPER_MDU = 2210` bytes
@@ -441,7 +441,7 @@ restarts, and must not pretend to.
   to a contact so their future messages skip proof-of-work. Mostly
   invisible and automatic: received tickets are remembered from any
   signature-valid inbound message — `remember_verified_ticket`
-  (`leviculum-lxmf/src/router.rs:1748`) — and applied when a message is
+  (`leviculum-lxmf/src/router.rs:1762`) — and applied when a message is
   enqueued (`leviculum-lxmf/src/router.rs:982`). Expiry 21 days, renew at 14,
   minimum one day between issuances to the same peer
   (`leviculum-lxmf/src/constants.rs:48-51`). `issue_ticket_field` refuses
@@ -455,7 +455,7 @@ restarts, and must not pretend to.
   2^cost hashes plus a workblock expansion of 3000 rounds
   (`WORKBLOCK_EXPAND_ROUNDS`, `leviculum-lxmf/src/constants.rs:53`). Costs
   above about 40 bits are described in-tree as "already unreachable in
-  practice" (`leviculum-lxmf/src/router.rs:1313-1314`). No wall-clock
+  practice" (`leviculum-lxmf/src/router.rs:1327-1328`). No wall-clock
   benchmark exists in the crate and none was run for this document, so any
   UI estimate of mining time must be measured first, not guessed. There is
   no cancellation and no deadline: `generate` loops until it succeeds
@@ -818,7 +818,7 @@ Three specific things `lnomad` does that must change:
    (`lnomad/src/tui.rs:1457`). A messenger has relative timestamps, a sync
    schedule and retry deadlines. A one-second tick when there is anything
    pending, and a slower one otherwise, driven by `next_deadline()`
-   (`leviculum-lxmf/src/router.rs:2285`).
+   (`leviculum-lxmf/src/router.rs:2300`).
 
 Things to carry over unchanged: the generation counter for stale-result
 rejection (`spawn_fetch`, `lnomad/src/transfer.rs:53-85`), the tick-counted
@@ -943,7 +943,7 @@ not a list of open work.
 1. **No display name reaches the application.**
    `LxmfNodeEvent::PeerAnnounced` carries the destination hash only
    (`leviculum-lxmf/src/node.rs:133-135`), the router drops the name after
-   reading the stamp cost (`leviculum-lxmf/src/router.rs:1377-1387`), and
+   reading the stamp cost (`leviculum-lxmf/src/router.rs:1391-1401`), and
    `RouterEvent` has no announce variant. Every client will re-implement
    announce filtering and `DeliveryAnnounce::decode`. A
    `RouterEvent::PeerAnnounced { destination, announce }` would remove that
@@ -964,7 +964,7 @@ not a list of open work.
    correct for a sans-IO crate, but it means every client invents its own
    policy.
 5. **Known propagation nodes and the selection are not in the snapshot**
-   (`leviculum-lxmf/src/router.rs:2354-2371`), so every client writes its
+   (`leviculum-lxmf/src/router.rs:2369-2386`), so every client writes its
    own persistence and replay.
 6. **No stamp cancellation or deadline.** `generate` loops until success
    (`leviculum-lxmf/src/stamp.rs:366-376`) and `StampError::Cancelled` is
@@ -972,7 +972,7 @@ not a list of open work.
    user who starts a message to a high-cost peer and changes their mind has
    no way out.
 7. **No inbound Resource cancellation**, stated as deliberate pending core
-   support (`leviculum-lxmf/src/node.rs:547-548`). A user receiving a large
+   support (`leviculum-lxmf/src/node.rs:554-555`). A user receiving a large
    attachment they do not want can only watch.
 8. **Most error types are `Debug` only.** `RouterError`
    (`leviculum-lxmf/src/router.rs:403`), `LxmfNodeError`

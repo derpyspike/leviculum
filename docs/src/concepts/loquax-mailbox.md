@@ -288,7 +288,7 @@ default for a user who runs two clients on the same identity, because the
 first one to sync takes the mail. This must be a visible setting with the
 consequence spelled out, not a config-file default nobody reads. Loquax
 does not expose it yet: it enables the client with
-`PropagationClientConfig::default()` (`loquax/src/engine.rs:1899`).
+`PropagationClientConfig::default()` (`loquax/src/engine.rs:2015`).
 
 Set to `true`, our client keeps every message on the node. That is a
 deviation from the reference client, whose flag only keeps messages it
@@ -314,7 +314,7 @@ list until older ones expire.
 - The sync schedule (there is none in the library).
 - Persistence of known propagation nodes and of the selection, since
   neither is in the router snapshot (`snapshot`,
-  `leviculum-lxmf/src/router.rs:2354-2371`); replay via
+  `leviculum-lxmf/src/router.rs:2369-2386`); replay via
   `restore_known_propagation_node`
   (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::known_propagation_nodes`).
 - Re-selection after restart.
@@ -356,7 +356,7 @@ Two further facts a UI must not paper over. `Message::verification` can be
 `Unverified` when the source identity has never been announced to us
 (`leviculum-lxmf/src/message.rs:232-234`), and such messages **are
 delivered to the application anyway**
-(`leviculum-lxmf/src/router.rs:1707-1710`). And the router discards the
+(`leviculum-lxmf/src/router.rs:1721-1724`). And the router discards the
 display name from announces entirely, so **the client must maintain its own
 hash-to-name map** from raw `NodeEvent::AnnounceReceived`.
 
@@ -512,7 +512,7 @@ census column.
   builds through the same place.
 - **Known destinations in memory.** The newest `identity_cap` by announce
   time, at load and after every flush (`newest_known_destinations`,
-  `leviculum-std/src/storage.rs:640`). The file keeps those, and of the
+  `leviculum-std/src/storage.rs:670`). The file keeps those, and of the
   entries only the file holds what the reference's cull would keep
   (pinned, used within 8.75 days, never used but announced within six
   minutes), at most `identity_cap` of them, every retained (pinned)
@@ -522,7 +522,7 @@ census column.
   and a load stream the file entry by entry, so neither holds more than
   the caps in memory, where they held 6.3 times the file. The
   remember stamps a flush folds are held to what the identity table still
-  holds (`leviculum-std/src/storage.rs:1302`): the growth soak found them
+  holds (`leviculum-std/src/storage.rs:1332`): the growth soak found them
   rising 111 kB/min at 40 announces a second, cleared only by the hourly
   flush.
 - **Names heard from strangers.** The newest 4 096 (`HEARD_CAP`,
