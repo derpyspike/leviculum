@@ -20,9 +20,9 @@ This is where a naive design produces a client that silently loses mail,
 and the library has arranged things so that the naive design is the
 default: **nothing syncs unless the application asks**
 (`request_messages_from_propagation_node`,
-`leviculum-lxmf/src/router/propagation_runtime.rs:1576`, and
+`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::deliver_propagated_local`, and
 `next_deadline()` returns `None` outside `PathRequested`,
-`leviculum-lxmf/src/router/propagation_runtime.rs:1292-1303`).
+`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::commit_upload`).
 
 ### When to sync
 
@@ -171,7 +171,7 @@ TRUSTED** (its `NomadNetworkApp.py`, lines 607-631). columba auto-selects
 the fewest-hops node, full stop. The library's own auto-selection ranks by
 route, hops, peering cost and stamp cost
 (`select_outbound_propagation_node`,
-`leviculum-lxmf/src/router/propagation_runtime.rs:1325-1574`) with no trust
+`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::select_outbound_propagation_node`) with no trust
 input at all, because it has no notion of trust.
 
 Your propagation node sees the *envelope* of every message sent to you: who sent it
@@ -229,7 +229,7 @@ The replay is lnsd answering from its cache: a path request from a local
 client for a destination the path table holds is answered with the cached
 announce, sent to the requesting interface alone, and the handler returns
 without forwarding the request (`handle_path_request`,
-`leviculum-core/src/transport.rs:12536`, the local-client arm at
+`leviculum-core/src/transport.rs#Transport::pr_answer_budget_spend`, the local-client arm at
 `:12157-12202`, the send at `:12195`; pinned by
 `test_path_request_from_local_client_returns_cached_announce`, `:30745`,
 which asserts no send to the network interface and no
@@ -317,7 +317,7 @@ list until older ones expire.
   neither is in the router snapshot (`snapshot`,
   `leviculum-lxmf/src/router.rs:2354-2371`); replay via
   `restore_known_propagation_node`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs:1528`).
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::known_propagation_nodes`).
 - Re-selection after restart.
 - Proof-of-work for `PropagationStampPending`, off the core lock.
 - Calling `persist()` on `PersistenceRequested`.

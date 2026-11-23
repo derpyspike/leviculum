@@ -459,6 +459,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!("Shutting down...");
     rns.stop().await?;
 
+    // The open packet-count window and queued lines reach the file before
+    // the process ends (order 2002: the counts replace the per-packet
+    // journey lines, so losing a window is losing the record).
+    leviculum_std::event_log::flush_event_log(std::time::Duration::from_secs(5));
+
     Ok(())
 }
 

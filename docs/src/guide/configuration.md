@@ -355,7 +355,7 @@ is `InterfaceConfig` (`config.rs:273-765`).
 | `type` | string | (required) | Interface type, one of the twelve above. (`type` (`ini_config.rs:796`)) |
 | `enabled` | bool | `true` | Bring this interface up; the legacy spelling `interface_enabled` is honoured too. (`enabled` (`ini_config.rs:800`); `InterfaceConfig::enabled` (`config.rs:788-790`)) |
 | `outgoing` | bool | `true` | Allow sending outgoing packets. (`outgoing` (`ini_config.rs:801`); `InterfaceConfig::outgoing` (`config.rs:798-800`)) |
-| `bitrate` | u64 (bps) | per type | Override the interface's own bitrate figure, which feeds announce bandwidth capping and timing. Values below `MINIMUM_BITRATE` (`constants.rs:405-408`), 5 bps, are ignored. (`bitrate` (`ini_config.rs:858-864`); `InterfaceConfig::bitrate` (`config.rs:801-806`)) |
+| `bitrate` | u64 (bps) | per type | Override the interface's own bitrate figure, which feeds announce bandwidth capping and timing. Values below `MINIMUM_BITRATE` (`leviculum-core/src/constants.rs#MINIMUM_BITRATE`), 5 bps, are ignored. (`bitrate` (`ini_config.rs:858-864`); `InterfaceConfig::bitrate` (`config.rs:801-806`)) |
 | `buffer_size` | usize | per type | Channel buffer size. (`buffer_size` (`ini_config.rs:902`); `InterfaceConfig::buffer_size` (`config.rs:967-968`)) |
 
 ### TCP server (`TCPServerInterface`)

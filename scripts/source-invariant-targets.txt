@@ -222,6 +222,7 @@ skip  leviculum-std   event_log_callsite_filter  # in-process event-log filterin
 skip  leviculum-std   event_log_line_hook        # in-process line hook and its target filter; subject is the code
 skip  leviculum-std   event_log_multiprocess     # spawns a second process to share the log
 skip  leviculum-std   event_log_rotation         # spawns processes, sleeps, rotates real files
+skip  leviculum-std   event_log_hot_aggregation  # spawns event-log-helper to drive the real file sink
 skip  leviculum-std   event_log_subscriber       # long in-process subscriber suite; seconds, and needs --test-threads=1
 skip  leviculum-std   identity_listing_rpc       # tokio runtime with an RPC endpoint
 skip  leviculum-std   jl_filter                  # spawns the jl binary

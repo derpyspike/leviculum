@@ -572,8 +572,14 @@ fn orphaned_propagation_metadata_requests_once_then_is_recreated_by_announce() {
         .is_some());
 }
 
+/// Until order 2002 a missing cached announce made an orphan even with the
+/// identity present, which on a path-capped client became the request ring
+/// of `an_idle_client_with_fewer_path_slots_than_known_nodes_asks_within_
+/// the_cadence`. The metadata is whole without the cached announce — the
+/// [`KnownPropagationNode`] holds the decoded announce itself — so the node
+/// stays known and nothing is asked.
 #[test]
-fn propagation_metadata_without_cached_announce_requests_once_even_with_identity() {
+fn propagation_metadata_without_cached_announce_stays_known_and_quiet() {
     let client_identity = identity(7);
     let client_identity_hash = *client_identity.hash();
     let delivery =
@@ -615,17 +621,16 @@ fn propagation_metadata_without_cached_announce_requests_once_even_with_identity
         .get_announce_cache(server_hash.as_bytes())
         .is_none());
 
-    let first = router.tick(&mut core).expect("request missing announce");
+    let first = router.tick(&mut core).expect("tick with whole metadata");
     assert!(
-        !first.core.actions.is_empty(),
-        "missing cached announce emits a path request"
+        first.core.actions.is_empty(),
+        "a known node whose identity is present asks the network for nothing"
     );
-    assert!(router.known_propagation_node(&server_hash).is_none());
+    assert!(router.known_propagation_node(&server_hash).is_some());
 
-    let second = router
-        .tick(&mut core)
-        .expect("removed metadata stays removed");
-    assert!(second.core.actions.is_empty(), "request remains one-shot");
+    let second = router.tick(&mut core).expect("still quiet");
+    assert!(second.core.actions.is_empty(), "and stays quiet");
+    assert!(router.known_propagation_node(&server_hash).is_some());
 }
 
 #[test]
@@ -2479,5 +2484,218 @@ fn a_dead_sync_link_ends_the_round_before_any_switch_to_a_second_node() {
         )),
         "the failure is reported: {:?}",
         client.events
+    );
+}
+
+/// Order 2002: the nodes a request storm runs over — every known
+/// propagation node is a real node answering path requests for itself,
+/// the way lnsd answers a shared-instance client from its cache.
+struct PnFleet {
+    nodes: Vec<(TestNode, Rc<Cell<u64>>)>,
+    by_hash: alloc::collections::BTreeMap<[u8; 16], usize>,
+    hashes: Vec<DestinationHash>,
+}
+
+fn pn_fleet(count: usize) -> PnFleet {
+    let mut nodes = Vec::new();
+    let mut by_hash = alloc::collections::BTreeMap::new();
+    let mut hashes = Vec::new();
+    for index in 0..count {
+        // Distinct deterministic identities beyond the u8 seed space of
+        // `identity`.
+        let mut private = [0u8; 64];
+        let seed = (index as u32)
+            .wrapping_mul(2_654_435_761)
+            .wrapping_add(0x9e37);
+        for (offset, byte) in private.iter_mut().enumerate() {
+            *byte = (seed >> ((offset % 4) * 8)) as u8 ^ (offset as u8).wrapping_mul(31);
+        }
+        let pn_identity = Identity::from_private_key_bytes(&private).expect("fleet identity");
+        let (mut node, clock) = node_and_clock();
+        let mut destination = Destination::new(
+            Some(pn_identity),
+            Direction::In,
+            DestinationType::Single,
+            APP_NAME,
+            &[PROPAGATION_ASPECT],
+        )
+        .expect("fleet propagation destination");
+        destination.set_accepts_links(true);
+        let hash = *destination.hash();
+        node.register_destination(destination);
+        by_hash.insert(hash.into_bytes(), index);
+        hashes.push(hash);
+        nodes.push((node, clock));
+    }
+    PnFleet {
+        nodes,
+        by_hash,
+        hashes,
+    }
+}
+
+/// Order 2002: a mailbox client whose path table holds `path_cap` slots,
+/// otherwise the desktop profile.
+fn capped_mailbox_client(path_cap: usize) -> (ClientHarness, Rc<Cell<u64>>) {
+    use leviculum_core::memory_storage::TableCaps;
+    let client_identity = identity(1);
+    let client_identity_hash = *client_identity.hash();
+    let delivery =
+        LxmfNode::delivery_destination(identity_copy(&client_identity)).expect("delivery");
+    let propagation = PropagationTransport::destination(identity_copy(&client_identity))
+        .expect("propagation client");
+    let clock = Rc::new(Cell::new(1_000));
+    let mut client_node = NodeCoreBuilder::new().build(
+        OsRng,
+        TestClock(Rc::clone(&clock)),
+        MemoryStorage::with_caps(TableCaps {
+            path_cap,
+            ..TableCaps::desktop()
+        }),
+    );
+    let lxmf = LxmfNode::register(&mut client_node, delivery, LxmfNodeConfig::default())
+        .expect("register delivery");
+    let propagation = PropagationTransport::register(&mut client_node, propagation)
+        .expect("register propagation client");
+    let mut router = LxmfRouter::new(lxmf, client_identity_hash, RouterConfig::default());
+    router
+        .enable_propagation_client(propagation, PropagationClientConfig::default())
+        .expect("matching propagation identity");
+    (
+        ClientHarness {
+            node: client_node,
+            router,
+            events: Vec::new(),
+        },
+        clock,
+    )
+}
+
+/// Order 2002, the measured miauhaus mechanism on the bench: an idle
+/// mailbox client knows `pn_count` propagation nodes but holds only
+/// `path_cap` path slots. Every announce answering a path request evicts
+/// another node's path, the next announce-cache sweep drops that node's
+/// cached announce, and `refresh_orphaned_nodes` asks for it again — a
+/// ring that never ends. Returns the path requests the client put on the
+/// wire per one-second tick.
+fn idle_client_path_requests(pn_count: usize, path_cap: usize, rounds: usize) -> Vec<usize> {
+    let mut fleet = pn_fleet(pn_count);
+    let (mut client, client_clock) = capped_mailbox_client(path_cap);
+    // The well-known plain destination every path request is addressed to
+    // (`Transport::compute_path_request_hash`).
+    let path_request_hash = leviculum_core::crypto::truncated_hash(
+        &Destination::compute_name_hash("rnstransport", &["path", "request"]),
+    );
+
+    // The client hears every node's announce once, as a shared-instance
+    // client does when its daemon relays the network's announces.
+    for index in 0..pn_count {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+    let known = fleet
+        .hashes
+        .iter()
+        .filter(|hash| client.router.known_propagation_node(hash).is_some())
+        .count();
+    assert_eq!(known, pn_count, "precondition: every node is known");
+
+    let mut per_tick = Vec::new();
+    for _ in 0..rounds {
+        client_clock.set(client_clock.get() + 1_000);
+        for (_, clock) in &fleet.nodes {
+            clock.set(clock.get() + 1_000);
+        }
+
+        // The idle client's event loop: core maintenance (which runs the
+        // announce-cache sweep) and the router tick.
+        let mut outbound = Vec::new();
+        let timeout = client.node.handle_timeout();
+        outbound.extend(client.absorb_core(timeout));
+        let ticked = client.router.tick(&mut client.node).expect("router tick");
+        outbound.extend(client.absorb_router(ticked));
+
+        let mut tick_requests = 0usize;
+        let mut to_client = Vec::new();
+        for packet in outbound {
+            let Ok(parsed) = leviculum_core::packet::Packet::unpack(&packet) else {
+                continue;
+            };
+            if parsed.destination_hash != path_request_hash {
+                continue;
+            }
+            tick_requests += 1;
+            let payload = parsed.data.as_slice();
+            if payload.len() < 16 {
+                continue;
+            }
+            let mut asked = [0u8; 16];
+            asked.copy_from_slice(&payload[..16]);
+            if let Some(&index) = fleet.by_hash.get(&asked) {
+                let out = fleet.nodes[index].0.handle_packet(InterfaceId(0), &packet);
+                to_client.extend(take_packets(out.actions));
+            }
+        }
+        // A node answers a path request for itself with a deferred
+        // announce, so every node's timers run.
+        for (node, _) in &mut fleet.nodes {
+            to_client.extend(take_packets(node.handle_timeout().actions));
+        }
+        let _ = client.receive(to_client);
+        per_tick.push(tick_requests);
+    }
+    per_tick
+}
+
+/// Order 2002 (P0, measured on miauhaus 2026-11-22): a propagation client
+/// with fewer path slots than known propagation nodes asked lnsd for paths
+/// at 765 requests per second, forever, over a fixed set of destinations.
+/// An idle client must ask the network for a destination at most at the
+/// reference's automated cadence, `PATH_REQUEST_MI = 20 s`
+/// (`reference/Reticulum/RNS/Transport.py:83`).
+#[test]
+fn an_idle_client_with_fewer_path_slots_than_known_nodes_asks_within_the_cadence() {
+    const PN_COUNT: usize = 20;
+    const PATH_CAP: usize = 8;
+    const ROUNDS: usize = 60;
+    let per_tick = idle_client_path_requests(PN_COUNT, PATH_CAP, ROUNDS);
+    let total: usize = per_tick.iter().sum();
+    // One automated request per destination per 20 s: over 60 s that is at
+    // most 4 emissions per destination (0, 20, 40, 60 s).
+    let bound = PN_COUNT * (ROUNDS / 20 + 1);
+    assert!(
+        total <= bound,
+        "an idle client asked the network {total} times in {ROUNDS} s for \
+         {PN_COUNT} known nodes (allowed at the reference cadence: {bound}); \
+         per tick: {per_tick:?}"
+    );
+}
+
+/// Order 2002: the miauhaus shape — more known propagation nodes than the
+/// local-client profile's 1,024 path slots. The absolute numbers for the
+/// report come from this run's failure message (before) and from the
+/// steady-state assertion (after).
+#[test]
+fn a_mailbox_knowing_more_nodes_than_the_local_client_path_cap_goes_quiet() {
+    use leviculum_core::memory_storage::TableCaps;
+    const PN_COUNT: usize = 2_000;
+    const ROUNDS: usize = 6;
+    let per_tick = idle_client_path_requests(PN_COUNT, TableCaps::local_client().path_cap, ROUNDS);
+    let total: usize = per_tick.iter().sum();
+    let bound = PN_COUNT; // one automated request per destination inside 20 s
+    assert!(
+        total <= bound,
+        "an idle mailbox with {PN_COUNT} known nodes asked {total} times in \
+         {ROUNDS} s (allowed inside one 20 s cadence window: {bound}); per \
+         tick: {per_tick:?}"
+    );
+    assert_eq!(
+        per_tick.last().copied(),
+        Some(0),
+        "an idle mailbox goes quiet: every identity is known, so no tick \
+         asks for anything; per tick: {per_tick:?}"
     );
 }
