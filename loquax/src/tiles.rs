@@ -330,8 +330,6 @@ pub struct TileCache {
     spare: Vec<u8>,
     /// The view's data is on its way ([`Self::set_awaiting`]).
     awaiting: bool,
-    /// How many regions the last progress found.
-    regions_seen: Option<usize>,
     /// Compose as before 1154, no buffer reused and no fast path: the
     /// reference a test holds the fast path to.
     #[cfg(test)]
@@ -363,7 +361,6 @@ impl TileCache {
             memo_on: true,
             spare: Vec::new(),
             awaiting: false,
-            regions_seen: None,
             #[cfg(test)]
             reference: false,
         }
@@ -495,21 +492,12 @@ impl TileCache {
         if progress != self.progress {
             self.progress = progress;
             let before = self.entries.len();
-            // A bare tile that owes a region's data goes. So does every
-            // bare tile when a region file appeared: it may have been
-            // drawn before that region reached it. Not on every progress,
-            // which would draw the whole view's outline again under a
-            // moving finger. A provisional tile with data is drawn again
+            // A bare tile goes too: it may have been drawn before the
+            // region now arriving over it was there. The outline is cheap
+            // to draw again. A provisional tile with data is drawn again
             // for its own step but stays a stand-in until then, or the
             // picture on screen would go with it (order 1995).
-            let regions = self.painters.first_mut().map(|p| {
-                p.refresh();
-                p.regions().len()
-            });
-            let appeared = regions.is_some() && regions != self.regions_seen;
-            self.regions_seen = regions.or(self.regions_seen);
-            self.entries
-                .retain(|_, e| !(e.bare && (e.provisional || appeared)));
+            self.entries.retain(|_, e| !e.bare);
             for e in self.entries.values_mut() {
                 e.stale |= e.provisional;
             }
@@ -708,7 +696,7 @@ impl TileCache {
         // holds nothing there yet) gives way to a held step that has a
         // picture: the frame at rest keeps what the moving frames showed
         // (order 1995). It is owed nothing: the next progress redraws it.
-        let (through, bare) = self.show_through(frame, percent, &keys, &mut got);
+        let through = self.show_through(frame, percent, &keys, &mut got);
         // A stale tile not drawn again in this frame stays on screen, and
         // stays owed.
         let owed_tiles = left.len();
@@ -729,9 +717,9 @@ impl TileCache {
         let whole = whole && !self.reference;
         match (&spans, frame.moving && (!left.is_empty() || unasked)) {
             (Some(spans), true) => {
-                self.cover_gaps(frame, percent, &grid, spans, &got, &bare, left, rgba, blank);
+                self.cover_gaps(frame, percent, &grid, spans, &got, left, rgba, blank);
             }
-            _ => self.cover_frame(frame, percent, &grid, &got, &bare, left, rgba, blank, whole),
+            _ => self.cover_frame(frame, percent, &grid, &got, left, rgba, blank, whole),
         }
         let attribution = got
             .iter()
@@ -757,7 +745,6 @@ impl TileCache {
         percent: u32,
         grid: &Grid,
         got: &[Option<Held>],
-        bare: &[Option<Held>],
         left: &[usize],
         rgba: &mut [u8],
         blank: bool,
@@ -789,11 +776,6 @@ impl TileCache {
                 under.sample(&frame.view, &tiles, rgba, self.workers, Fill::Under);
             }
         }
-        // What no stand-in covered of a bare tile is that tile's outline,
-        // already drawn: no second pass over the world for it.
-        if bare.iter().any(Option::is_some) {
-            grid.sample(&frame.view, bare, rgba, self.workers, Fill::Under);
-        }
         if !whole && !covered(rgba) {
             match left.is_empty() {
                 // Only the margin off the projection is left.
@@ -822,7 +804,6 @@ impl TileCache {
         grid: &Grid,
         spans: &Spans,
         got: &[Option<Held>],
-        bare: &[Option<Held>],
         left: &[usize],
         rgba: &mut [u8],
         blank: bool,
@@ -888,9 +869,6 @@ impl TileCache {
                 under.stand_in(&tiles, &cols, &rows, rgba, &owed, self.workers);
             }
         }
-        if bare.iter().any(Option::is_some) && !covered_in(rgba, w, &owed) {
-            grid.sample(&frame.view, bare, rgba, self.workers, Fill::Under);
-        }
         if !covered_in(rgba, w, &owed) {
             outline_under(
                 &frame.view,
@@ -904,18 +882,17 @@ impl TileCache {
 
     /// While the view's data is on its way ([`Self::set_awaiting`]), the
     /// tiles of `got` that are [`Entry::bare`] where a step [`stand_ins`]
-    /// names holds a picture in the view: taken out of `got`, for the
-    /// stand-ins to cover, and returned by index and as tiles, whose own
-    /// outline fills what no stand-in reaches.
+    /// names holds a picture in the view: taken out of `got`, their
+    /// indices returned, for the stand-ins to cover.
     fn show_through(
         &self,
         frame: &Frame,
         percent: u32,
         keys: &[Option<TileKey>],
         got: &mut [Option<Held>],
-    ) -> (Vec<usize>, Vec<Option<Held>>) {
+    ) -> Vec<usize> {
         if !self.awaiting {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
         let thin: Vec<usize> = keys
             .iter()
@@ -926,7 +903,7 @@ impl TileCache {
             .map(|(i, _)| i)
             .collect();
         if thin.is_empty() {
-            return (thin, Vec::new());
+            return thin;
         }
         let pictured = stand_ins(frame).into_iter().any(|z| {
             let under = Grid::of(&frame.view, z);
@@ -934,13 +911,12 @@ impl TileCache {
             keys.iter().flatten().any(|k| self.pictures(k))
         });
         if !pictured {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
-        let mut bare = vec![None; got.len()];
         for &i in &thin {
-            bare[i] = got[i].take();
+            got[i] = None;
         }
-        (thin, bare)
+        thin
     }
 
     /// Whether `key` is held with a picture to stand in with.
