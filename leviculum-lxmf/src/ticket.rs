@@ -46,6 +46,16 @@ impl Ticket {
             secret,
         })
     }
+
+    /// This ticket as we keep it when received at `now_unix`: never longer
+    /// than [`TICKET_EXPIRY`] from then. A real ticket lives that long from
+    /// its issue, which lies before its receipt, so the limit cuts no real
+    /// lifetime; the expiry on the wire is the sender's word, and one naming
+    /// a far future would otherwise hold its place in the store for ever.
+    pub(crate) fn held_from(mut self, now_unix: f64) -> Self {
+        self.expires_unix = self.expires_unix.min(now_unix + TICKET_EXPIRY as f64);
+        self
+    }
 }
 
 /// Persistent ticket data. The router snapshot serialises this structure.
@@ -132,7 +142,7 @@ impl TicketStore {
         {
             return false;
         }
-        self.outbound.insert(source, ticket);
+        self.outbound.insert(source, ticket.held_from(now_unix));
         true
     }
 
@@ -195,11 +205,21 @@ impl TicketStore {
             .retain(|_, last| *last <= now_unix && now_unix - *last < TICKET_INTERVAL as f64);
         self.outbound
             .retain(|_, entry| entry.expires_unix > now_unix);
+        // A snapshot from before `held_from` can still name a far future.
+        let latest = now_unix + TICKET_EXPIRY as f64;
+        let mut shortened = false;
+        for entry in self.outbound.values_mut() {
+            if entry.expires_unix > latest {
+                entry.expires_unix = latest;
+                shortened = true;
+            }
+        }
         self.inbound.retain(|_, entries| {
             entries.retain(|entry| entry.expires_unix + TICKET_GRACE as f64 > now_unix);
             !entries.is_empty()
         });
-        outbound_before != self.outbound.len()
+        shortened
+            || outbound_before != self.outbound.len()
             || inbound_destinations_before != self.inbound.len()
             || inbound_tickets_before != self.inbound.values().map(Vec::len).sum()
             || deliveries_before != self.last_deliveries.len()
@@ -254,6 +274,82 @@ mod tests {
         store.mark_delivered([3; 16], 4_000_000_000.0);
         assert!(store.clean(1_000.0));
         assert_eq!(store.entry_count(), 0);
+    }
+
+    /// Audit of order 2005: the expiry on the wire is the sender's word.
+    /// 4,096 signed tickets naming the year 1e300 must not hold the store
+    /// full for ever.
+    #[test]
+    fn audit_far_future_received_tickets_do_not_fill_the_store_for_ever() {
+        let mut store = TicketStore::default();
+        let now = 1_800_000_000.0;
+        for n in 0..4_096u16 {
+            let mut source = [0u8; 16];
+            source[..2].copy_from_slice(&n.to_be_bytes());
+            assert!(store.remember(
+                source,
+                Ticket {
+                    expires_unix: 1e300,
+                    secret: [7; 16],
+                },
+                now,
+            ));
+        }
+        assert_eq!(store.entry_count(), 4_096, "positive control");
+        store.clean(now + 10.0 * 365.0 * 86_400.0);
+        assert_eq!(
+            store.entry_count(),
+            0,
+            "forged expiries still fill the store after ten years"
+        );
+    }
+
+    /// A ticket restored from a snapshot written before the local limit
+    /// ages out as well, and the clean reports the change so it persists.
+    #[test]
+    fn a_restored_far_future_ticket_ages_from_the_first_clean() {
+        let mut store = TicketStore::default();
+        let now = 1_800_000_000.0;
+        store.restore_outbound(
+            [5; 16],
+            Ticket {
+                expires_unix: f64::MAX,
+                secret: [7; 16],
+            },
+        );
+        assert!(store.clean(now), "shortening the expiry is a change");
+        assert_eq!(
+            store.outbound(&[5; 16], now).map(|t| t.expires_unix),
+            Some(now + TICKET_EXPIRY as f64)
+        );
+        assert!(
+            !store.clean(now + 1.0),
+            "an aged entry is not shortened again"
+        );
+        store.clean(now + TICKET_EXPIRY as f64);
+        assert_eq!(store.entry_count(), 0);
+    }
+
+    /// A real ticket keeps the expiry it came with: the local limit only
+    /// ever lowers one past `TICKET_EXPIRY` from receipt.
+    #[test]
+    fn a_ticket_inside_its_real_lifetime_keeps_its_expiry() {
+        let mut store = TicketStore::default();
+        let now = 1_800_000_000.0;
+        let expires_unix = now + TICKET_EXPIRY as f64;
+        assert!(store.remember(
+            [6; 16],
+            Ticket {
+                expires_unix,
+                secret: [8; 16],
+            },
+            now,
+        ));
+        assert!(!store.clean(now));
+        assert_eq!(
+            store.outbound(&[6; 16], now).map(|t| t.expires_unix),
+            Some(expires_unix)
+        );
     }
 
     #[test]
