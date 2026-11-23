@@ -45,10 +45,10 @@ autoload off
 | key | meaning |
 |-----|---------|
 | `uxt 1` | the format version, always the first line |
-| `window <w>x<h>` | the map pane in pixels |
-| `scale <f>` | screen pixels a logical one (optional, default 1) |
+| `window <w>x<h>` | the map pane in physical pixels, at any `scale`; each side 1 to 8192 |
+| `scale <f>` | screen pixels a logical one, 0.25 to 8 (optional, default 1) |
 | `view <lat> <lon> z<milli> [rot <deg>]` | the start view: centre in degrees, zoom in thousandths of a step; `rot` is reserved for the globe's turn and must be 0 until a view carries one |
-| `store <name>` | the store by NAME, never a path: `fresh` (empty over the two-area archive), `patchwork-<n>` (n overlapping mixed-span cuts), `ladder-<n>` (n wide cuts of the tiered archive) |
+| `store <name>` | the store by NAME, never a path: `fresh` (empty over the two-area archive), `patchwork-<n>` (n overlapping mixed-span cuts), `ladder-<n>` (n wide cuts of the tiered archive), n from 1 to 64 |
 | `source local` \| `source throttle <kB/s> <latency_ms>` | the range server at full speed, or throttled |
 | `theme light\|dark` | optional, default light |
 | `autoload on\|off` | optional, default on |
@@ -67,13 +67,13 @@ the timeline.
 |--------|---------|
 | `press <x> <y>` / `move <x> <y>` / `release` | the pointer; a drag is press, moves, release |
 | `wheel <milli> <x> <y>` | a wheel notch: thousandths of a zoom step and the pointer's position |
-| `key <name>` | a map key: `zoom-in`, `zoom-out`, `left`, `right`, `up`, `down`, `fit` |
+| `key <name>` | a map key, any other name refused: `zoom-in`, `zoom-out`, `left`, `right`, `up`, `down`, `fit` |
 | `resize <w>x<h>` | the pane resized |
-| `rest <label> [<bound_ms> fill\|free]` | the walk pauses until the map is at rest and takes its picture; without a bound the fill bound is derived and a fill expected; `fill` holds the rest to the bound, `free` only takes the picture |
+| `rest <label> [<bound_ms> [fill\|free]]` | the walk pauses until the map is at rest and takes its picture; without a bound the fill bound is derived and a fill expected; a bound alone means `fill`, which holds the rest to it, and `free` only takes the picture. The label is a file-name part: letters, digits, `-`, `_`, `.`, not starting with a dot |
 | `jump <lat> <lon> <zoom>` | the view jumped, as "show where I am" moves it |
 | `settle <zoom> <steps>` | the settle measurement: the longest of the next `steps` steps is kept as that zoom's settle draw |
 | `drain <bound_ms>` | step until the loader is idle, at most this long |
-| `net down` / `net up` | the link breaks mid-answer / comes back (every fault ends, the recovery clock starts) |
+| `net down [<bytes>]` / `net up` | the link breaks mid-answer, after that many more bytes (default now) / comes back (every fault ends, the recovery clock starts) |
 | `source fault 503` / `source fault stall <bytes>` | the source answers 503 / stalls after that many more bytes |
 | `recover` | hands off until the view fills or the recovery bound passes |
 
@@ -84,51 +84,65 @@ number**, never skipped: a way that says more than its player knows
 refuses to half-play. A new key therefore comes together with the
 player that knows it, and a change that breaks old players bumps the
 version line — explicitly, never silently. Times only grow; a record
-that goes back in time is refused.
+that goes back in time is refused. Every number is bounded and every
+name checked when the file is parsed, so a hostile value is refused with
+its line number instead of reaching the player.
 
 ## The player
 
-`Walk::play` feeds each record once the walk's own clock reaches the
-record's time. Times are the INPUT's times: on a loaded host a record
-lands late, never early and never reordered, so a way runs the same
-walk there. Playing writes, under `--out` (default `target/ux-walk`):
+`ux_way::play` feeds each record once the walk's own clock reaches the
+record's time. That clock is virtual: it advances 16 ms a step and never
+otherwise, the player waits for the loader's threads before it reads
+them, a throttled source is charged to a modelled link, and the frame
+budget's ladder is held at its full rung. A way therefore presents the
+same frames on a loaded host as on an idle one. A record whose time has
+passed, because a rest before it ran long, lands late and is named by
+the `input_on_time` rule. Playing writes, under `--out` (default
+`target/ux-walk`):
 
 - `frames.tsv` — one line per presented frame: `t_ms`, the view the
   frame shows (during a glide the view it was drawn for), `draw_ms`,
   and what it drew: `tiles` rendered, `memo` rides, `whole` curved
-  draws, the tiles it still owes, and its strip image.
-- `inputs.tsv` — each input with its time and the presented frame
-  that first reflected it.
+  draws, the tiles it still owes, and its strip image. `draw_ms` is
+  measured; every other column is byte-identical between two plays.
+- `inputs.tsv` — each input with its scheduled time, the time it was
+  applied, and the first presented frame that shows another view than
+  the one before it. The frame is empty for an input with no visible
+  effect, such as a press or `net down`.
 - `full/` — the rest pictures, as the load walk writes them, and
   `trace-<way>.tsv`, the per-frame trace.
 - `frames/` — EVERY presented frame as a small numbered image
   (`f00000.png` …, at most 280 px wide): the film strip's food.
-  Measured cost: about 0.8 MB a minute of session on the patchwork
-  way; a motion-heavy way at 60 presented frames a second costs about
-  8 MB a minute. The strip stops at 64 MB a way (`STRIP_CAP_BYTES`);
+  Measured cost: 0.73 MB a minute on the patchwork way, over 7.6 s of
+  session. Extrapolated, not measured: a motion-heavy way at 60
+  presented frames a second would cost about 8 MB a minute. The strip
+  is written outside the step's timing, and stops at 64 MB a way (`STRIP_CAP_BYTES`);
   `strip.txt` says what it wrote and whether it capped.
 - the verdict rows, judged by the load walk's rules and the
   known-failures ratchet (order 1994).
 
-`--store <dir>` plays the way over a lived-in store (a map directory
-as real use leaves it) instead of cutting the header's named recipe;
-the header still says what the way expects.
+`--store <dir>` plays the way over a private copy of a lived-in store
+(a map directory as real use leaves it) instead of cutting the header's
+named recipe; the given directory is only read. `--out` is emptied, so
+it must be empty or an earlier walk's output (marked `.ux-walk-out`),
+and it may not equal or contain the store or the way.
+
+The command fails when no test ran, when the play stopped before its
+completion marker, and when it wrote no verdict rows.
 
 ## Equivalence: what "the same walk" means
 
-Two runs are the same walk when they have the same inputs at the same
-tape times, the same rests — label, view, filled, the picture's exact
-pixels — and the same rule results (`ux_way::equivalent`). This is
-what the recorder/player round trip is held to: the committed
-`patchwork` and `settle-ladder` ways were proven against their coded
-sessions this way before the coded twins were deleted (order 1989),
-and `run_set`'s quick and full sets have played the files since.
+Two runs are the same walk when they applied the same inputs at the
+same times, presented the same frames (how many, each frame's view, its
+tiles, memo rides and whole draws), reached the same rests — label,
+view, filled, the picture's exact pixels — and have the same rule
+results (`ux_way::equivalent`). A drag whose moves were coalesced fails
+it, even with the same rests.
 
-The per-frame trace is deliberately NOT part of identity: `frames.tsv`
-carries wall-clock draw times, and which step a glide frame samples or
-whether two moves coalesce into one draw is the real-time path's
-business. Those columns are measurement. A player with a virtual clock
-could pin them too; that is a later order's concern.
+The committed ways are held to it against their own recording
+(`a_played_way_matches_its_recording`): a way is played, the tape is
+dumped through `Walk::way` and parsed, and that recording must play as
+the same walk, while a recording that lost an input must not.
 
 ## The selftest
 
@@ -136,13 +150,17 @@ could pin them too; that is a later order's concern.
 `cargo test --features gui`):
 
 - a malformed way is refused with its line number (every damage class:
-  wrong version, unknown key, unknown record, time backwards, missing
-  header, a word that is not a number), and the well-formed control
-  parses;
-- a way round-trips through its text;
-- a way played twice gives the same walk, and a way with a shifted
-  input time fails the equivalence — the positive control that the
-  comparison sees time.
+  wrong version, unknown key or store, time backwards, missing header,
+  non-numbers, and each number out of its range), and the well-formed
+  control parses;
+- a way round-trips through its text, and a played way through its
+  recording;
+- a way played twice writes the same `frames.tsv`, and a shifted time,
+  a coalesced drag and a late input are each detected;
+- a store is left untouched, a resize between rests writes its outputs,
+  and the strip is not charged to the step.
+
+The command requires exactly the number of tests `ux_way.rs` declares.
 
 ## Recording a session
 
@@ -154,7 +172,6 @@ LOQUAX_UX_WALK_DUMP="<set>:<file>" cargo test --release -p loquax \
   gui::ux_way::dump_a_way -- --nocapture
 ```
 
-and to prove a way against a session set
-(`LOQUAX_UX_WALK_MATCH="<set>:<file>"`, test
-`a_played_way_matches_its_session`). This is also what the flight
-recorder (the next order) writes.
+A walk whose ground the format cannot say (no named store, a cache cap,
+prefilled regions) is refused rather than dumped. This is also what the
+flight recorder (the next order) writes.

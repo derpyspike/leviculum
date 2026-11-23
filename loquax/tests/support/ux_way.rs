@@ -8,20 +8,20 @@
 //! this module is its one parser ([`parse_way`]), player ([`play`]) and
 //! writer ([`Walk::way`]). The player drives the load walk's [`Walk`] —
 //! the window's real path — feeding each record once the walk's own
-//! clock reaches the record's time, so a way runs the same on a loaded
-//! host (inputs land late there, never early, and never reordered).
+//! clock reaches the record's time.
 //!
-//! What "the same walk" means, exactly ([`equivalent`]): the same
-//! inputs at the same scheduled times, the same rests (label, view,
-//! filled, picture pixels), and the same rule results. The per-frame
-//! trace (`frames.tsv`) also carries wall-clock times, drawn-frame
-//! coalescing and glide sampling, which the real-time path does not
-//! reproduce bit for bit; those columns are measurement, not identity.
+//! A way runs on a virtual clock (order 2028), so its frames do not
+//! depend on the host. What "the same walk" means, exactly
+//! ([`equivalent`]): the same inputs applied at the same times, the same
+//! presented frames (view, tiles, memo rides, whole draws), the same rests
+//! (label, view, filled, picture pixels), and the same rule results.
+//! `draw_ms` is the one measured column of `frames.tsv`.
 
 use std::path::{Path, PathBuf};
 
 use super::load_walk::{
-    rules, run_set, store_recipe, walk_for_way, write_out, Strip, Verdict, Walk,
+    rules, run_set, store_recipe, walk_for_way, write_out, Inject, StoreRecipe, Strip, Verdict,
+    ViewKey, Walk,
 };
 
 /// A way's header: what the walk is built from before any record plays.
@@ -74,7 +74,8 @@ pub enum Rec {
     Settle(u8, u32),
     /// Step until the loader is idle, at most this long.
     Drain(u64),
-    NetDown,
+    /// The link breaks after this many more bytes, 0 for now.
+    NetDown(u64),
     NetUp,
     /// An injected source fault: `503`, or `stall` with the bytes the
     /// source still sends before holding.
@@ -85,8 +86,9 @@ pub enum Rec {
 }
 
 impl Rec {
-    /// The record as the tape writes it, without its time: the player
-    /// re-tapes exactly this line, so a played way dumps as itself.
+    /// The record as a way's text says it, without its time. A rest
+    /// without a bound is taped with the bound it derived, so its dump
+    /// names that bound; every other record dumps as this line.
     pub fn line(&self) -> String {
         match self {
             Rec::Press(x, y) => format!("press {x} {y}"),
@@ -109,7 +111,8 @@ impl Rec {
             Rec::Jump(lat, lon, z) => format!("jump {lat} {lon} {z}"),
             Rec::Settle(z, steps) => format!("settle {z} {steps}"),
             Rec::Drain(b) => format!("drain {b}"),
-            Rec::NetDown => "net down".into(),
+            Rec::NetDown(0) => "net down".into(),
+            Rec::NetDown(n) => format!("net down {n}"),
             Rec::NetUp => "net up".into(),
             Rec::Fault(kind, bytes) => match kind.as_str() {
                 "stall" => format!("source fault stall {bytes}"),
@@ -159,6 +162,45 @@ fn num<T: std::str::FromStr>(line: usize, word: Option<&str>, what: &str) -> Res
     }
 }
 
+/// A number within `lo..=hi`. A NaN compares false and is refused with
+/// the infinities.
+fn within<T>(line: usize, word: Option<&str>, what: &str, lo: T, hi: T) -> Result<T, WayError>
+where
+    T: std::str::FromStr + PartialOrd + Copy + std::fmt::Display,
+{
+    let v: T = num(line, word, what)?;
+    if v >= lo && v <= hi {
+        return Ok(v);
+    }
+    err(line, format!("{what} is {v}, outside {lo} to {hi}"))
+}
+
+/// The longest time a way speaks of: a day, in milliseconds.
+const MAX_MS: u64 = 86_400_000;
+/// The largest pane side, pixels.
+const MAX_PANE: u32 = 8192;
+/// The deepest zoom a view or a jump names, whole steps.
+const MAX_ZOOM_STEP: u8 = 20;
+/// How far outside the pane a pointer may be, pixels.
+const MAX_POINTER: f32 = 100_000.0;
+/// The largest wheel turn, thousandths of a step.
+const MAX_WHEEL: i32 = 100_000;
+/// The most steps a settle measures.
+const MAX_SETTLE_STEPS: u32 = 100_000;
+/// The most bytes a fault counts.
+const MAX_FAULT_BYTES: u64 = 1 << 40;
+/// The fastest throttle, kB/s, and the longest latency, ms.
+const MAX_THROTTLE_KBPS: u64 = 10_000_000;
+const MAX_LATENCY_MS: u64 = 60_000;
+/// The most regions a named store is cut into.
+const MAX_STORE_REGIONS: usize = 64;
+/// The latitude Web Mercator ends at.
+const MAX_LAT: f64 = 85.051_13;
+/// The longest rest label.
+const MAX_LABEL: usize = 64;
+/// The keys of the map's keymap ([`Walk::key`]).
+const MAP_KEYS: [&str; 7] = ["zoom-in", "zoom-out", "left", "right", "up", "down", "fit"];
+
 fn size_of(line: usize, word: Option<&str>, what: &str) -> Result<(u32, u32), WayError> {
     let word = match word {
         Some(w) => w,
@@ -167,10 +209,77 @@ fn size_of(line: usize, word: Option<&str>, what: &str) -> Result<(u32, u32), Wa
     let Some((w, h)) = word.split_once('x') else {
         return err(line, format!("{what} is not <w>x<h>: {word}"));
     };
-    match (w.parse(), h.parse()) {
-        (Ok(w), Ok(h)) => Ok((w, h)),
-        _ => err(line, format!("{what} is not <w>x<h>: {word}")),
+    Ok((
+        within(line, Some(w), what, 1, MAX_PANE)?,
+        within(line, Some(h), what, 1, MAX_PANE)?,
+    ))
+}
+
+/// A pointer coordinate.
+fn coord(line: usize, word: Option<&str>, what: &str) -> Result<f32, WayError> {
+    within(line, word, what, -MAX_POINTER, MAX_POINTER)
+}
+
+/// A latitude and a longitude, in degrees.
+fn place<'a>(
+    line: usize,
+    words: &mut impl Iterator<Item = &'a str>,
+    what: &str,
+) -> Result<(f64, f64), WayError> {
+    Ok((
+        within(
+            line,
+            words.next(),
+            &format!("{what}'s latitude"),
+            -MAX_LAT,
+            MAX_LAT,
+        )?,
+        within(
+            line,
+            words.next(),
+            &format!("{what}'s longitude"),
+            -180.0,
+            180.0,
+        )?,
+    ))
+}
+
+/// A rest's label: it becomes part of a picture's file name.
+fn label_of(line: usize, word: Option<&str>) -> Result<String, WayError> {
+    let Some(label) = word else {
+        return err(line, "the rest's label is missing");
+    };
+    let safe = label.len() <= MAX_LABEL
+        && !label.starts_with('.')
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !safe {
+        return err(
+            line,
+            format!("the rest's label is no safe file name part: {label}"),
+        );
     }
+    Ok(label.to_string())
+}
+
+/// A store's name: a known recipe of a size the walk can cut.
+fn store_of(line: usize, word: Option<&str>) -> Result<String, WayError> {
+    let Some(name) = word else {
+        return err(line, "the store's name is missing");
+    };
+    let count = match store_recipe(name) {
+        Ok(StoreRecipe::Fresh) => 1,
+        Ok(StoreRecipe::Patchwork(n) | StoreRecipe::Ladder(n)) => n,
+        Err(e) => return err(line, e),
+    };
+    if !(1..=MAX_STORE_REGIONS).contains(&count) {
+        return err(
+            line,
+            format!("the store {name} has {count} regions, outside 1 to {MAX_STORE_REGIONS}"),
+        );
+    }
+    Ok(name.to_string())
 }
 
 /// Parse a way's text. Strict by design: an unknown header key or record
@@ -209,12 +318,15 @@ pub fn parse_way(name: &str, text: &str) -> Result<Way, WayError> {
                     format!("version {v} is not this player's (1); a version bump is explicit"),
                 );
             }
+            if let Some(extra) = words.next() {
+                return err(n, format!("the version line carries extra words: {extra}"));
+            }
             version = true;
             continue;
         }
         if first.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             // A record: <t> <kind> <args...>.
-            let t: u64 = num(n, Some(first), "the record's time")?;
+            let t: u64 = within(n, Some(first), "the record's time", 0, MAX_MS)?;
             if t < last_t {
                 return err(n, format!("time {t} goes backwards (after {last_t})"));
             }
@@ -222,21 +334,22 @@ pub fn parse_way(name: &str, text: &str) -> Result<Way, WayError> {
             let kind = words.next().unwrap_or_default();
             let rec = match kind {
                 "press" => Rec::Press(
-                    num(n, words.next(), "the press's x")?,
-                    num(n, words.next(), "the press's y")?,
+                    coord(n, words.next(), "the press's x")?,
+                    coord(n, words.next(), "the press's y")?,
                 ),
                 "move" => Rec::Move(
-                    num(n, words.next(), "the move's x")?,
-                    num(n, words.next(), "the move's y")?,
+                    coord(n, words.next(), "the move's x")?,
+                    coord(n, words.next(), "the move's y")?,
                 ),
                 "release" => Rec::Release,
                 "wheel" => Rec::Wheel(
-                    num(n, words.next(), "the wheel's milli")?,
-                    num(n, words.next(), "the wheel's x")?,
-                    num(n, words.next(), "the wheel's y")?,
+                    within(n, words.next(), "the wheel's milli", -MAX_WHEEL, MAX_WHEEL)?,
+                    coord(n, words.next(), "the wheel's x")?,
+                    coord(n, words.next(), "the wheel's y")?,
                 ),
                 "key" => match words.next() {
-                    Some(name) => Rec::Key(name.to_string()),
+                    Some(name) if MAP_KEYS.contains(&name) => Rec::Key(name.to_string()),
+                    Some(name) => return err(n, format!("no key named {name}")),
                     None => return err(n, "the key's name is missing"),
                 },
                 "resize" => {
@@ -244,19 +357,19 @@ pub fn parse_way(name: &str, text: &str) -> Result<Way, WayError> {
                     Rec::Resize(w, h)
                 }
                 "rest" => {
-                    let Some(label) = words.next() else {
-                        return err(n, "the rest's label is missing");
-                    };
+                    let label = label_of(n, words.next())?;
                     match words.next() {
                         None => Rec::Rest {
-                            label: label.to_string(),
+                            label,
                             bound_ms: None,
                             expects: true,
                         },
                         Some(bound) => {
-                            let bound_ms: u64 = num(n, Some(bound), "the rest's bound")?;
+                            let bound_ms = within(n, Some(bound), "the rest's bound", 0, MAX_MS)?;
+                            // `rest <label> <bound_ms>` holds the rest to
+                            // its bound, as `fill` says.
                             let expects = match words.next() {
-                                Some("fill") => true,
+                                None | Some("fill") => true,
                                 Some("free") => false,
                                 other => {
                                     return err(
@@ -266,34 +379,41 @@ pub fn parse_way(name: &str, text: &str) -> Result<Way, WayError> {
                                 }
                             };
                             Rec::Rest {
-                                label: label.to_string(),
+                                label,
                                 bound_ms: Some(bound_ms),
                                 expects,
                             }
                         }
                     }
                 }
-                "jump" => Rec::Jump(
-                    num(n, words.next(), "the jump's latitude")?,
-                    num(n, words.next(), "the jump's longitude")?,
-                    num(n, words.next(), "the jump's zoom")?,
-                ),
+                "jump" => {
+                    let (lat, lon) = place(n, &mut words, "the jump")?;
+                    Rec::Jump(
+                        lat,
+                        lon,
+                        within(n, words.next(), "the jump's zoom", 0, MAX_ZOOM_STEP)?,
+                    )
+                }
                 "settle" => Rec::Settle(
-                    num(n, words.next(), "the settle's zoom")?,
-                    num(n, words.next(), "the settle's steps")?,
+                    within(n, words.next(), "the settle's zoom", 0, MAX_ZOOM_STEP)?,
+                    within(n, words.next(), "the settle's steps", 1, MAX_SETTLE_STEPS)?,
                 ),
-                "drain" => Rec::Drain(num(n, words.next(), "the drain's bound")?),
+                "drain" => Rec::Drain(within(n, words.next(), "the drain's bound", 0, MAX_MS)?),
                 "net" => match words.next() {
-                    Some("down") => Rec::NetDown,
+                    Some("down") => Rec::NetDown(match words.next() {
+                        None => 0,
+                        word => within(n, word, "the bytes before the break", 0, MAX_FAULT_BYTES)?,
+                    }),
                     Some("up") => Rec::NetUp,
                     other => return err(n, format!("net goes down or up, not {other:?}")),
                 },
                 "source" => match words.next() {
                     Some("fault") => match words.next() {
                         Some("503") => Rec::Fault("503".into(), 0),
-                        Some("stall") => {
-                            Rec::Fault("stall".into(), num(n, words.next(), "the stall's bytes")?)
-                        }
+                        Some("stall") => Rec::Fault(
+                            "stall".into(),
+                            within(n, words.next(), "the stall's bytes", 0, MAX_FAULT_BYTES)?,
+                        ),
                         other => return err(n, format!("no source fault named {other:?}")),
                     },
                     other => return err(n, format!("source {other:?} is not a record")),
@@ -318,15 +438,18 @@ pub fn parse_way(name: &str, text: &str) -> Result<Way, WayError> {
             "window" if window.is_some() => return dup(n, "window"),
             "window" => window = Some(size_of(n, words.next(), "the window")?),
             "scale" if scale.is_some() => return dup(n, "scale"),
-            "scale" => scale = Some(num::<f32>(n, words.next(), "the scale")?),
+            "scale" => scale = Some(within(n, words.next(), "the scale", 0.25f32, 8.0)?),
             "view" if view.is_some() => return dup(n, "view"),
             "view" => {
-                let lat: f64 = num(n, words.next(), "the view's latitude")?;
-                let lon: f64 = num(n, words.next(), "the view's longitude")?;
+                let (lat, lon) = place(n, &mut words, "the view")?;
                 let z = match words.next() {
-                    Some(z) if z.starts_with('z') => {
-                        num::<u32>(n, Some(&z[1..]), "the view's zoom")?
-                    }
+                    Some(z) if z.starts_with('z') => within(
+                        n,
+                        Some(&z[1..]),
+                        "the view's zoom",
+                        0,
+                        u32::from(MAX_ZOOM_STEP) * 1000,
+                    )?,
                     other => return err(n, format!("the view's zoom is z<milli>, not {other:?}")),
                 };
                 if let Some(word) = words.next() {
@@ -343,16 +466,15 @@ pub fn parse_way(name: &str, text: &str) -> Result<Way, WayError> {
                 view = Some((lat, lon, z));
             }
             "store" if store.is_some() => return dup(n, "store"),
-            "store" => match words.next() {
-                Some(name) => store = Some(name.to_string()),
-                None => return err(n, "the store's name is missing"),
-            },
+            "store" => store = Some(store_of(n, words.next())?),
             "source" if source.is_some() => return dup(n, "source"),
             "source" => match words.next() {
                 Some("local") => source = Some((0u64, 0u64)),
                 Some("throttle") => {
-                    let kbps: u64 = num(n, words.next(), "the throttle's kB/s")?;
-                    let latency: u64 = num(n, words.next(), "the throttle's latency")?;
+                    let kbps =
+                        within(n, words.next(), "the throttle's kB/s", 0, MAX_THROTTLE_KBPS)?;
+                    let latency =
+                        within(n, words.next(), "the throttle's latency", 0, MAX_LATENCY_MS)?;
                     source = Some((kbps * 1000, latency));
                 }
                 other => return err(n, format!("the source is local or throttle, not {other:?}")),
@@ -414,9 +536,13 @@ impl Walk {
     /// The way this walk just ran (deliverable 4): the header from how
     /// it was built and one line per input it applied, so a coded
     /// session is dumped once and edited from then on. Only walks over
-    /// a named store ([`store_recipe`]) replay; the rest dump for
-    /// reading.
-    pub fn way(&self) -> String {
+    /// a named store ([`store_recipe`]) replay: any other walk is refused
+    /// ([`Walk::way_refusal`]) rather than dumped as a way that plays
+    /// different ground.
+    pub fn way(&self) -> Result<String, String> {
+        if let Some(why) = self.way_refusal() {
+            return Err(why);
+        }
         let h = &self.head;
         let mut out = String::new();
         out.push_str("uxt 1\n");
@@ -439,10 +565,10 @@ impl Walk {
             if h.autoload { "on" } else { "off" }
         ));
         out.push('\n');
-        for (t, line) in &self.tape {
+        for (t, (_, line)) in self.tape_due.iter().zip(&self.tape) {
             out.push_str(&format!("{t} {line}\n"));
         }
-        out
+        Ok(out)
     }
 }
 
@@ -451,6 +577,26 @@ impl Walk {
 pub struct Played {
     pub walk: Walk,
     pub inputs: Vec<(u64, String, usize)>,
+    /// When each input was actually applied, on the walk's clock.
+    pub applied: Vec<u64>,
+    /// For an input that moved the view: the view before it. `None` for
+    /// an input with no visible effect.
+    pub effects: Vec<Option<ViewKey>>,
+}
+
+/// How late an input may land before [`late_inputs`] names it: two step
+/// intervals, the grid's own rounding and one step of slack.
+pub const INPUT_LATE_MS: u64 = 32;
+
+/// The inputs applied more than [`INPUT_LATE_MS`] after their time.
+pub fn late_inputs(played: &Played) -> Vec<String> {
+    played
+        .inputs
+        .iter()
+        .zip(&played.applied)
+        .filter(|((t, _, _), at)| at.saturating_sub(*t) > INPUT_LATE_MS)
+        .map(|((t, line, _), at)| format!("{line} at {at} ms, due {t} ms"))
+        .collect()
 }
 
 /// Play `way` on the window's real path: build the walk from the
@@ -459,12 +605,25 @@ pub struct Played {
 /// time. `strip` names a directory for every presented frame as a
 /// small numbered image ([`Strip`]).
 pub fn play(way: &Way, store: Option<&Path>, strip: Option<&Path>) -> Result<Played, String> {
-    let mut walk = walk_for_way(&way.name, &way.head, store)?;
+    play_with(way, store, strip, Inject::None)
+}
+
+/// [`play`] with a fault injected into the walk: the rule controls run
+/// on the committed way itself, so they cannot drift from it.
+fn play_with(
+    way: &Way,
+    store: Option<&Path>,
+    strip: Option<&Path>,
+    inject: Inject,
+) -> Result<Played, String> {
+    let mut walk = walk_for_way(&way.name, &way.head, store, inject)?;
     if let Some(dir) = strip {
         std::fs::create_dir_all(dir).map_err(|e| format!("the strip directory: {e}"))?;
         walk.strip = Some(Strip::new(dir.to_path_buf()));
     }
     let mut inputs = Vec::new();
+    let mut applied = Vec::new();
+    let mut effects = Vec::new();
     for (t, rec) in &way.records {
         while walk.now_ms() < *t {
             walk.step();
@@ -476,11 +635,30 @@ pub fn play(way: &Way, store: Option<&Path>, strip: Option<&Path>) -> Result<Pla
         // step grid's jitter, so a way played twice tapes identically.
         walk.tape_clock = Some(*t);
         inputs.push((*t, rec.line(), walk.frames.len()));
+        applied.push(walk.now_ms());
+        // A rest is the rest's own time, whatever of the wheel's timer is
+        // left: its steps are not the glide's (order 2028).
+        if matches!(rec, Rec::Rest { .. }) {
+            walk.end_wheel();
+        }
+        let before = walk.view_key();
         apply_rec(&mut walk, rec).map_err(|e| format!("the record at {t} ms: {e}"))?;
         walk.tape_clock = None;
+        // A rest, a drain or a recovery steps on its own and only shows
+        // what earlier inputs asked for.
+        let inert = matches!(
+            rec,
+            Rec::Rest { .. } | Rec::Settle(..) | Rec::Drain(_) | Rec::Recover
+        );
+        effects.push(before.filter(|b| !inert && walk.view_key().as_ref() != Some(b)));
     }
     walk.run(4);
-    Ok(Played { walk, inputs })
+    Ok(Played {
+        walk,
+        inputs,
+        applied,
+        effects,
+    })
 }
 
 fn apply_rec(walk: &mut Walk, rec: &Rec) -> Result<(), String> {
@@ -502,7 +680,7 @@ fn apply_rec(walk: &mut Walk, rec: &Rec) -> Result<(), String> {
         Rec::Jump(lat, lon, z) => walk.jump((*lat, *lon), *z),
         Rec::Settle(z, steps) => walk.settle_measure(*z, *steps),
         Rec::Drain(b) => walk.drain(*b),
-        Rec::NetDown => walk.net_down(),
+        Rec::NetDown(n) => walk.net_down(*n),
         Rec::NetUp => walk.net_up(),
         Rec::Fault(kind, bytes) => walk.source_fault(kind, *bytes)?,
         Rec::Recover => walk.recover(),
@@ -511,10 +689,10 @@ fn apply_rec(walk: &mut Walk, rec: &Rec) -> Result<(), String> {
 }
 
 /// The proof the player is the same walk (deliverable 3): the same
-/// inputs at the same tape times (within `tol_ms`; 0 for two plays of
-/// one file, whose tapes carry the scheduled times), the same rests —
-/// label, view, filled, the picture's pixels — and the same rule
-/// results. Err names the first difference.
+/// inputs applied at the same times (within `tol_ms`) and scheduled at the
+/// same times, the same presented frames, the same rests — label, view,
+/// filled, the picture's pixels — and the same rule results. Err names
+/// the first difference.
 pub fn equivalent(
     a: &Walk,
     va: &[Verdict],
@@ -534,6 +712,10 @@ pub fn equivalent(
                 "input {i} ({la}): at {ta} ms against {tb} ms, over the {tol_ms} ms tolerance"
             ));
         }
+    }
+    same_frames(a, b)?;
+    if a.tape_due != b.tape_due {
+        return Err("the inputs' scheduled times differ".to_string());
     }
     if a.checks.len() != b.checks.len() {
         return Err(format!(
@@ -565,14 +747,38 @@ pub fn equivalent(
             ));
         }
         if super::load_walk::hash_of(&ca.crop) != super::load_walk::hash_of(&cb.crop) {
-            return Err(format!("rest {}: the pictures differ", ca.label));
+            let (w, _) = a.app.view.size();
+            let w = w.max(1) as usize;
+            let differ: Vec<usize> = ca
+                .crop
+                .chunks_exact(4)
+                .zip(cb.crop.chunks_exact(4))
+                .enumerate()
+                .filter(|(_, (x, y))| x != y)
+                .map(|(i, _)| i)
+                .collect();
+            let (x0, x1) = differ
+                .iter()
+                .fold((usize::MAX, 0), |(l, h), i| (l.min(i % w), h.max(i % w)));
+            let (y0, y1) = (
+                differ.first().map_or(0, |i| i / w),
+                differ.last().map_or(0, |i| i / w),
+            );
+            return Err(format!(
+                "rest {}: the pictures differ in {} pixels, x {x0}..{x1}, y {y0}..{y1}",
+                ca.label,
+                differ.len()
+            ));
         }
     }
     if va.len() != vb.len() {
         return Err(format!("{} rules against {}", va.len(), vb.len()));
     }
     for (x, y) in va.iter().zip(vb) {
-        if x.rule != y.rule || x.pass != y.pass {
+        // A rule over measured time says how this host drew, not what the
+        // way did: it cannot decide whether two plays are the same.
+        let measured = MEASURED_RULES.contains(&x.rule);
+        if x.rule != y.rule || (x.pass != y.pass && !measured) {
             return Err(format!(
                 "rule {} {} against {} {}",
                 x.rule,
@@ -583,6 +789,56 @@ pub fn equivalent(
         }
     }
     Ok(())
+}
+
+/// The rules judged on wall-clock step and draw times.
+const MEASURED_RULES: [&str; 2] = ["input_never_waits", "settle_draw_in_bound"];
+
+/// The presented frames of two walks, one by one: how many, the view
+/// each shows, and what each drew (tiles, memo rides, whole curved draws).
+fn same_frames(a: &Walk, b: &Walk) -> Result<(), String> {
+    let shown = |w: &'_ Walk| -> Vec<_> {
+        w.frames
+            .iter()
+            .filter(|f| f.drew)
+            .map(|f| {
+                let (centre, zoom) = f.drawn_view.unwrap_or((f.centre, f.zoom_milli));
+                (centre.x, centre.y, zoom, f.tiles, f.memo, f.whole)
+            })
+            .collect()
+    };
+    let (fa, fb) = (shown(a), shown(b));
+    if fa.len() != fb.len() {
+        return Err(format!(
+            "{} presented frames against {}",
+            fa.len(),
+            fb.len()
+        ));
+    }
+    for (n, (x, y)) in fa.iter().zip(&fb).enumerate() {
+        if x != y {
+            return Err(format!("frame {n}: {x:?} against {y:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// A way's verdicts: the load walk's rules, and `input_on_time`, which
+/// names a record the player applied later than the step grid explains.
+pub fn way_rules(played: &Played) -> Vec<Verdict> {
+    let mut out = rules(&played.walk);
+    let late = late_inputs(played);
+    out.push(Verdict {
+        session: played.walk.name.clone(),
+        rule: "input_on_time",
+        pass: late.is_empty(),
+        value: format!("{} late inputs", late.len()),
+        limit: format!("0 over {INPUT_LATE_MS} ms"),
+        note: late.into_iter().take(3).collect::<Vec<_>>().join("; "),
+        image: String::new(),
+        zoom: String::new(),
+    });
+    out
 }
 
 /// The committed ways' directory.
@@ -602,18 +858,10 @@ pub fn play_committed(name: &str) -> Walk {
         .walk
 }
 
-/// Write a played way's outputs under `out`: `frames.tsv` (one line a
-/// presented frame: when, the view it shows, its draw time, what it
-/// drew — tiles, memo rides, whole curved draws), `inputs.tsv` (each
-/// input and the presented frame that first reflected it), the rest
-/// pictures and per-frame trace as the load walk writes them, and the
-/// verdict rows.
-pub fn write_play(played: &Played, verdicts: &[Verdict], out: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(out)?;
-    let walk = &played.walk;
-    let mut rows = String::new();
-    write_out(walk, verdicts, Some(out), &mut rows);
-    std::fs::write(out.join(format!("rows-ux-{}.tsv", walk.name)), rows)?;
+/// `frames.tsv` of a walk: one line a presented frame, and each presented
+/// frame's index into [`Walk::frames`] with its time. `draw_ms` is the one
+/// measured column; every other column is the way's own.
+pub fn frames_tsv(walk: &Walk) -> (String, Vec<(usize, u64)>) {
     let strip_files = walk.strip.as_ref().map_or(0, |s| s.files);
     let mut frames = String::from(
         "frame\tt_ms\tcentre_x\tcentre_y\tzoom_milli\tdraw_ms\ttiles\tmemo\twhole\tmissing\timage\n",
@@ -643,15 +891,76 @@ pub fn write_play(played: &Played, verdicts: &[Verdict], out: &Path) -> std::io:
             f.missing
         ));
     }
+    (frames, presented)
+}
+
+/// `frames.tsv` without its one measured column, `draw_ms`: what two plays
+/// of one way must agree on byte for byte.
+pub fn frames_identity(tsv: &str) -> String {
+    let mut out = String::with_capacity(tsv.len());
+    for line in tsv.lines() {
+        let cells: Vec<&str> = line.split('\t').collect();
+        for (i, cell) in cells.iter().enumerate() {
+            if i == 5 {
+                continue;
+            }
+            if i > 0 {
+                out.push('\t');
+            }
+            out.push_str(cell);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// A committed way played under `session`'s name with `inject`.
+pub fn play_injected(name: &str, session: &str, inject: Inject) -> Walk {
+    let path = ways_dir().join(format!("{name}.uxt"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the way {}: {e}", path.display()));
+    let way = parse_way(session, &text).unwrap_or_else(|e| panic!("the way {name}: {e}"));
+    play_with(&way, None, None, inject)
+        .unwrap_or_else(|e| panic!("the way {name}: {e}"))
+        .walk
+}
+
+/// Write a played way's outputs under `out`: `frames.tsv` (one line a
+/// presented frame: when, the view it shows, its draw time, what it
+/// drew — tiles, memo rides, whole curved draws), `inputs.tsv` (each
+/// input and the presented frame that first reflected it), the rest
+/// pictures and per-frame trace as the load walk writes them, and the
+/// verdict rows.
+pub fn write_play(played: &Played, verdicts: &[Verdict], out: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(out)?;
+    let walk = &played.walk;
+    let mut rows = String::new();
+    write_out(walk, verdicts, Some(out), &mut rows);
+    std::fs::write(out.join(format!("rows-ux-{}.tsv", walk.name)), rows)?;
+    let (frames, presented) = frames_tsv(walk);
     std::fs::write(out.join("frames.tsv"), frames)?;
-    let mut inputs = String::from("t_ms\trecord\tframe\tframe_t_ms\n");
-    for (t, line, at) in &played.inputs {
-        let first = presented.iter().position(|(i, _)| *i >= *at);
+    let mut inputs = String::from("t_ms\tapplied_ms\trecord\tframe\tframe_t_ms\n");
+    for (((t, line, at), applied), effect) in played
+        .inputs
+        .iter()
+        .zip(&played.applied)
+        .zip(&played.effects)
+    {
+        // The first presented frame that shows another view than the one
+        // before the input; none for an input that moved nothing.
+        let first = effect.as_ref().and_then(|before| {
+            presented.iter().position(|(i, _)| {
+                let f = &walk.frames[*i];
+                *i >= *at
+                    && f.drawn_view
+                        .is_some_and(|(c, z)| (c, z, f.drawn_size) != *before)
+            })
+        });
         let (frame, frame_t) = match first {
             Some(n) => (format!("{n}"), format!("{}", presented[n].1)),
             None => (String::new(), String::new()),
         };
-        inputs.push_str(&format!("{t}\t{line}\t{frame}\t{frame_t}\n"));
+        inputs.push_str(&format!("{t}\t{applied}\t{line}\t{frame}\t{frame_t}\n"));
     }
     std::fs::write(out.join("inputs.tsv"), inputs)?;
     if let Some(strip) = &walk.strip {
@@ -698,8 +1007,9 @@ fn the_ux_walk_plays_a_way() {
         .unwrap_or_else(|| PathBuf::from("target/ux-walk"));
     let played =
         play(&way, store.as_deref(), Some(&out.join("frames"))).unwrap_or_else(|e| panic!("{e}"));
-    let verdicts = rules(&played.walk);
+    let verdicts = way_rules(&played);
     write_play(&played, &verdicts, &out).expect("the outputs");
+    eprintln!("ux-walk-complete {name}");
     let mut failed = Vec::new();
     for v in &verdicts {
         eprintln!(
@@ -738,38 +1048,57 @@ fn dump_a_way() {
         .split_once(':')
         .expect("LOQUAX_UX_WALK_DUMP is <set>:<file>");
     let (walk, _) = run_set(set).pop().expect("one session");
-    std::fs::write(file, walk.way()).expect("the way file");
+    let text = walk.way().unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(file, text).expect("the way file");
     eprintln!("ux-walk dumped {set} to {file}");
 }
 
-/// The equivalence run: `LOQUAX_UX_WALK_MATCH=<set>:<file>` plays the
-/// way and runs the session set, and both must be the same walk
-/// ([`equivalent`]; 400 ms of input-time tolerance, since a session's
-/// own tape carries the step grid's jitter).
+/// What the recorder wrote plays as the way it recorded (order 2028):
+/// the second side comes from the tape through [`Walk::way`] and the
+/// parser, so this cannot compare a file with itself. A recording that
+/// lost an input fails.
 #[test]
-fn a_played_way_matches_its_session() {
-    let Some(spec) = std::env::var_os("LOQUAX_UX_WALK_MATCH") else {
-        eprintln!("ux-walk match: set LOQUAX_UX_WALK_MATCH=<set>:<file> to prove a way");
-        return;
-    };
-    let spec = spec.to_string_lossy().into_owned();
-    let (set, file) = spec
-        .split_once(':')
-        .expect("LOQUAX_UX_WALK_MATCH is <set>:<file>");
-    let text = std::fs::read_to_string(file).expect("the way file");
-    let way = parse_way(set, &text).unwrap_or_else(|e| panic!("{e}"));
-    let played = play(&way, None, None).unwrap_or_else(|e| panic!("{e}"));
-    let vp = rules(&played.walk);
-    let (coded, vc) = run_set(set).pop().expect("one session");
-    if let Err(what) = equivalent(&coded, &vc, &played.walk, &vp, 400) {
-        panic!("the played way is not the session: {what}");
+fn a_played_way_matches_its_recording() {
+    for name in ["patchwork", "settle-ladder"] {
+        let path = ways_dir().join(format!("{name}.uxt"));
+        let text = std::fs::read_to_string(&path).expect("the committed way");
+        let way = parse_way(name, &text).unwrap_or_else(|e| panic!("{e}"));
+        let first = play(&way, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let v1 = rules(&first.walk);
+        let recorded = first.walk.way().unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(recorded, text, "{name}: the recording is the file itself");
+        let again = parse_way(name, &recorded).unwrap_or_else(|e| panic!("{e}"));
+        let second = play(&again, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let v2 = rules(&second.walk);
+        if let Err(what) = equivalent(&first.walk, &v1, &second.walk, &v2, 0) {
+            panic!("{name}: the recording is not the way: {what}");
+        }
+        let mut lines: Vec<&str> = recorded.lines().collect();
+        let input = lines
+            .iter()
+            .rposition(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+            .expect("an input");
+        lines.remove(input);
+        let lost = parse_way(name, &(lines.join("\n") + "\n")).expect("parses");
+        let third = play(&lost, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let v3 = rules(&third.walk);
+        equivalent(&first.walk, &v1, &third.walk, &v3, 0)
+            .expect_err("a recording that lost an input must fail");
     }
-    eprintln!(
-        "ux-walk match {set}: {} inputs, {} rests, {} rules are the same walk",
-        coded.tape.len(),
-        coded.checks.len(),
-        vc.len()
-    );
+}
+
+/// A walk whose ground the format cannot say dumps no way.
+#[test]
+fn a_walk_a_way_cannot_say_is_refused() {
+    let capped = Walk::with_cache("capped", 0, 0, 12, Inject::None, 1 << 20, 0);
+    assert!(capped.way().expect_err("a cache cap").contains("cache cap"));
+    let mut unnamed = Walk::new("unnamed", 0, 0, 12, Inject::None);
+    assert!(unnamed.way().is_ok(), "the control dumps");
+    unnamed.head.store.clear();
+    assert!(unnamed
+        .way()
+        .expect_err("no store")
+        .contains("no named store"));
 }
 
 /// A small way over loading ground: enough for the player's own
@@ -922,4 +1251,477 @@ fn a_way_played_twice_matches_and_a_shifted_time_does_not() {
         what.contains("ms"),
         "the failure does not name the time: {what}"
     );
+}
+
+/// Order 2028, condition 1: the same way played twice writes the same
+/// `frames.tsv` file, byte for byte, but for the measured `draw_ms`.
+#[test]
+fn a_way_played_twice_writes_the_same_frames() {
+    let way = parse_way("tiny", TINY_WAY).expect("parses");
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut files = Vec::new();
+    for side in ["a", "b"] {
+        let played = play(&way, None, None).expect("plays");
+        let verdicts = rules(&played.walk);
+        let out = dir.path().join(side);
+        write_play(&played, &verdicts, &out).expect("the outputs");
+        files.push(std::fs::read_to_string(out.join("frames.tsv")).expect("frames.tsv"));
+    }
+    let (ia, ib) = (frames_identity(&files[0]), frames_identity(&files[1]));
+    assert!(ia.lines().count() > 1, "the way presented no frame");
+    if ia != ib {
+        let at = ia.lines().zip(ib.lines()).position(|(x, y)| x != y);
+        panic!(
+            "two plays differ at line {at:?} ({} against {} lines):\n{:?}\n{:?}",
+            ia.lines().count(),
+            ib.lines().count(),
+            at.and_then(|n| ia.lines().nth(n)),
+            at.and_then(|n| ib.lines().nth(n)),
+        );
+    }
+}
+
+/// The committed ways land every input on time.
+#[test]
+fn the_committed_ways_land_their_inputs_on_time() {
+    for name in ["patchwork", "settle-ladder"] {
+        let text = std::fs::read_to_string(ways_dir().join(format!("{name}.uxt"))).expect("way");
+        let played = play(&parse_way(name, &text).expect("parses"), None, None).expect("plays");
+        assert_eq!(late_inputs(&played), Vec::<String>::new(), "{name}");
+    }
+}
+
+/// The committed ways are as repeatable as the small one.
+#[test]
+fn a_committed_way_played_twice_writes_the_same_frames() {
+    for name in ["patchwork", "settle-ladder"] {
+        let a = play_committed(name);
+        let b = play_committed(name);
+        let (fa, _) = frames_tsv(&a);
+        let (fb, _) = frames_tsv(&b);
+        assert!(fa.lines().count() > 1, "{name} presented no frame");
+        assert_eq!(frames_identity(&fa), frames_identity(&fb), "{name}");
+    }
+}
+
+/// Order 2028, condition 2: a drag whose moves arrive as one, with the
+/// same rests and the same tape, is not the same walk. The patchwork's
+/// drag draws on its moves; a small drag inside the frame's margin would
+/// present the same frames either way.
+#[test]
+fn a_coalesced_drag_is_not_the_same_walk() {
+    let text = std::fs::read_to_string(ways_dir().join("patchwork.uxt")).expect("the way");
+    let way = parse_way("patchwork", &text).expect("parses");
+    let a = play(&way, None, None).expect("plays");
+    let va = rules(&a.walk);
+    let coalesced: String = text
+        .lines()
+        .filter(|l| {
+            let mut w = l.split_whitespace();
+            let t = w.next().and_then(|t| t.parse::<u64>().ok());
+            !(w.next() == Some("move") && t.is_some_and(|t| (1622..=1947).contains(&t)))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let way = parse_way("patchwork", &coalesced).expect("parses");
+    assert!(
+        way.records.len() < text.lines().count() - 20,
+        "moves removed"
+    );
+    let mut b = play(&way, None, None).expect("plays");
+    let vb = rules(&b.walk);
+    b.walk.tape = a.walk.tape.clone();
+    let what = equivalent(&a.walk, &va, &b.walk, &vb, 0)
+        .expect_err("a coalesced drag must fail the equivalence");
+    assert!(what.contains("frame"), "not named as a frame: {what}");
+}
+
+/// Order 2028, condition 3: a record that lands late is named, with
+/// when it was due and when it was applied.
+#[test]
+fn a_record_that_lands_late_is_named() {
+    let text = "uxt 1\nwindow 480x360\nview 52.4715 13.3 z13000\nstore fresh\nsource local\n\n\
+                100 rest first 1500 free\n101 press 240 180\n102 release\n";
+    let played = play(&parse_way("late", text).expect("parses"), None, None).expect("plays");
+    let late = late_inputs(&played);
+    assert!(
+        late.iter()
+            .any(|l| l.starts_with("press") && l.ends_with("due 101 ms")),
+        "the late press is not named: {late:?}"
+    );
+}
+
+/// The player's wait: no input is applied before its time, and on a way
+/// with room between its records each lands within the step grid.
+#[test]
+fn an_input_is_applied_at_its_time() {
+    let way = parse_way("tiny", TINY_WAY).expect("parses");
+    let played = play(&way, None, None).expect("plays");
+    assert_eq!(played.applied.len(), way.records.len());
+    let walked = played.walk.frames.len();
+    assert!(walked > 40, "the wait loop stepped only {walked} frames");
+    for ((t, line, _), at) in played.inputs.iter().zip(&played.applied) {
+        assert!(at >= t, "{line} applied at {at} ms, before its {t} ms");
+    }
+    assert_eq!(late_inputs(&played), Vec::<String>::new());
+}
+
+const HEAD_480: &str =
+    "uxt 1\nwindow 480x360\nview 52.4715 13.3 z13000\nstore fresh\nsource local\n\n";
+
+#[test]
+fn audit_way_key_and_store_names_are_refused_with_their_line() {
+    let good = "uxt 1\nwindow 480x360\nview 52.4715 13.3 z13000\nstore fresh\nsource local\n\n100 release\n";
+    parse_way("good", good).expect("the control parses");
+    let key = good.replace("100 release", "100 key nosuch");
+    assert_eq!(parse_way("key", &key).expect_err("unknown key").line, 7);
+    let store = good.replace("store fresh", "store nosuch");
+    assert_eq!(
+        parse_way("store", &store).expect_err("unknown store").line,
+        4
+    );
+}
+
+#[test]
+fn audit_way_non_finite_and_zero_values_are_refused() {
+    let good = "uxt 1\nwindow 480x360\nview 52.4715 13.3 z13000\nstore fresh\nsource local\n\n100 press 5 5\n";
+    parse_way("good", good).expect("the control parses");
+    let cases = [
+        (good.replace("window 480x360", "window 0x360"), 2),
+        (good.replace("view 52.4715", "view NaN"), 3),
+        (good.replace("13.3 z13000", "inf z13000"), 3),
+        (good.replace("100 press 5 5", "100 press NaN 5"), 7),
+        (good.replace("store fresh", "scale NaN\nstore fresh"), 4),
+    ];
+    for (text, line) in cases {
+        let e = parse_way("bad", &text).expect_err("a hostile value must be refused");
+        assert_eq!(e.line, line, "{text}");
+    }
+}
+
+#[test]
+fn audit_way_throttle_overflow_is_refused() {
+    let text = "uxt 1\nwindow 480x360\nview 52.4715 13.3 z13000\nstore fresh\nsource throttle 18446744073709552 0\n";
+    let e = parse_way("overflow", text).expect_err("an overflowing rate must be refused");
+    assert_eq!(e.line, 5);
+}
+
+#[test]
+fn audit_way_version_line_refuses_extra_words() {
+    let text = "uxt 1 junk\nwindow 480x360\nview 52.4715 13.3 z13000\nstore fresh\nsource local\n";
+    let e = parse_way("version", text).expect_err("extra words must be refused");
+    assert_eq!(e.line, 1);
+}
+
+#[test]
+fn audit_way_refuses_late_errors_at_parse() {
+    for (text, line) in [
+        (format!("{HEAD_480}5 key nosuch\n"), 7),
+        (HEAD_480.replace("store fresh", "store nosuch"), 4),
+        (HEAD_480.replace("uxt 1", "uxt 1 more"), 1),
+        (format!("{HEAD_480}5 rest ../evil\n"), 7),
+        (format!("{HEAD_480}5 rest a/b 100 free\n"), 7),
+    ] {
+        let e = parse_way("bad", &text).expect_err("refused at parse");
+        assert_eq!(e.line, line, "{text}");
+    }
+}
+
+/// Every number of the format is bounded, each refused on its own line.
+#[test]
+fn audit_way_refuses_every_hostile_number() {
+    parse_way("control", &format!("{HEAD_480}5 rest a 100\n")).expect("the control parses");
+    for rec in [
+        "18446744073709551615 release",
+        "5 rest a 18446744073709551615 free",
+        "5 drain 18446744073709551615",
+        "5 source fault stall 18446744073709551615",
+        "5 settle 10 4294967295",
+        "5 settle 200 4",
+        "5 jump 91 13 10",
+        "5 jump 52 181 10",
+        "5 jump 52 13 200",
+        "5 jump NaN 13 10",
+        "5 move inf 1",
+        "5 wheel 2147483647 1 1",
+        "5 resize 0x0",
+        "5 resize 70000x70000",
+    ] {
+        let e = parse_way("bad", &format!("{HEAD_480}{rec}\n"))
+            .expect_err(&format!("{rec} must be refused"));
+        assert_eq!(e.line, 7, "{rec}");
+    }
+    for (from, to, line) in [
+        ("window 480x360", "window 70000x70000", 2),
+        ("z13000", "z4000000000", 3),
+        ("view 52.4715", "view 91", 3),
+        ("source local", "source throttle 18446744073709552 0", 5),
+        ("source local", "source throttle 10 18446744073709551615", 5),
+        ("store fresh", "store patchwork-100000", 4),
+        ("store fresh", "scale 0\nstore fresh", 4),
+        ("store fresh", "scale inf\nstore fresh", 4),
+    ] {
+        let e = parse_way("bad", &HEAD_480.replace(from, to))
+            .expect_err(&format!("{to} must be refused"));
+        assert_eq!(e.line, line, "{to}");
+    }
+}
+
+/// `rest <label> <bound_ms>`, as order 1989 specified it, holds the rest
+/// to the bound.
+#[test]
+fn a_rest_takes_a_bound_alone() {
+    let way = parse_way("rest", &format!("{HEAD_480}5 rest a 700\n")).expect("parses");
+    assert_eq!(
+        way.records[0].1,
+        Rec::Rest {
+            label: "a".into(),
+            bound_ms: Some(700),
+            expects: true
+        }
+    );
+}
+
+#[test]
+fn audit_way_with_a_resize_between_rests_writes_its_outputs() {
+    let text = "uxt 1\nwindow 480x360\nview 52.4715 13.3 z13000\nstore fresh\nsource local\n\n0 rest a 1500 free\n1 resize 400x300\n2 rest b 1500 free\n";
+    let way = parse_way("resize", text).expect("parses");
+    let played = play(&way, None, None).expect("plays");
+    let verdicts = rules(&played.walk);
+    let out = tempfile::tempdir().expect("out");
+    write_play(&played, &verdicts, out.path()).expect("the outputs");
+    assert!(out.path().join("frames.tsv").exists());
+}
+
+/// The committed way with a rest, a resize and a rest writes every output.
+#[test]
+fn audit_a_resize_between_rests_writes_its_outputs() {
+    let text = std::fs::read_to_string(ways_dir().join("resize-rests.uxt")).expect("the way");
+    let played = play(
+        &parse_way("resize-rests", &text).expect("parses"),
+        None,
+        None,
+    )
+    .expect("plays");
+    let verdicts = rules(&played.walk);
+    let out = tempfile::tempdir().expect("out");
+    write_play(&played, &verdicts, out.path()).expect("the outputs");
+    let pictures = std::fs::read_dir(out.path().join("full"))
+        .expect("full")
+        .count();
+    assert!(pictures >= 2, "{pictures} files under full/");
+    for file in ["frames.tsv", "inputs.tsv", "rows-ux-resize-rests.tsv"] {
+        assert!(out.path().join(file).exists(), "{file}");
+    }
+}
+
+#[test]
+fn audit_a_played_store_is_left_untouched() {
+    let store = tempfile::tempdir().expect("store");
+    let way = parse_way("tiny", TINY_WAY).expect("parses");
+    let played = play(&way, Some(store.path()), None).expect("plays");
+    drop(played);
+    let left: Vec<_> = std::fs::read_dir(store.path())
+        .expect("the store")
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the play wrote into the given store: {left:?}"
+    );
+}
+
+/// A store with regions in it, autoload on: names, sizes and modification
+/// times are the same after the play, and the play did see the regions.
+#[test]
+fn audit_play_leaves_the_store_untouched() {
+    let seed = play(&parse_way("tiny", TINY_WAY).expect("parses"), None, None).expect("plays");
+    let store = tempfile::tempdir().expect("store");
+    let from = seed.walk.maps.dir().expect("the maps").to_path_buf();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for entry in std::fs::read_dir(&from).expect("maps").flatten() {
+        let to = store.path().join(entry.file_name());
+        std::fs::copy(entry.path(), &to).expect("copy");
+        std::fs::File::options()
+            .write(true)
+            .open(&to)
+            .expect("open")
+            .set_modified(old)
+            .expect("mtime");
+    }
+    let listing = || -> Vec<(std::ffi::OsString, u64, std::time::SystemTime)> {
+        let mut v: Vec<_> = std::fs::read_dir(store.path())
+            .expect("the store")
+            .flatten()
+            .map(|e| {
+                let m = e.metadata().expect("metadata");
+                (e.file_name(), m.len(), m.modified().expect("mtime"))
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let before = listing();
+    assert!(!before.is_empty(), "the seed left no region");
+    let way = parse_way("tiny", TINY_WAY).expect("parses");
+    let played = play(&way, Some(store.path()), None).expect("plays");
+    assert!(
+        played.walk.checks.iter().any(|c| c.filled),
+        "the play did not stand on the store"
+    );
+    drop(played);
+    assert_eq!(before, listing(), "the play changed the store");
+}
+
+#[test]
+fn audit_the_tape_does_not_hide_a_late_input() {
+    let text = "uxt 1\nwindow 480x360\nview 52.4715 13.3 z13000\nstore fresh\nsource local\n\n0 rest a 1500 free\n1 release\n";
+    let way = parse_way("late", text).expect("parses");
+    let played = play(&way, None, None).expect("plays");
+    let rested = played.walk.checks[0].t;
+    let taped = played.walk.tape[1].0;
+    assert!(
+        taped >= rested,
+        "the release was applied after the rest at {rested} ms but taped at {taped} ms"
+    );
+}
+
+#[test]
+fn audit_a_dump_keeps_its_start_window() {
+    let text = format!("{HEAD_480}10 resize 400x300\n20 rest a 300 free\n");
+    let played = play(&parse_way("dump", &text).expect("parses"), None, None).expect("plays");
+    assert_eq!(played.walk.head.size, (480, 360));
+}
+
+#[test]
+fn audit_a_played_drain_is_taped() {
+    let text = format!("{HEAD_480}10 drain 500\n");
+    let played = play(&parse_way("drain", &text).expect("parses"), None, None).expect("plays");
+    let lines: Vec<&str> = played.walk.tape.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(lines, ["drain 500"]);
+}
+
+#[test]
+fn audit_a_scaled_window_is_in_pixels() {
+    let text = HEAD_480.replace("store fresh", "scale 2\nstore fresh") + "10 rest a 300 free\n";
+    let played = play(&parse_way("scaled", &text).expect("parses"), None, None).expect("plays");
+    assert_eq!(played.walk.checks[0].crop.len(), 480 * 360 * 4);
+}
+
+/// The rest after a wheel is the rest's: its steps are not wheel steps,
+/// however long after the wheel's timer it comes.
+#[test]
+fn the_rest_after_a_wheel_is_not_booked_as_wheel_steps() {
+    let text = format!("{HEAD_480}100 wheel 1000 240 180\n116 rest a 900 free\n");
+    let played = play(&parse_way("wheel", &text).expect("parses"), None, None).expect("plays");
+    assert!(
+        played.walk.wheel_steps <= 2,
+        "{} steps booked to a wheel the rest followed at once",
+        played.walk.wheel_steps
+    );
+}
+
+/// Writing the strip is not a step's time: an image that costs 1.5 s,
+/// far above any draw of this small pane in any build, stays out of the
+/// moving steps' gap.
+#[test]
+fn audit_the_strip_is_not_charged_to_the_step() {
+    const IMAGE_MS: u64 = 1_500;
+    let text = std::fs::read_to_string(ways_dir().join("patchwork.uxt")).expect("the way");
+    let mut way = parse_way("patchwork", &text).expect("parses");
+    way.head.size = (480, 360);
+    let dir = tempfile::tempdir().expect("strip");
+    let mut walk = walk_for_way(&way.name, &way.head, None, Inject::None).expect("the walk");
+    let mut strip = Strip::new(dir.path().to_path_buf());
+    strip.slow_ms = IMAGE_MS;
+    walk.strip = Some(strip);
+    walk.press(240.0, 180.0);
+    for k in 1..4 {
+        walk.pointer_move(240.0 - 60.0 * k as f32, 180.0);
+        walk.step();
+    }
+    walk.release();
+    assert!(
+        walk.strip.as_ref().is_some_and(|s| s.files > 0),
+        "no strip image"
+    );
+    assert!(
+        walk.drag_gap_max < IMAGE_MS,
+        "the strip's cost reached the drag gap: {} ms",
+        walk.drag_gap_max
+    );
+}
+
+/// `inputs.tsv` names the first frame showing the input, and nothing for
+/// an input with no visible effect.
+#[test]
+fn the_frame_column_names_the_first_frame_with_the_effect() {
+    let text = format!(
+        "{HEAD_480}0 rest a 1500 free\n1700 net down\n1800 press 240 180\n1816 move 100 180\n1832 move 20 180\n1900 release\n1950 rest b 300 free\n"
+    );
+    let played = play(&parse_way("column", &text).expect("parses"), None, None).expect("plays");
+    let verdicts = rules(&played.walk);
+    let out = tempfile::tempdir().expect("out");
+    write_play(&played, &verdicts, out.path()).expect("the outputs");
+    let inputs = std::fs::read_to_string(out.path().join("inputs.tsv")).expect("inputs");
+    let frames = std::fs::read_to_string(out.path().join("frames.tsv")).expect("frames");
+    let cell = |rec: &str| -> String {
+        let row = inputs
+            .lines()
+            .find(|l| l.split('\t').nth(2) == Some(rec))
+            .unwrap_or_else(|| panic!("no row {rec}"));
+        row.split('\t').nth(3).unwrap_or_default().to_string()
+    };
+    assert_eq!(cell("net down"), "", "a net down shows nothing");
+    assert_eq!(cell("press 240 180"), "", "a press moves nothing");
+    let n = cell("move 100 180");
+    let frame = frames
+        .lines()
+        .find(|l| l.split('\t').next() == Some(n.as_str()))
+        .unwrap_or_else(|| panic!("the move names frame {n:?}"));
+    let start = frames.lines().nth(1).expect("a first frame");
+    assert_ne!(
+        frame.split('\t').nth(2),
+        start.split('\t').nth(2),
+        "the named frame does not show the move"
+    );
+}
+
+/// A held drag books no curved draws, as before the way's `release`
+/// record: the load walk's `input_rides_the_memo` judges the same frames.
+#[test]
+fn a_held_drag_books_no_curved_draws() {
+    let text = std::fs::read_to_string(ways_dir().join("patchwork.uxt")).expect("the way");
+    let way = parse_way("held", &text).expect("parses");
+    let mut walk = walk_for_way(&way.name, &way.head, None, Inject::None).expect("the walk");
+    walk.run(4);
+    walk.drag_held(-10.0, 0.0, 6, 4);
+    walk.release();
+    assert_eq!(walk.drag_curved_drawn, 0);
+}
+
+/// A measured rule cannot decide the equivalence, and any other rule can.
+#[test]
+fn a_measured_rule_does_not_decide_the_equivalence() {
+    let way = parse_way("tiny", TINY_WAY).expect("parses");
+    let a = play(&way, None, None).expect("plays");
+    let b = play(&way, None, None).expect("plays");
+    let va = rules(&a.walk);
+    let mut vb = rules(&b.walk);
+    // A session without a settle measurement has no settle verdict.
+    let mut flipped = 0;
+    for v in vb.iter_mut().filter(|v| MEASURED_RULES.contains(&v.rule)) {
+        v.pass = !v.pass;
+        flipped += 1;
+    }
+    assert!(flipped > 0, "no measured rule to flip");
+    equivalent(&a.walk, &va, &b.walk, &vb, 0).expect("a slow host is the same walk");
+    let v = vb
+        .iter_mut()
+        .find(|v| v.rule == "no_spin")
+        .expect("the rule");
+    v.pass = !v.pass;
+    let what = equivalent(&a.walk, &va, &b.walk, &vb, 0).expect_err("a judged rule differs");
+    assert!(what.contains("no_spin"), "{what}");
 }

@@ -179,9 +179,6 @@ struct Ground {
     /// The pane, [`WALK_SIZE`] but for the patchwork session (order
     /// 1943), whose desktop pane puts zoom 10 in the blend window.
     size: (u32, u32),
-    /// A maps directory to use in place of the walk's own temporary one
-    /// (stage 0a): a lived-in store a way plays over.
-    maps: Option<PathBuf>,
 }
 
 /// A desert place of the height sessions (1868): its name and the
@@ -245,6 +242,8 @@ impl Desert {
 
 /// One frame interval of the trace.
 pub struct FrameRec {
+    /// The pane size of the view a drawn frame shows.
+    pub drawn_size: (u32, u32),
     pub t: u64,
     pub centre: World,
     pub zoom_milli: u32,
@@ -308,6 +307,8 @@ pub enum Ev {
 
 /// A scripted pause's record: the view, its coverage, its picture.
 pub struct Check {
+    /// The picture's size: the pane's when the rest was taken.
+    pub size: (u32, u32),
     pub label: String,
     pub t: u64,
     pub centre: World,
@@ -422,6 +423,9 @@ pub struct Strip {
     pub files: u64,
     pub bytes: u64,
     pub capped: bool,
+    /// A control's extra cost per image, milliseconds: writing the strip
+    /// must not count as a step's time.
+    pub slow_ms: u64,
 }
 
 impl Strip {
@@ -432,6 +436,7 @@ impl Strip {
             files: 0,
             bytes: 0,
             capped: false,
+            slow_ms: 0,
         }
     }
 }
@@ -439,10 +444,10 @@ impl Strip {
 /// A strip frame's largest width, pixels: a 1800 px pane lands at 257.
 pub const STRIP_WIDTH: u32 = 280;
 /// The strip stops writing past this many bytes a way. Measured on the
-/// patchwork way (1800x1320 pane, 41 presented frames in 13 s): 93 kB,
-/// about 0.8 MB a minute of session, so the cap holds over an hour; a
-/// motion-heavy way at 60 presented frames a second costs about 8 MB a
-/// minute and still fits a release's long sessions.
+/// patchwork way (1800x1320 pane, 7.6 s of session): 92,884 bytes, 0.73 MB
+/// a minute. Extrapolated, not measured: at that rate the cap holds over
+/// an hour, and a motion-heavy way at 60 presented frames a second would
+/// cost about 8 MB a minute.
 pub const STRIP_CAP_BYTES: u64 = 64 << 20;
 
 /// `rgba` of `w` x `h` averaged down to at most [`STRIP_WIDTH`] across.
@@ -549,9 +554,12 @@ pub struct Walk {
     /// Whole curved frames drawn while a finger dragged: a moving frame
     /// rides the memo instead (order 1943).
     pub drag_curved_drawn: u64,
-    /// The way's tape (stage 0a): every input applied, with its time on
-    /// the walk's clock. [`Walk::way`] writes it out.
+    /// The way's tape (stage 0a): every input with the time it was
+    /// actually applied on the walk's clock (order 2028).
     pub tape: Vec<(u64, String)>,
+    /// Each tape line's scheduled time: the way's own, which
+    /// [`Walk::way`] writes out.
+    pub tape_due: Vec<u64>,
     /// The player's scheduled time for the record it applies now: the
     /// tape keeps the way's own times, not the step grid's jitter, so a
     /// way played twice tapes identically.
@@ -564,6 +572,42 @@ pub struct Walk {
     /// The curved count at the last press: [`Walk::release`] books the
     /// whole curved draws of the drag between them.
     press_curved: u64,
+    /// A played way's virtual clock ([`Walk::go_virtual`]); `None` runs
+    /// on the host's.
+    virt: Option<Virtual>,
+    /// The autoload cache's cap and the old regions installed first:
+    /// the way format says neither, so such a walk dumps no way.
+    cache_cap: u64,
+    prefilled: usize,
+    /// The drag being released was a [`Walk::drag_held`].
+    held_drag: bool,
+}
+
+/// The view a frame shows: centre, zoom and pane size (order 2028).
+pub type ViewKey = (World, u32, (u32, u32));
+
+/// The virtual clock of a played way (order 2028): time advances one
+/// step interval a step and never otherwise, the loader's threads are
+/// waited for before every poll, and a throttled source's bytes are
+/// charged to a modelled link, so the frames do not depend on the host.
+struct Virtual {
+    /// The instant the clock's zero stands for.
+    base: Instant,
+    ms: u64,
+    /// The source's bytes already charged to the link.
+    charged: u64,
+    /// The modelled link is busy until this time: results wait for it.
+    link_free: u64,
+    /// A `source fault stall` holds the source at this many bytes.
+    held_at: Option<u64>,
+}
+
+impl Drop for Walk {
+    fn drop(&mut self) {
+        if let Some(v) = &self.virt {
+            super::walk_clock::clear(v.base);
+        }
+    }
 }
 
 impl Walk {
@@ -595,9 +639,10 @@ impl Walk {
             cache_bytes,
             prefill,
             size: WALK_SIZE,
-            maps: None,
         };
-        Self::over(serve, name, rate, latency_ms, ground, inject)
+        let mut walk = Self::over(serve, name, rate, latency_ms, ground, inject);
+        walk.head.store = "fresh".into();
+        walk
     }
 
     /// A desert session's walk (1868): an archive over `place`'s box, its
@@ -624,7 +669,6 @@ impl Walk {
             cache_bytes: 1 << 30,
             prefill: 0,
             size: WALK_SIZE,
-            maps: None,
         };
         let tag = if rate == 0 { "" } else { "-slow" };
         let name = format!("desert-{}{tag}", place.name);
@@ -666,10 +710,10 @@ impl Walk {
             cache_bytes,
             prefill,
             size,
-            maps,
         } = ground;
+        super::walk_clock::reset();
         let dir = tempfile::tempdir().expect("home");
-        let path = maps.unwrap_or_else(|| dir.path().join("maps"));
+        let path = dir.path().join("maps");
         std::fs::create_dir_all(&path).expect("maps");
         let url = serve.url("w.pmtiles");
         if prefill > 0 {
@@ -739,9 +783,12 @@ impl Walk {
             step_us: Vec::new(),
             shoot_every: None,
             tape: Vec::new(),
+            tape_due: Vec::new(),
             tape_clock: None,
             head: WayHead {
-                store: "fresh".into(),
+                // Named by the builder that knows its ground: a walk
+                // over any other ground dumps no way ([`Walk::way`]).
+                store: String::new(),
                 rate,
                 latency_ms,
                 deg,
@@ -753,11 +800,113 @@ impl Walk {
             },
             strip: None,
             press_curved: 0,
+            virt: None,
+            cache_cap: cache_bytes,
+            prefilled: prefill,
+            held_drag: false,
         }
     }
 
     pub fn now_ms(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        match &self.virt {
+            Some(v) => v.ms,
+            None => u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// The time the window's timers read on this walk's clock.
+    fn instant(&self) -> Instant {
+        match &self.virt {
+            Some(v) => v.base + Duration::from_millis(v.ms),
+            None => Instant::now(),
+        }
+    }
+
+    /// Run on a virtual clock from here (order 2028): the source goes to
+    /// full speed, its rate and latency charged to a modelled link
+    /// instead, so a way's frames are the same on any host.
+    pub fn go_virtual(&mut self) {
+        assert!(
+            self.frames.is_empty() && self.tape.is_empty(),
+            "the clock only turns virtual before the session starts"
+        );
+        self.serve.throttle(0, Duration::ZERO);
+        // The frame budget's ladder picks its rung from measured draw
+        // times: held at the full rung, what a frame draws is the way's.
+        self.app
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hold_rung(Some(0));
+        let base = Instant::now();
+        self.app.origin = base;
+        super::walk_clock::set(base, 0);
+        self.virt = Some(Virtual {
+            base,
+            ms: 0,
+            charged: self.serve.sent(),
+            link_free: 0,
+            held_at: None,
+        });
+    }
+
+    /// On a virtual clock: wait until every load's thread has ended or
+    /// stands at the source's hold, so what the next poll sees does not
+    /// depend on how the host scheduled them.
+    fn await_loader(&self) {
+        let Some(v) = &self.virt else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.loader.threads_settled() && !v.held_at.is_some_and(|at| self.serve.sent() >= at)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the loader's threads never settled"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// On a virtual clock: charge the bytes sent since the last call to
+    /// the modelled link. Whether the loader's results may be taken now.
+    fn link_ready(&mut self, t: u64) -> bool {
+        let (rate, latency) = (self.head.rate, self.head.latency_ms);
+        let sent = self.serve.sent();
+        let Some(v) = &mut self.virt else {
+            return true;
+        };
+        let fresh = sent.saturating_sub(v.charged);
+        v.charged = sent;
+        if fresh > 0 && (rate > 0 || latency > 0) {
+            let wire = match rate {
+                0 => 0,
+                rate => fresh.saturating_mul(1000) / rate,
+            };
+            v.link_free = v.link_free.max(t) + latency + wire;
+        }
+        t >= v.link_free
+    }
+
+    /// The view the next frame is asked for, a glide's end included.
+    pub fn view_key(&self) -> Option<ViewKey> {
+        self.app
+            .order()
+            .map(|o| (o.view.centre, o.view.zoom_milli(), o.view.size()))
+    }
+
+    /// Whether the way format can say this walk's ground.
+    pub fn way_refusal(&self) -> Option<String> {
+        if self.head.store.is_empty() {
+            return Some(format!("{} stands on no named store", self.name));
+        }
+        if self.cache_cap != 1 << 30 || self.prefilled > 0 {
+            return Some(format!(
+                "{} has a cache cap of {} bytes and {} old regions, which a way cannot say",
+                self.name, self.cache_cap, self.prefilled
+            ));
+        }
+        None
     }
 
     /// The walk's clock starts now (stage 0a): a builder that cuts a
@@ -785,6 +934,9 @@ impl Walk {
     /// prefetch batch), the shell's half (the wants to the loader, the
     /// loads polled, a landing seen), and the trace's row.
     pub fn step(&mut self) {
+        if let Some(v) = &self.virt {
+            super::walk_clock::set(v.base, v.ms);
+        }
         let t = self.now_ms();
         let began = Instant::now();
         if self.dragging {
@@ -798,11 +950,11 @@ impl Walk {
             self.maps.changed();
             self.maps.arrived();
         }
-        self.app.tick(Instant::now());
-        if self
-            .last_wheel
-            .is_some_and(|at| at.elapsed() >= Duration::from_millis(super::WHEEL_REST_MS))
-        {
+        let now = self.instant();
+        self.app.tick(now);
+        if self.last_wheel.is_some_and(|at| {
+            now.saturating_duration_since(at) >= Duration::from_millis(super::WHEEL_REST_MS)
+        }) {
             self.last_wheel = None;
             self.app.apply(Message::WheelRest);
         }
@@ -815,6 +967,8 @@ impl Walk {
         let mut idle_phase_draw = false;
         let mut treated_px = 0;
         let (mut tiles, mut memo, mut whole) = (0, 0, 0);
+        let mut strip_frame = None;
+        let mut drawn_size = (0, 0);
         let job = match (self.inject, self.app.next_job()) {
             // The positive control (1812): once a pause filled, a frame is
             // asked for the stripes' next step though nothing loads, as a
@@ -845,12 +999,7 @@ impl Walk {
                 memo = (s1.curved_memo + s1.curved_blit) - (s0.curved_memo + s0.curved_blit);
                 whole = s1.curved_drawn - s0.curved_drawn;
                 if self.strip.is_some() {
-                    // The screen as the window presents this frame over
-                    // the view now: a glide's frame is scaled, so the
-                    // strip takes the presented pixels, not the crop.
-                    let (crop, _) = present(&shown, &self.app);
-                    let (w, h) = self.app.view.size();
-                    self.strip_write(&crop, w, h);
+                    strip_frame = Some(std::sync::Arc::clone(&shown));
                 }
                 // 1812: a frame drawn only for the stripes' next step must
                 // show stripes that move.
@@ -874,11 +1023,15 @@ impl Walk {
                 // between two pauses, at a view whose last drawn frame
                 // had a picture, counts as blank; the rule must fire.
                 if self.inject == Inject::BlankFrame && !self.blanked && !self.checks.is_empty() {
-                    let steady = self.frames.iter().rev().find(|f| f.drew).is_some_and(|f| {
-                        f.centre == self.app.view.centre
-                            && f.zoom_milli == self.app.view.zoom_milli()
-                            && f.blank == Some(false)
-                    });
+                    // The rule compares the views the two frames DREW: a
+                    // glide's frame is drawn at the view it ends on.
+                    let drawn = Some((shown.order.view.centre, shown.order.view.zoom_milli()));
+                    let steady = self
+                        .frames
+                        .iter()
+                        .rev()
+                        .find(|f| f.drew)
+                        .is_some_and(|f| f.drawn_view == drawn && f.blank == Some(false));
                     if steady {
                         is_blank = true;
                         self.blanked = true;
@@ -886,6 +1039,7 @@ impl Walk {
                 }
                 blank = Some(is_blank);
                 drawn_view = Some((shown.order.view.centre, shown.order.view.zoom_milli()));
+                drawn_size = shown.order.view.size();
                 draw_ms = Some(shown.ms);
                 self.app.apply(Message::Painted(shown));
             }
@@ -899,6 +1053,7 @@ impl Walk {
             self.double_ask(t);
         }
         let mut steps = Vec::new();
+        self.await_loader();
         while let Ok(want) = self.rx.try_recv() {
             match want {
                 Want::MapView(mut w) => {
@@ -923,7 +1078,14 @@ impl Walk {
                 _ => {}
             }
         }
-        steps.extend(self.loader.poll(t));
+        self.await_loader();
+        if self.link_ready(t) {
+            steps.extend(self.loader.poll(t));
+            // A load this poll started writes its region and its progress
+            // from its thread: the report below and the next frame's draw
+            // must find it ended, not wherever the host has got it to.
+            self.await_loader();
+        }
         let mut landed = false;
         for step in &steps {
             let b = step.want().bounds;
@@ -1082,6 +1244,7 @@ impl Walk {
             drew,
             blank,
             drawn_view,
+            drawn_size,
             draw_ms,
             inside: inside_archive(&self.area, &self.view_now().bounds()),
             busy_wake,
@@ -1112,7 +1275,21 @@ impl Walk {
             self.settle_steps += 1;
             self.settle_gap_max = self.settle_gap_max.max(ms);
         }
+        // The strip is the instrument's own cost: written after the step
+        // is timed, so the input rules never judge it (order 2028). The
+        // screen as the window presents this frame over the view now: a
+        // glide's frame is scaled, so it takes the presented pixels.
+        if let Some(shown) = strip_frame {
+            let (crop, _) = present(&shown, &self.app);
+            let (w, h) = self.app.view.size();
+            self.strip_write(&crop, w, h);
+        }
         let next = t + 16;
+        if let Some(v) = &mut self.virt {
+            v.ms = next;
+            super::walk_clock::set(v.base, next);
+            return;
+        }
         let now = self.now_ms();
         if next > now {
             std::thread::sleep(Duration::from_millis(next - now));
@@ -1149,8 +1326,9 @@ impl Walk {
     /// The tape's next line (stage 0a): the input applied now, at the
     /// player's scheduled time when one is set, else the walk's clock.
     fn tape_line(&mut self, line: String) {
-        let t = self.tape_clock.unwrap_or_else(|| self.now_ms());
-        self.tape.push((t, line));
+        let now = self.now_ms();
+        self.tape.push((now, line));
+        self.tape_due.push(self.tape_clock.unwrap_or(now));
     }
 
     /// One wheel notch of `milli` thousandths of a step at the middle,
@@ -1171,7 +1349,7 @@ impl Walk {
         self.last_input_ms = self.now_ms();
         self.app
             .apply(Message::Pointer(Pointer::Wheel(Point::new(x, y), milli)));
-        self.last_wheel = Some(Instant::now());
+        self.last_wheel = Some(self.instant());
         self.wheeling = true;
     }
 
@@ -1198,6 +1376,7 @@ impl Walk {
         let Some(strip) = &mut self.strip else {
             return;
         };
+        std::thread::sleep(Duration::from_millis(strip.slow_ms));
         let n = strip.seen;
         strip.seen += 1;
         if strip.capped {
@@ -1297,6 +1476,9 @@ impl Walk {
             self.step();
         }
         self.dragging = false;
+        // A held drag books no curved draws: `input_rides_the_memo` has
+        // never judged its frames, and its release must not start to.
+        self.held_drag = true;
     }
 
     /// The pointer let go where it is (the `release` record): a drag's
@@ -1305,7 +1487,9 @@ impl Walk {
     pub fn release(&mut self) {
         self.tape_line("release".into());
         self.app.apply(Message::Pointer(Pointer::Up));
-        self.drag_curved_drawn += self.curved_drawn_now().saturating_sub(self.press_curved);
+        if !std::mem::take(&mut self.held_drag) {
+            self.drag_curved_drawn += self.curved_drawn_now().saturating_sub(self.press_curved);
+        }
         self.press_curved = self.curved_drawn_now();
         self.dragging = false;
         self.settle_left = SETTLE_STEPS;
@@ -1342,9 +1526,16 @@ impl Walk {
     pub fn resize(&mut self, w: u32, h: u32) {
         self.tape_line(format!("resize {w}x{h}"));
         self.last_input_ms = self.now_ms();
-        self.head.size = (w, h);
-        self.app
-            .apply(Message::MapSize(iced::Size::new(w as f32, h as f32)));
+        self.set_pixels(w, h);
+    }
+
+    /// The pane at `w` x `h` physical pixels, whatever the scale.
+    fn set_pixels(&mut self, w: u32, h: u32) {
+        let k = self.app.scale;
+        self.app.apply(Message::MapSize(iced::Size::new(
+            w as f32 / k,
+            h as f32 / k,
+        )));
     }
 
     /// A named key of the map's keymap (the `key` record): the same
@@ -1366,11 +1557,14 @@ impl Walk {
         Ok(())
     }
 
-    /// The link breaks now (the `net down` record): the source stops
-    /// mid-answer and refuses from here.
-    pub fn net_down(&mut self) {
-        self.tape_line("net down".into());
-        self.serve.drop_at(Some(self.serve.sent()));
+    /// The link breaks after `after` more bytes (the `net down` record,
+    /// 0 for now): the source stops mid-answer and refuses from there.
+    pub fn net_down(&mut self, after: u64) {
+        self.tape_line(match after {
+            0 => "net down".into(),
+            n => format!("net down {n}"),
+        });
+        self.serve.drop_at(Some(self.serve.sent() + after));
     }
 
     /// The link is back (the `net up` record): every injected fault
@@ -1380,6 +1574,9 @@ impl Walk {
         self.serve.drop_at(None);
         self.serve.fail(false);
         self.serve.release();
+        if let Some(v) = &mut self.virt {
+            v.held_at = None;
+        }
         self.fault_cleared();
     }
 
@@ -1393,7 +1590,11 @@ impl Walk {
             }
             "stall" => {
                 self.tape_line(format!("source fault stall {bytes}"));
-                self.serve.hold_at(self.serve.sent() + bytes);
+                let at = self.serve.sent() + bytes;
+                self.serve.hold_at(at);
+                if let Some(v) = &mut self.virt {
+                    v.held_at = Some(at);
+                }
             }
             other => return Err(format!("no source fault named {other}")),
         }
@@ -1446,7 +1647,7 @@ impl Walk {
             return;
         }
         let from = self.now_ms();
-        let until = from + bound_ms;
+        let until = from.saturating_add(bound_ms);
         let mut filled_at = None;
         while self.now_ms() < until {
             self.step();
@@ -1529,6 +1730,7 @@ impl Walk {
         let blank = blank_share(&crop) > BLANK_SHARE;
         let inside = inside_archive(&self.area, &self.view_now().bounds());
         self.checks.push(Check {
+            size: self.app.view.size(),
             label: label.to_string(),
             t,
             centre: self.app.view.centre,
@@ -1583,6 +1785,7 @@ impl Walk {
     /// Step until the loader is idle, at most `bound_ms`: the session's
     /// drain, so `nothing_lost` sees every box resolved.
     pub fn drain(&mut self, bound_ms: u64) {
+        self.tape_line(format!("drain {bound_ms}"));
         let until = self.now_ms() + bound_ms;
         while self.now_ms() < until && self.loader.busy() {
             self.step();
@@ -1805,7 +2008,6 @@ pub fn tiered_walk(
         cache_bytes: 1 << 30,
         prefill: 0,
         size: WALK_SIZE,
-        maps: None,
     };
     let mut walk = Walk::over(serve, name, rate, latency_ms, ground, Inject::None);
     walk.area = area;
@@ -1860,6 +2062,7 @@ pub fn walk_for_way(
     name: &str,
     head: &WayHead,
     store_dir: Option<&std::path::Path>,
+    inject: Inject,
 ) -> Result<Walk, String> {
     let recipe = store_recipe(&head.store)?;
     let archive = match recipe {
@@ -1878,17 +2081,24 @@ pub fn walk_for_way(
         cache_bytes: 1 << 30,
         prefill: 0,
         size: head.size,
-        maps: store_dir.map(std::path::Path::to_path_buf),
     };
-    let mut walk = Walk::over(
-        serve,
-        name,
-        head.rate,
-        head.latency_ms,
-        ground,
-        Inject::None,
-    );
+    let mut walk = Walk::over(serve, name, head.rate, head.latency_ms, ground, inject);
     walk.head = head.clone();
+    if let Some(from) = store_dir {
+        // A lived-in store is the user's: the play lands, evicts and
+        // touches on a private copy, which keeps the files' times, since
+        // they are the order the cache evicts in (order 2028).
+        let to = walk.maps.dir().expect("the maps directory").to_path_buf();
+        copy_store(from, &to).map_err(|e| format!("the store {}: {e}", from.display()))?;
+        walk.maps.changed();
+    }
+    if inject == Inject::NoMemo {
+        walk.app
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_curved_memo(false);
+    }
     if !head.zoom_milli.is_multiple_of(MILLI) {
         walk.app.view = ExactView::new(at, head.zoom_milli, head.size.0, head.size.1);
         walk.app.hold();
@@ -1921,14 +2131,40 @@ pub fn walk_for_way(
     }
     if (head.scale - 1.0).abs() > f32::EPSILON {
         walk.app.apply(Message::Scale(head.scale));
+        // The header's window is in physical pixels.
+        walk.set_pixels(head.size.0, head.size.1);
     }
     if head.dark {
         walk.app.system_dark = true;
     }
-    // A way's times count from the session's start: the cut above cost
-    // whatever this host made of it, never the timeline.
-    walk.rebase_clock();
+    // A way's times count from the session's start, on a clock of its
+    // own (order 2028): the cut above cost whatever this host made of
+    // it, never the timeline.
+    walk.go_virtual();
     Ok(walk)
+}
+
+/// Every file of the store `from` copied into `to`, with its modification
+/// time. A store holds flat files; a directory in it is refused rather
+/// than half copied.
+fn copy_store(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other(format!(
+                "{} is not a file",
+                entry.path().display()
+            )));
+        }
+        let target = to.join(entry.file_name());
+        std::fs::copy(entry.path(), &target)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&target)?
+            .set_modified(meta.modified()?)?;
+    }
+    Ok(())
 }
 
 /// Install `copies` old autoloaded regions of a far corner of the
@@ -2495,6 +2731,7 @@ pub fn rules(walk: &Walk) -> Vec<Verdict> {
             if a.inside
                 && a.centre == b.centre
                 && a.zoom_milli == b.zoom_milli
+                && a.size == b.size
                 && a.filled
                 && b.filled
                 && hash_of(&a.crop) != hash_of(&b.crop)
@@ -2949,7 +3186,7 @@ pub fn write_out(
     let (w, h) = walk.app.view.size();
     for (n, c) in walk.checks.iter().enumerate() {
         let mut png = Vec::new();
-        let mut e = png::Encoder::new(&mut png, w, h);
+        let mut e = png::Encoder::new(&mut png, c.size.0, c.size.1);
         e.set_color(png::ColorType::Rgba);
         e.set_depth(png::BitDepth::Eight);
         let mut writer = e.write_header().expect("header");
@@ -3138,14 +3375,14 @@ pub fn recovers_503(rate: u64, latency: u64, heals: bool) -> Walk {
             Inject::NeverRecovers
         },
     );
-    walk.serve.fail(true);
+    walk.source_fault("503", 0).expect("a known fault");
     walk.wheel(1000, 14);
     walk.wheel(1000, 14);
     walk.rest_bounded("faulty", 6_000, false);
-    if heals {
-        walk.serve.fail(false);
+    match heals {
+        true => walk.net_up(),
+        false => walk.fault_cleared(),
     }
-    walk.fault_cleared();
     walk.await_recovery();
     walk.drain(walk.fill_bound());
     walk
@@ -3155,11 +3392,10 @@ pub fn recovers_503(rate: u64, latency: u64, heals: bool) -> Walk {
 pub fn recovers_drop(rate: u64, latency: u64) -> Walk {
     let mut walk = Walk::new("fault-drop", rate, latency, 14, Inject::None);
     walk.run(20);
-    walk.serve.drop_at(Some(walk.serve.sent() + 150_000));
+    walk.net_down(150_000);
     walk.wheel(1000, 14);
     walk.rest_bounded("faulty", 8_000, false);
-    walk.serve.drop_at(None);
-    walk.fault_cleared();
+    walk.net_up();
     walk.await_recovery();
     walk.drain(walk.fill_bound());
     walk
@@ -3168,11 +3404,10 @@ pub fn recovers_drop(rate: u64, latency: u64) -> Walk {
 /// A request that stalls and is released (session 7).
 pub fn recovers_stall(rate: u64, latency: u64) -> Walk {
     let mut walk = Walk::new("fault-stall", rate, latency, 15, Inject::None);
-    walk.serve.hold_at(walk.serve.sent() + 120_000);
+    walk.source_fault("stall", 120_000).expect("a known fault");
     walk.drag(-60.0, 0.0, 30);
     walk.rest_bounded("faulty", 8_000, false);
-    walk.serve.release();
-    walk.fault_cleared();
+    walk.net_up();
     walk.await_recovery();
     walk.drain(walk.fill_bound());
     walk
@@ -3467,7 +3702,6 @@ fn a_real_morocco_cut_fills_the_view_at_every_zoom() {
         cache_bytes: 1 << 30,
         prefill: 0,
         size: WALK_SIZE,
-        maps: None,
     };
     let mut walk = Walk::over(serve, "morocco-real", SLOW_RATE, 40, ground, Inject::None);
     walk.area = morocco;
@@ -3565,26 +3799,6 @@ fn cut_store(
     eprintln!("SMOKE patchwork store regions={count} bytes={bytes}");
 }
 
-/// A desktop pane over a store of many overlapping regions with mixed
-/// spans (order 1943): zoom 10 lies in this pane's blend window, so the
-/// whole-frame curved path carries the store, as it did on Lew's
-/// screen. The view reaches past the archive's box, so no fill is
-/// expected and the autoload is off: the session judges drawing — a
-/// drag at the curved zoom, at the tile zoom above, and the wheel
-/// between them — by `input_never_waits` and `input_rides_the_memo`.
-pub fn patchwork_sized(name: &str, count: usize, inject: Inject) -> Walk {
-    let mut walk = patchwork_store(name, count, inject);
-    walk.drag(-40.0, 0.0, 25);
-    walk.rest_bounded("panned", 1_500, false);
-    walk.wheel(1000, 14);
-    walk.rest_bounded("z11", 1_500, false);
-    walk.drag(-40.0, 10.0, 20);
-    walk.wheel(-2000, 14);
-    walk.rest_bounded("out-z9", 1_500, false);
-    assert_curved(&walk, inject);
-    walk
-}
-
 /// The patchwork session under loading (audit of 1943): regions land
 /// and tiles arrive under every drag and wheel step ([`Walk::churn`]),
 /// at the curved zoom and the tile zoom above it. Its moving frames are
@@ -3635,8 +3849,7 @@ fn assert_curved(walk: &Walk, inject: Inject) {
 }
 
 /// The patchwork store written and the view settled at z10 over it,
-/// the autoload off ([`patchwork_sized`]); [`Inject::NoMemo`] turns the
-/// curved memo off.
+/// the autoload off.
 fn patchwork_store(name: &str, count: usize, inject: Inject) -> Walk {
     patchwork_store_at(name, count, inject, (1800, 1320))
 }
@@ -3652,7 +3865,6 @@ fn patchwork_store_at(name: &str, count: usize, inject: Inject, size: (u32, u32)
         cache_bytes: 1 << 30,
         prefill: 0,
         size,
-        maps: None,
     };
     let mut walk = Walk::over(serve, name, 0, 0, ground, inject);
     walk.head.store = format!("patchwork-{count}");
@@ -3711,7 +3923,6 @@ pub fn release_walk(name: &str, count: usize) -> Walk {
         cache_bytes: 1 << 30,
         prefill: 0,
         size: (1800, 1320),
-        maps: None,
     };
     let mut walk = Walk::over(serve, name, 0, 0, ground, Inject::None);
     let dir = walk.maps.dir().expect("the maps directory").to_path_buf();
@@ -3866,6 +4077,7 @@ pub fn run_and_report(set: &str) -> Vec<String> {
         std::fs::create_dir_all(out).expect("the out directory");
         std::fs::write(out.join(format!("rows-load-{set}.tsv")), &rows).expect("the rows");
     }
+    eprintln!("load-walk-complete {set}");
     failed
 }
 
@@ -3919,7 +4131,7 @@ pub fn selftest_walk(inject: Inject) -> Walk {
     match inject {
         Inject::StuckLoad => {
             let mut walk = Walk::new("selftest-stuck", 0, 0, 13, Inject::None);
-            walk.serve.hold_at(walk.serve.sent() + 60_000);
+            walk.source_fault("stall", 60_000).expect("a known fault");
             walk.wheel(1000, 14);
             walk.rest_bounded("held", 4_000, false);
             let frames = (2 * STALL_MS / 16) as u32;
@@ -3945,7 +4157,13 @@ pub fn selftest_walk(inject: Inject) -> Walk {
         }
         Inject::NoHeights => desert_rest(&ERG_CHEBBI, 0, 0, Inject::NoHeights),
         // 1943: the small patchwork, dragged at the curved zoom.
-        Inject::SlowFrame | Inject::NoMemo => patchwork_sized("selftest-patch", 6, inject),
+        // 1943, one source since order 2028: the committed way itself,
+        // with the fault injected.
+        Inject::SlowFrame | Inject::NoMemo => {
+            let walk = super::ux_way::play_injected("patchwork", "selftest-patch", inject);
+            assert_curved(&walk, inject);
+            walk
+        }
         Inject::DeleteRegion | Inject::PerturbPicture => {
             let mut walk = Walk::new(
                 match inject {
@@ -4037,6 +4255,7 @@ fn the_load_walk_selftest_fires_every_rule() {
         std::fs::create_dir_all(out).expect("the out directory");
         std::fs::write(out.join("rows-load-selftest.tsv"), &rows).expect("the rows");
     }
+    eprintln!("load-walk-complete selftest");
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -4083,7 +4302,6 @@ impl Walk {
             cache_bytes: 1 << 30,
             prefill: 0,
             size: WALK_SIZE,
-            maps: None,
         };
         Self::over(serve, name, rate, 40, ground, Inject::None)
     }

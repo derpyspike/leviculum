@@ -3878,6 +3878,7 @@ fn the_phone_load_walk_holds_its_rules() {
         std::fs::create_dir_all(&out).expect("the out directory");
         std::fs::write(out.join("rows-load-phone.tsv"), &rows).expect("the rows");
     }
+    eprintln!("load-walk-complete phone");
     assert!(
         failed.is_empty(),
         "the phone load walk's rules failed:\n{}",

@@ -902,7 +902,7 @@ pub fn draw(frames: &Mutex<Frames>, order: Order) -> Arc<Shown> {
     let mut frames = frames.lock().unwrap_or_else(PoisonError::into_inner);
     frames.set_motion(order.motion);
     frames.set_awaiting(!order.loads.areas.is_empty());
-    let now_ms = frames.clock_ms();
+    let now_ms = frames_clock(&frames);
     let shot = frames.frame(&Ask {
         view: order.view,
         margin: order.margin,
@@ -2152,7 +2152,7 @@ impl App {
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(since(self.origin).as_millis()).unwrap_or(u64::MAX)
     }
 
     /// The map's size in screen pixels.
@@ -2643,7 +2643,7 @@ impl App {
                 self.wheel_timer = false;
                 let rested = self
                     .wheel
-                    .is_some_and(|at| at.elapsed() >= Duration::from_millis(WHEEL_REST_MS));
+                    .is_some_and(|at| since(at) >= Duration::from_millis(WHEEL_REST_MS));
                 if rested {
                     self.wheel = None;
                 }
@@ -2697,7 +2697,7 @@ impl App {
         });
         // While the view moves, a frame at most once in a frame interval:
         // the screen's next frame asks again.
-        let now = Instant::now();
+        let now = clock_now();
         let soon = self
             .asked_at
             .is_some_and(|at| now.saturating_duration_since(at) < FRAME);
@@ -3089,7 +3089,7 @@ impl App {
                 // glide starts again from the view on screen (1431): a
                 // touchpad's many small turns chase their sum the same way.
                 let (x, y) = at(p);
-                let now = Instant::now();
+                let now = clock_now();
                 self.wheel = Some(now);
                 self.touched = true;
                 let goal = self
@@ -4216,6 +4216,73 @@ fn read_code(path: &std::path::Path, lang: Lang) -> Result<String, String> {
 /// it.
 fn locale() -> Lang {
     loquax::engine::locale()
+}
+
+/// The way player's virtual clock (order 2028): on the thread that plays
+/// a way, the window's timers read this instead of the host's, so a way
+/// runs the same however loaded the host is.
+#[cfg(test)]
+pub(crate) mod walk_clock {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static AT: Cell<Option<(Instant, u64)>> = const { Cell::new(None) };
+    }
+
+    /// The clock reads `base + ms` on this thread.
+    pub fn set(base: Instant, ms: u64) {
+        AT.with(|at| at.set(Some((base, ms))));
+    }
+
+    /// Back to the host's clock: a new walk starts on it, whatever
+    /// played on this thread before and is still kept for its rules.
+    pub fn reset() {
+        AT.with(|at| at.set(None));
+    }
+
+    /// Back to the host's clock, if the clock is still the one at `base`:
+    /// an older walk dropped late leaves a newer walk's clock alone.
+    pub fn clear(base: Instant) {
+        AT.with(|at| {
+            if at.get().is_some_and(|(b, _)| b == base) {
+                at.set(None);
+            }
+        });
+    }
+
+    pub fn now() -> Option<Instant> {
+        AT.with(Cell::get)
+            .map(|(base, ms)| base + Duration::from_millis(ms))
+    }
+
+    pub fn ms() -> Option<u64> {
+        AT.with(Cell::get).map(|(_, ms)| ms)
+    }
+}
+
+/// The time the window's input timers read: the host's, or a played way's
+/// virtual clock in a test.
+fn clock_now() -> Instant {
+    #[cfg(test)]
+    if let Some(at) = walk_clock::now() {
+        return at;
+    }
+    Instant::now()
+}
+
+/// How long ago `at` was, on [`clock_now`].
+fn since(at: Instant) -> Duration {
+    clock_now().saturating_duration_since(at)
+}
+
+/// The frames' clock in milliseconds: theirs, or a played way's.
+fn frames_clock(frames: &Frames) -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = walk_clock::ms() {
+        return ms;
+    }
+    frames.clock_ms()
 }
 
 #[cfg(test)]

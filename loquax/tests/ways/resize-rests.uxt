@@ -1,0 +1,14 @@
+# A rest, a resize and a rest (order 2028): each rest's picture is
+# written at the size the pane had when it was taken.
+uxt 1
+window 480x360
+scale 1
+view 52.4715 13.3 z13000
+store fresh
+source local
+theme light
+autoload on
+
+0 rest before 20000 fill
+1500 resize 400x300
+1600 rest after 20000 fill

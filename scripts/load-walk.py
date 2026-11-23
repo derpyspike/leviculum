@@ -41,20 +41,11 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import walk_driver  # noqa: E402
 import walk_ratchet  # noqa: E402
+from walk_driver import COLUMNS, host, read_rows  # noqa: E402
 
-COLUMNS = [
-    "variant", "kind", "sequence", "size", "centre", "zoom", "image",
-    "rule", "value", "limit", "verdict", "note",
-]
-
-
-def host():
-    out = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True)
-    for line in out.stdout.splitlines():
-        if line.startswith("host: "):
-            return line.split(": ", 1)[1]
-    raise RuntimeError("rustc -vV names no host")
+MARKER = "load-walk-complete"
 
 
 def run_walk(out, log, mode):
@@ -71,9 +62,7 @@ def run_walk(out, log, mode):
     log.write(done.stdout + done.stderr)
     # A red rule fails the test after writing its rows: the rows say
     # which. Anything else that stops it is the walk's failure.
-    if done.returncode != 0 and "load-walk" not in done.stdout + done.stderr:
-        sys.stderr.write(done.stderr[-4000:])
-        raise RuntimeError(f"{' '.join(cmd)} did not run")
+    walk_driver.check_run(done.returncode, done.stdout + done.stderr, MARKER, " ".join(cmd))
 
 
 def run_phone(out, log):
@@ -85,21 +74,7 @@ def run_phone(out, log):
            "the_phone_load_walk", "--", "--nocapture"]
     done = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
     log.write(done.stdout + done.stderr)
-    if done.returncode != 0 and "load-walk" not in done.stdout + done.stderr:
-        sys.stderr.write(done.stderr[-4000:])
-        raise RuntimeError(f"{' '.join(cmd)} did not run")
-
-
-def read_rows(out):
-    rows = []
-    for name in sorted(os.listdir(out)):
-        if name.startswith("rows-") and name.endswith(".tsv"):
-            with open(os.path.join(out, name)) as f:
-                for line in f:
-                    cells = line.rstrip("\n").split("\t")
-                    if len(cells) == len(COLUMNS):
-                        rows.append(dict(zip(COLUMNS, cells)))
-    return rows
+    walk_driver.check_run(done.returncode, done.stdout + done.stderr, MARKER, " ".join(cmd))
 
 
 def write_summary(out, rows):
@@ -183,6 +158,9 @@ def main():
         if mode != "selftest":
             run_phone(out, log)
     rows = read_rows(out)
+    if not rows:
+        print(f"FAIL the walk wrote no verdict rows; {out}/walk.log")
+        return 1
     refused = False
     if mode == "selftest":
         # The selftest's faults are meant to fail; it judges itself.
