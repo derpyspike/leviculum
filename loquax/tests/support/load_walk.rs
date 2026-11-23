@@ -987,11 +987,15 @@ impl Walk {
                 // between two pauses, at a view whose last drawn frame
                 // had a picture, counts as blank; the rule must fire.
                 if self.inject == Inject::BlankFrame && !self.blanked && !self.checks.is_empty() {
-                    let steady = self.frames.iter().rev().find(|f| f.drew).is_some_and(|f| {
-                        f.centre == self.app.view.centre
-                            && f.zoom_milli == self.app.view.zoom_milli()
-                            && f.blank == Some(false)
-                    });
+                    // The rule compares the views the two frames DREW: a
+                    // glide's frame is drawn at the view it ends on.
+                    let drawn = Some((shown.order.view.centre, shown.order.view.zoom_milli()));
+                    let steady = self
+                        .frames
+                        .iter()
+                        .rev()
+                        .find(|f| f.drew)
+                        .is_some_and(|f| f.drawn_view == drawn && f.blank == Some(false));
                     if steady {
                         is_blank = true;
                         self.blanked = true;
@@ -1994,6 +1998,7 @@ pub fn walk_for_way(
     name: &str,
     head: &WayHead,
     store_dir: Option<&std::path::Path>,
+    inject: Inject,
 ) -> Result<Walk, String> {
     let recipe = store_recipe(&head.store)?;
     let archive = match recipe {
@@ -2014,15 +2019,15 @@ pub fn walk_for_way(
         size: head.size,
         maps: store_dir.map(std::path::Path::to_path_buf),
     };
-    let mut walk = Walk::over(
-        serve,
-        name,
-        head.rate,
-        head.latency_ms,
-        ground,
-        Inject::None,
-    );
+    let mut walk = Walk::over(serve, name, head.rate, head.latency_ms, ground, inject);
     walk.head = head.clone();
+    if inject == Inject::NoMemo {
+        walk.app
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_curved_memo(false);
+    }
     if !head.zoom_milli.is_multiple_of(MILLI) {
         walk.app.view = ExactView::new(at, head.zoom_milli, head.size.0, head.size.1);
         walk.app.hold();
@@ -3700,26 +3705,6 @@ fn cut_store(
     eprintln!("SMOKE patchwork store regions={count} bytes={bytes}");
 }
 
-/// A desktop pane over a store of many overlapping regions with mixed
-/// spans (order 1943): zoom 10 lies in this pane's blend window, so the
-/// whole-frame curved path carries the store, as it did on Lew's
-/// screen. The view reaches past the archive's box, so no fill is
-/// expected and the autoload is off: the session judges drawing — a
-/// drag at the curved zoom, at the tile zoom above, and the wheel
-/// between them — by `input_never_waits` and `input_rides_the_memo`.
-pub fn patchwork_sized(name: &str, count: usize, inject: Inject) -> Walk {
-    let mut walk = patchwork_store(name, count, inject);
-    walk.drag(-40.0, 0.0, 25);
-    walk.rest_bounded("panned", 1_500, false);
-    walk.wheel(1000, 14);
-    walk.rest_bounded("z11", 1_500, false);
-    walk.drag(-40.0, 10.0, 20);
-    walk.wheel(-2000, 14);
-    walk.rest_bounded("out-z9", 1_500, false);
-    assert_curved(&walk, inject);
-    walk
-}
-
 /// The patchwork session under loading (audit of 1943): regions land
 /// and tiles arrive under every drag and wheel step ([`Walk::churn`]),
 /// at the curved zoom and the tile zoom above it. Its moving frames are
@@ -3770,8 +3755,7 @@ fn assert_curved(walk: &Walk, inject: Inject) {
 }
 
 /// The patchwork store written and the view settled at z10 over it,
-/// the autoload off ([`patchwork_sized`]); [`Inject::NoMemo`] turns the
-/// curved memo off.
+/// the autoload off.
 fn patchwork_store(name: &str, count: usize, inject: Inject) -> Walk {
     patchwork_store_at(name, count, inject, (1800, 1320))
 }
@@ -4080,7 +4064,13 @@ pub fn selftest_walk(inject: Inject) -> Walk {
         }
         Inject::NoHeights => desert_rest(&ERG_CHEBBI, 0, 0, Inject::NoHeights),
         // 1943: the small patchwork, dragged at the curved zoom.
-        Inject::SlowFrame | Inject::NoMemo => patchwork_sized("selftest-patch", 6, inject),
+        // 1943, one source since order 2028: the committed way itself,
+        // with the fault injected.
+        Inject::SlowFrame | Inject::NoMemo => {
+            let walk = super::ux_way::play_injected("patchwork", "selftest-patch", inject);
+            assert_curved(&walk, inject);
+            walk
+        }
         Inject::DeleteRegion | Inject::PerturbPicture => {
             let mut walk = Walk::new(
                 match inject {

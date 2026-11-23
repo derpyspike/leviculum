@@ -21,7 +21,7 @@
 use std::path::{Path, PathBuf};
 
 use super::load_walk::{
-    rules, run_set, store_recipe, walk_for_way, write_out, Strip, Verdict, Walk,
+    rules, run_set, store_recipe, walk_for_way, write_out, Inject, Strip, Verdict, Walk,
 };
 
 /// A way's header: what the walk is built from before any record plays.
@@ -476,7 +476,18 @@ pub fn late_inputs(played: &Played) -> Vec<String> {
 /// time. `strip` names a directory for every presented frame as a
 /// small numbered image ([`Strip`]).
 pub fn play(way: &Way, store: Option<&Path>, strip: Option<&Path>) -> Result<Played, String> {
-    let mut walk = walk_for_way(&way.name, &way.head, store)?;
+    play_with(way, store, strip, Inject::None)
+}
+
+/// [`play`] with a fault injected into the walk: the rule controls run
+/// on the committed way itself, so they cannot drift from it.
+fn play_with(
+    way: &Way,
+    store: Option<&Path>,
+    strip: Option<&Path>,
+    inject: Inject,
+) -> Result<Played, String> {
+    let mut walk = walk_for_way(&way.name, &way.head, store, inject)?;
     if let Some(dir) = strip {
         std::fs::create_dir_all(dir).map_err(|e| format!("the strip directory: {e}"))?;
         walk.strip = Some(Strip::new(dir.to_path_buf()));
@@ -762,6 +773,17 @@ pub fn frames_identity(tsv: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// A committed way played under `session`'s name with `inject`.
+pub fn play_injected(name: &str, session: &str, inject: Inject) -> Walk {
+    let path = ways_dir().join(format!("{name}.uxt"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the way {}: {e}", path.display()));
+    let way = parse_way(session, &text).unwrap_or_else(|e| panic!("the way {name}: {e}"));
+    play_with(&way, None, None, inject)
+        .unwrap_or_else(|e| panic!("the way {name}: {e}"))
+        .walk
 }
 
 /// Write a played way's outputs under `out`: `frames.tsv` (one line a
