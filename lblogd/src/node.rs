@@ -123,14 +123,17 @@ pub const DAEMON_WAIT: Duration = Duration::from_secs(60);
 
 /// How often the daemon is re-dialled while waiting.
 ///
-/// The dial itself is one failed `connect` syscall, but an attempt is a
-/// whole [`BlogNode::start`]: a fresh `ReticulumNode` built, the identity
-/// read off disk, the destination and one request handler per page
-/// registered. At 250 ms a full wait ran that 238 times — measured, `strace
-/// -e connect` on the real binary against an instance nobody serves, 0.20 s
-/// of CPU for the minute. At one second it runs 60 times, and the latency
-/// the boot race costs once the daemon does appear stays under a second,
-/// which is nothing against the `RestartSec=10` this wait exists to avoid.
+/// Since order 1998 a failed attempt is one refused `connect` — the probe
+/// at the top of [`BlogNode::start`] returns before any node is built — so
+/// the full build (a fresh `ReticulumNode`, the identity read off disk, the
+/// destination and one request handler per page registered) runs only once
+/// the daemon's socket accepts. Before that, an attempt was the whole
+/// build: at 250 ms a full wait ran it 238 times — measured, `strace -e
+/// connect` on the real binary against an instance nobody serves, 0.20 s of
+/// CPU for the minute. At one second the probe runs 60 times, and the
+/// latency the boot race costs once the daemon does appear stays under a
+/// second, which is nothing against the `RestartSec=10` this wait exists to
+/// avoid.
 ///
 /// One second is also `lnpnd`'s number, but the reason it has there does
 /// not apply here, and was checked rather than inherited: each attempt logs
@@ -194,6 +197,17 @@ impl BlogNode {
     /// Connect to the shared instance, load the identity, and register the
     /// destination and one request handler per page in the current snapshot.
     pub async fn start(config: BlogNodeConfig, content: SnapshotRx) -> Result<Self, NodeError> {
+        // The daemon is asked first (order 1998): this start's contract is
+        // an absent daemon reported at once, and everything below costs
+        // disk the probe does not — the build mints a transport identity
+        // and fsyncs it durably before its own first connect, which on a
+        // loaded disk is seconds, not the promised "at once" (the forge
+        // red: 1.2 s on a shared runner; 4 s pinned to that fsync under an
+        // io.max throttle). The probe fails in the same error shape the
+        // build's connect does, so `daemon_absent` and the messages hold.
+        leviculum_std::interfaces::probe_shared_instance(&config.instance_name)
+            .map_err(|io| NodeError::Node(StdError::Io(io)))?;
+
         let mut node = ReticulumNodeBuilder::new()
             .enable_transport(false)
             .connect_to_shared_instance(&config.instance_name)

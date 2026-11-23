@@ -191,6 +191,22 @@ impl IpcEndpoint {
         }
     }
 
+    /// Dial here and hang up at once: is anything accepting on this
+    /// endpoint right now? The same synchronous connect as
+    /// [`connect`](Self::connect), minus the tokio registration, so it has
+    /// no runtime requirement and the stream never carries a byte. The
+    /// kernel answers from the listener's backlog, so the daemon side sees
+    /// at most an accepted connection that closes before it says anything —
+    /// the shape of any client that dies right after connecting, which
+    /// every server here already tolerates.
+    pub(crate) fn probe(&self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            IpcEndpoint::Unix(name) => connect_unix(name).map(drop),
+            IpcEndpoint::Tcp(addr) => std::net::TcpStream::connect(addr).map(drop),
+        }
+    }
+
     /// Dial here. The connect itself is synchronous: on a loopback transport
     /// it succeeds or fails at once. Must run inside a tokio runtime.
     pub(crate) fn connect(&self) -> io::Result<IpcStream> {

@@ -52,6 +52,31 @@ pub fn shared_instance_rpc_socket_display(instance_name: &str) -> String {
         .to_string()
 }
 
+/// One connect to the shared instance's data channel, hung up at once:
+/// would `connect_to_shared_instance(instance_name)` find a daemon right
+/// now?
+///
+/// For a caller whose contract is "report an absent daemon at once" (order
+/// 1998): building the node first means minting a transport identity and
+/// fsyncing it durably before the first connect, and on a loaded disk that
+/// one fsync is the whole second such a caller promised not to take —
+/// measured at 4 s under an io.max write throttle, against a 13 µs refused
+/// connect. Probing first also makes a retry loop's failed attempt one
+/// refused connect instead of a full node build.
+///
+/// Dials through the same [`shared_instance_transport`] and endpoint
+/// derivation as the real connect, and fails in the same shape: the
+/// platform's `ConnectionRefused`/`NotFound` kind preserved, the socket and
+/// the remedy named. A `TOCTOU` race is accepted by design — a daemon that
+/// appears right after a failed probe is the same daemon that appears right
+/// after a failed connect did before.
+pub fn probe_shared_instance(instance_name: &str) -> io::Result<()> {
+    let endpoint = shared_instance_transport().endpoint(&format!("rns/{instance_name}"));
+    endpoint
+        .probe()
+        .map_err(|e| absent_daemon_error(e, &endpoint.to_string()))
+}
+
 /// Resolve the TCP-loopback port for an abstract shared-instance name.
 ///
 /// A configured override (`shared_instance_port` for the data channel,
@@ -846,6 +871,33 @@ mod tests {
             expected_kind,
             "the error kind must survive the rewrap"
         );
+    }
+
+    /// Order 1998: the probe answers "is the daemon there?" with no node
+    /// built — an absent name fails in exactly the shape the real connect
+    /// fails in (kind preserved, socket and remedy named), and a bound
+    /// socket answers Ok without anybody accepting, straight from the
+    /// listener's backlog.
+    #[tokio::test]
+    async fn probe_fails_like_the_connect_and_finds_a_bound_socket() {
+        let instance_name = format!("probe_1998_{}", std::process::id());
+
+        let err = probe_shared_instance(&instance_name)
+            .expect_err("no daemon listens on this name, the probe must say so");
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("rns/{instance_name}")) && message.contains("lnsd"),
+            "the probe's failure must read like the connect's: {message}"
+        );
+        #[cfg(target_os = "linux")]
+        let expected_kind = io::ErrorKind::ConnectionRefused;
+        #[cfg(not(target_os = "linux"))]
+        let expected_kind = io::ErrorKind::NotFound;
+        assert_eq!(err.kind(), expected_kind, "daemon_absent keys on the kind");
+
+        let endpoint = shared_instance_transport().endpoint(&format!("rns/{instance_name}"));
+        let _listener = endpoint.bind().expect("bind the daemon's socket");
+        probe_shared_instance(&instance_name).expect("a bound socket answers the probe");
     }
 
     #[tokio::test]

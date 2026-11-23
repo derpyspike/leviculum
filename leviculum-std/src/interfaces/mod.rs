@@ -38,7 +38,9 @@ pub use ipc::{set_shared_instance_transport, shared_instance_transport, SharedIn
 #[cfg(feature = "serial")]
 pub(crate) mod kiss;
 pub(crate) mod local;
-pub use local::{shared_instance_rpc_socket_display, shared_instance_socket_display};
+pub use local::{
+    probe_shared_instance, shared_instance_rpc_socket_display, shared_instance_socket_display,
+};
 pub(crate) mod netdevice;
 #[cfg(feature = "serial")]
 pub(crate) mod pipe;
