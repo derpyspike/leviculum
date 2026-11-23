@@ -6078,7 +6078,7 @@ mod tests {
 
         let (link_id, was_routed, _) = node.connect(dest_hash, &signing_key).expect("connect");
         assert!(!was_routed, "precondition: no path entry");
-        assert!(node.link_retry_state.contains_key(&link_id));
+        assert!(node.link_retry_state.get(&link_id).is_some());
 
         let start = node.transport().clock().now_ms();
         for elapsed in (1_000..=ROUND_DEADLINE_MS).step_by(1_000) {
@@ -6086,7 +6086,7 @@ mod tests {
             let _ = node.handle_timeout();
         }
         assert!(
-            !node.link_retry_state.contains_key(&link_id),
+            node.link_retry_state.get(&link_id).is_none(),
             "a lost pathless link request must be retried (re-keyed) inside one sync round"
         );
     }
@@ -7709,19 +7709,21 @@ mod tests {
         // table, so these links are pathless: retransmits ride the one-hop
         // cadence and the unknown-hops window is the overall deadline that
         // kills the last attempt (order 2022).
-        let _ = node.handle_timeout();
+        let mut output = node.handle_timeout();
         for _attempt in 0..(crate::constants::LINK_REQUEST_MAX_RETRIES as usize) {
             let now = node.transport().clock().now_ms();
             node.transport()
                 .clock()
                 .set(now + PATHLESS_RETX_CEILING_MS + 1);
-            let _ = node.handle_timeout();
+            output = node.handle_timeout();
         }
-        let now = node.transport().clock().now_ms();
-        node.transport()
-            .clock()
-            .set(now + PATHLESS_WINDOW_CEILING_MS + 1);
-        let output = node.handle_timeout();
+        {
+            let now = node.transport().clock().now_ms();
+            node.transport()
+                .clock()
+                .set(now + PATHLESS_WINDOW_CEILING_MS + 1);
+            output = node.handle_timeout();
+        }
 
         assert!(!node.has_path(&hash1));
         assert!(!node.has_path(&hash2));
