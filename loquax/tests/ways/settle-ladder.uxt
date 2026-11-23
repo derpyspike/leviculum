@@ -1,0 +1,36 @@
+# The settle ladder (audit of 1943; a way since stage 0a, 1989): a
+# settled view at each of z8 to z11 over a store of wide overlapping
+# regions. Each zoom is visited once to warm the caches, then a view
+# 64 px east at the same zoom rests, and the longest of the 60 steps
+# after the jump - the draw at rest, inside the step as the window's
+# worker draws - is kept as that zoom's settle for
+# settle_draw_in_bound. Times count from after the store stands.
+uxt 1
+window 1800x1320
+scale 1
+view 51.95 12.8 z8000
+store ladder-16
+source local
+theme light
+autoload off
+
+0 jump 51.95 12.8 8
+0 rest warm-z8 3000 free
+3098 jump 51.95 12.8 9
+3098 rest warm-z9 3000 free
+6201 jump 51.95 12.8 10
+6201 rest warm-z10 3000 free
+9300 jump 51.95 12.8 11
+9300 rest warm-z11 3000 free
+12397 jump 51.95 13.1515625 8
+12397 settle 8 60
+13360 rest settled-z8 3000 free
+16465 jump 51.95 12.9757812 9
+16465 settle 9 60
+17429 rest settled-z9 3000 free
+20522 jump 51.95 12.8878906 10
+20522 settle 10 60
+21485 rest settled-z10 3000 free
+24577 jump 51.95 12.8439453 11
+24577 settle 11 60
+25552 rest settled-z11 3000 free

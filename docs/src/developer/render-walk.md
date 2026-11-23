@@ -231,8 +231,8 @@ than any pass. With the walk red on every run, a pass that broke one more
 picture looked the same as a pass that broke nothing. Order 1994 made the
 walks ratchet against a list of the failures that are known:
 `scripts/walk-known-failures.tsv`, read by `scripts/walk_ratchet.py`,
-for `just render-walk`, `just load-walk`, and `just ux-walk` once it
-exists. One line per failure:
+for `just render-walk`, `just load-walk`, and `just ux-walk`
+([the ux walk](ux-walk.md), since stage 0a). One line per failure:
 
 | Column | Holds |
 |---|---|

@@ -109,6 +109,7 @@
 - [Rust API specification](developer/rust-api-spec.md)
 - [Embedded integration](developer/embedded.md)
 - [The render walk](developer/render-walk.md)
+- [The ux walk: a way is a file](developer/ux-walk.md)
 - [C API: overview and concepts](c-api/overview.md)
 - [C API: tutorial](c-api/tutorial.md)
 - [C API: how-to](c-api/howto.md)
