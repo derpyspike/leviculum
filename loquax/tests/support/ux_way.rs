@@ -1616,20 +1616,23 @@ fn the_rest_after_a_wheel_is_not_booked_as_wheel_steps() {
     );
 }
 
-/// Writing the strip is not a step's time: a strip image that costs
-/// 120 ms leaves the moving steps' gap under it.
+/// Writing the strip is not a step's time: an image that costs 1.5 s,
+/// far above any draw of this small pane in any build, stays out of the
+/// moving steps' gap.
 #[test]
 fn audit_the_strip_is_not_charged_to_the_step() {
+    const IMAGE_MS: u64 = 1_500;
     let text = std::fs::read_to_string(ways_dir().join("patchwork.uxt")).expect("the way");
-    let way = parse_way("patchwork", &text).expect("parses");
+    let mut way = parse_way("patchwork", &text).expect("parses");
+    way.head.size = (480, 360);
     let dir = tempfile::tempdir().expect("strip");
     let mut walk = walk_for_way(&way.name, &way.head, None, Inject::None).expect("the walk");
     let mut strip = Strip::new(dir.path().to_path_buf());
-    strip.slow_ms = 120;
+    strip.slow_ms = IMAGE_MS;
     walk.strip = Some(strip);
-    walk.press(900.0, 660.0);
-    for k in 1..8 {
-        walk.pointer_move(900.0 - 40.0 * k as f32, 660.0);
+    walk.press(240.0, 180.0);
+    for k in 1..4 {
+        walk.pointer_move(240.0 - 60.0 * k as f32, 180.0);
         walk.step();
     }
     walk.release();
@@ -1638,7 +1641,7 @@ fn audit_the_strip_is_not_charged_to_the_step() {
         "no strip image"
     );
     assert!(
-        walk.drag_gap_max < 120,
+        walk.drag_gap_max < IMAGE_MS,
         "the strip's cost reached the drag gap: {} ms",
         walk.drag_gap_max
     );
