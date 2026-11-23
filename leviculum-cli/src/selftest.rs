@@ -629,6 +629,24 @@ fn on_air_bytes(packed: usize, hops: Option<u8>) -> usize {
     }
 }
 
+/// Phase-3 wait for one link establishment, from the path's hop count:
+/// `(1 + max(LINK_REQUEST_MAX_RETRIES, hops))` attempts, each up to
+/// `ESTABLISHMENT_TIMEOUT_PER_HOP_MS × (hops + 1)` ms, plus 25 % margin
+/// for scheduling jitter, floored at 60 s for fast paths (direct TCP,
+/// one hop). An unknown hop count (0) is priced as one hop.
+fn link_phase_timeout_secs(hops: u8) -> u64 {
+    let effective_hops = core::cmp::max(1, hops as u64);
+    let effective_retries = core::cmp::max(
+        leviculum_core::constants::LINK_REQUEST_MAX_RETRIES as u64,
+        effective_hops,
+    );
+    let per_attempt_ms =
+        leviculum_core::constants::ESTABLISHMENT_TIMEOUT_PER_HOP_MS * (effective_hops + 1);
+    let total_attempts = 1 + effective_retries;
+    let retry_budget_secs = (per_attempt_ms * total_attempts * 5 / 4) / 1000;
+    core::cmp::max(60, retry_budget_secs)
+}
+
 /// A delivery budget with the arithmetic that produced it, so the run's log
 /// carries the derivation and not just the number.
 struct DrainBudget {
@@ -1725,20 +1743,7 @@ pub async fn run_selftest(
 
         let stream_a = node_a.connect(&dest_hash_b, &signing_key_b).await?;
 
-        // Link-request retry budget: (1 + max(LINK_REQUEST_MAX_RETRIES, hops))
-        // attempts, each up to ESTABLISHMENT_TIMEOUT_PER_HOP_MS × (hops + 1) ms.
-        // Add 25% margin for scheduling jitter.
-        let effective_hops = core::cmp::max(1, hops as u64);
-        let effective_retries = core::cmp::max(
-            leviculum_core::constants::LINK_REQUEST_MAX_RETRIES as u64,
-            effective_hops,
-        );
-        let per_attempt_ms =
-            leviculum_core::constants::ESTABLISHMENT_TIMEOUT_PER_HOP_MS * (effective_hops + 1);
-        let total_attempts = 1 + effective_retries;
-        let retry_budget_secs = (per_attempt_ms * total_attempts * 5 / 4) / 1000;
-        // Floor at 60s for fast paths (direct TCP, 1 hop).
-        let phase3_timeout_secs = core::cmp::max(60, retry_budget_secs);
+        let phase3_timeout_secs = link_phase_timeout_secs(hops);
 
         // Auto-accept (Python parity): B's stack proves every incoming link
         // request inline, including the re-keyed retries the initiator sends when
@@ -2690,6 +2695,24 @@ async fn cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The link-phase wait prices the whole retry schedule (audit 2030,
+    /// second auditor): `1 + max(LINK_REQUEST_MAX_RETRIES, hops)` attempts of
+    /// `ESTABLISHMENT_TIMEOUT_PER_HOP_MS x (hops + 1)` each, 25 % margin,
+    /// floored at 60 s. The pinned values stand on the constants at head
+    /// (6 s per hop, 2 retries); a constant that moves moves these figures
+    /// with it, and this test is where that shows.
+    #[test]
+    fn link_phase_timeout_prices_the_retry_schedule() {
+        // Unknown (0) and one hop take the 60 s floor: the raw budget is
+        // 12 s x 3 attempts x 5/4 = 45 s.
+        assert_eq!(link_phase_timeout_secs(0), 60);
+        assert_eq!(link_phase_timeout_secs(1), 60);
+        // Two hops: 18 s x 3 x 5/4 = 67 s, above the floor.
+        assert_eq!(link_phase_timeout_secs(2), 67);
+        // Five hops buy five retries: 36 s x 6 x 5/4 = 270 s.
+        assert_eq!(link_phase_timeout_secs(5), 270);
+    }
 
     use leviculum_core::transport::LinkProfile;
 
