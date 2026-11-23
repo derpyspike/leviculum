@@ -775,7 +775,10 @@ pub fn equivalent(
         return Err(format!("{} rules against {}", va.len(), vb.len()));
     }
     for (x, y) in va.iter().zip(vb) {
-        if x.rule != y.rule || x.pass != y.pass {
+        // A rule over measured time says how this host drew, not what the
+        // way did: it cannot decide whether two plays are the same.
+        let measured = MEASURED_RULES.contains(&x.rule);
+        if x.rule != y.rule || (x.pass != y.pass && !measured) {
             return Err(format!(
                 "rule {} {} against {} {}",
                 x.rule,
@@ -787,6 +790,9 @@ pub fn equivalent(
     }
     Ok(())
 }
+
+/// The rules judged on wall-clock step and draw times.
+const MEASURED_RULES: [&str; 2] = ["input_never_waits", "settle_draw_in_bound"];
 
 /// The presented frames of two walks, one by one: how many, the view
 /// each shows, and what each drew (tiles, memo rides, whole curved draws).
@@ -1693,4 +1699,29 @@ fn a_held_drag_books_no_curved_draws() {
     walk.drag_held(-10.0, 0.0, 6, 4);
     walk.release();
     assert_eq!(walk.drag_curved_drawn, 0);
+}
+
+/// A measured rule cannot decide the equivalence, and any other rule can.
+#[test]
+fn a_measured_rule_does_not_decide_the_equivalence() {
+    let way = parse_way("tiny", TINY_WAY).expect("parses");
+    let a = play(&way, None, None).expect("plays");
+    let b = play(&way, None, None).expect("plays");
+    let va = rules(&a.walk);
+    let mut vb = rules(&b.walk);
+    // A session without a settle measurement has no settle verdict.
+    let mut flipped = 0;
+    for v in vb.iter_mut().filter(|v| MEASURED_RULES.contains(&v.rule)) {
+        v.pass = !v.pass;
+        flipped += 1;
+    }
+    assert!(flipped > 0, "no measured rule to flip");
+    equivalent(&a.walk, &va, &b.walk, &vb, 0).expect("a slow host is the same walk");
+    let v = vb
+        .iter_mut()
+        .find(|v| v.rule == "no_spin")
+        .expect("the rule");
+    v.pass = !v.pass;
+    let what = equivalent(&a.walk, &va, &b.walk, &vb, 0).expect_err("a judged rule differs");
+    assert!(what.contains("no_spin"), "{what}");
 }
