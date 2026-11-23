@@ -186,6 +186,13 @@ impl TicketStore {
         let outbound_before = self.outbound.len();
         let inbound_destinations_before = self.inbound.len();
         let inbound_tickets_before: usize = self.inbound.values().map(Vec::len).sum();
+        let deliveries_before = self.last_deliveries.len();
+        // A record only ever holds back `issue` for `TICKET_INTERVAL`. Past
+        // that it does nothing but count against `max_tickets`, where enough
+        // distinct peers would refuse every later ticket for good. One from
+        // a clock that has since stepped back would outlive any interval.
+        self.last_deliveries
+            .retain(|_, last| *last <= now_unix && now_unix - *last < TICKET_INTERVAL as f64);
         self.outbound
             .retain(|_, entry| entry.expires_unix > now_unix);
         self.inbound.retain(|_, entries| {
@@ -195,6 +202,7 @@ impl TicketStore {
         outbound_before != self.outbound.len()
             || inbound_destinations_before != self.inbound.len()
             || inbound_tickets_before != self.inbound.values().map(Vec::len).sum()
+            || deliveries_before != self.last_deliveries.len()
     }
 
     pub(crate) fn inbound(&self) -> &BTreeMap<Destination, Vec<Ticket>> {
@@ -221,6 +229,32 @@ impl TicketStore {
 mod tests {
     use super::*;
     use rand_core::OsRng;
+
+    /// Order 2005 item 3: a delivery record only throttles for
+    /// `TICKET_INTERVAL`, so past that it leaves the store.
+    #[test]
+    fn a_delivery_record_ages_out_after_the_interval() {
+        let mut store = TicketStore::default();
+        for n in 0..5_000u16 {
+            let mut destination = [0u8; 16];
+            destination[..2].copy_from_slice(&n.to_be_bytes());
+            store.mark_delivered(destination, 1_000.0);
+        }
+        assert!(!store.clean(1_000.0 + TICKET_INTERVAL as f64 - 1.0));
+        assert_eq!(store.entry_count(), 5_000, "inside the interval they stay");
+        assert!(store.clean(1_000.0 + TICKET_INTERVAL as f64 + 1.0));
+        assert_eq!(store.entry_count(), 0);
+    }
+
+    /// Order 2005 item 3: a record stamped by a clock that later stepped
+    /// back would otherwise outlive every interval.
+    #[test]
+    fn a_delivery_record_from_a_later_clock_ages_out() {
+        let mut store = TicketStore::default();
+        store.mark_delivered([3; 16], 4_000_000_000.0);
+        assert!(store.clean(1_000.0));
+        assert_eq!(store.entry_count(), 0);
+    }
 
     #[test]
     fn ticket_renewal_interval_and_grace_match_reference() {
