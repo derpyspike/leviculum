@@ -17968,6 +17968,51 @@ mod tests {
                 );
             }
 
+            /// Order 2002: the summary fires on its cadence only while a
+            /// counter moved. An idle daemon wrote a 700-byte all-zero line
+            /// every 10 s, about 6 MB a day of zeros; now the first cadence
+            /// states the baseline, a quiet cadence says nothing, and the
+            /// next movement speaks again.
+            #[test]
+            fn test_pkt_drop_summary_is_silent_while_nothing_moved() {
+                use crate::destination::DestinationType;
+                let mut transport = make_transport_enabled();
+                transport.register_interface(Box::new(MockInterface::new("if0", 1)));
+
+                // First cadence: the baseline, zeros included.
+                transport.clock.advance(10_001);
+                let ((), logs) = capture_core_logs(|| transport.poll());
+                assert!(
+                    logs.contains("PKT_DROP_SUMMARY"),
+                    "the first cadence states the baseline; logs:\n{logs}"
+                );
+
+                // Quiet cadences: nothing moved, nothing said.
+                for _ in 0..3 {
+                    transport.clock.advance(10_001);
+                    let ((), logs) = capture_core_logs(|| transport.poll());
+                    assert!(
+                        !logs.contains("PKT_DROP_SUMMARY"),
+                        "an unchanged summary is an unwritten line; logs:\n{logs}"
+                    );
+                }
+
+                // A drop moves a counter: the next cadence speaks.
+                transport
+                    .process_incoming(
+                        0,
+                        &make_plain_group_packet(DestinationType::Group, PacketType::Data, 1),
+                    )
+                    .unwrap();
+                transport.drain_events();
+                transport.clock.advance(10_001);
+                let ((), logs) = capture_core_logs(|| transport.poll());
+                assert!(
+                    logs.contains("PKT_DROP_SUMMARY") && logs.contains("plain_group_multihop=1"),
+                    "a moved counter brings the summary back; logs:\n{logs}"
+                );
+            }
+
             // OBS-2: the periodic summary surfaces the per-reason counts at the
             // PATH_TABLE cadence.
             #[test]
