@@ -1610,6 +1610,11 @@ impl PeerSyncEnvelope {
     }
 }
 
+/// How many peers [`InboundGate`] holds throttled at once. Past it the entry
+/// closest to lapsing goes: the throttle is a courtesy against one peer's
+/// repeated bad stamps, and each stamp batch is still validated regardless.
+const MAX_THROTTLED_PEERS: usize = 1_024;
+
 /// Inbound `/offer` gate state: which peers are throttled and until when
 /// (`throttled_peers`, `reference/LXMF/LXMF/LXMRouter.py:2286-2291`,
 /// `:2450-2452`; expired entries cleaned in `clean_throttled_peers`,
@@ -1662,6 +1667,20 @@ impl InboundGate {
     /// Throttle a peer that shipped invalid stamps
     /// (`LXMRouter.py:2450-2452`).
     pub fn throttle(&mut self, remote_hash: [u8; DESTINATION_LENGTH], now: u64) {
+        // A throttled peer that never offers again was never removed by
+        // `admit`, so lapsed entries go here.
+        self.throttled.retain(|_, until| now < *until);
+        if !self.throttled.contains_key(&remote_hash) && self.throttled.len() >= MAX_THROTTLED_PEERS
+        {
+            let closest = self
+                .throttled
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(peer, _)| *peer);
+            if let Some(closest) = closest {
+                self.throttled.remove(&closest);
+            }
+        }
         self.throttled
             .insert(remote_hash, now + PN_STAMP_THROTTLE_SECS);
     }

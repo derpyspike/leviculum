@@ -1793,3 +1793,26 @@ fn the_board_default_autopeer_depth_stays_four() {
     assert_eq!(AUTOPEER_MAXDEPTH_DEFAULT, 4);
     assert_eq!(PeeringConfig::default().autopeer_maxdepth, 4);
 }
+
+/// Order 2005 item 6: the inbound throttle stays bounded when more peers
+/// than the bound shipped invalid stamps, and lapsed entries leave.
+#[test]
+fn the_inbound_throttle_stays_bounded() {
+    let mut gate = InboundGate::default();
+    for n in 0..5_000u16 {
+        let mut peer = [0u8; 16];
+        peer[..2].copy_from_slice(&n.to_be_bytes());
+        gate.throttle(peer, u64::from(n));
+    }
+    assert!(gate.throttled.len() <= 1_024, "{}", gate.throttled.len());
+    let mut newest = [0u8; 16];
+    newest[..2].copy_from_slice(&4_999u16.to_be_bytes());
+    assert!(gate.is_throttled(&newest, 5_000));
+
+    gate.throttle([0xEE; 16], 5_000 + PN_STAMP_THROTTLE_SECS);
+    assert_eq!(
+        gate.throttled.len(),
+        1,
+        "lapsed entries left with the insert"
+    );
+}

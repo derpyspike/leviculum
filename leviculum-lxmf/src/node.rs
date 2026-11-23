@@ -393,6 +393,11 @@ pub struct IncomingResourceTransfer {
     pub progress: f32,
 }
 
+/// How many destinations can wait for a path at once. Past it one want is
+/// displaced; a message still queued for that destination makes it again on
+/// its next attempt, so the bound costs a delay and loses nothing.
+const MAX_WANTED_LINKS: usize = 256;
+
 /// LXMF delivery state layered directly on a [`NodeCore`].
 pub struct LxmfNode {
     delivery_destination: DestinationHash,
@@ -400,7 +405,9 @@ pub struct LxmfNode {
     /// Destinations whose link waits for a path. A want is spent by the link
     /// it starts: the router counts one delivery attempt per want, so a want
     /// that outlived its link would let every later announce or path answer
-    /// start an uncounted link (leviculum 1110).
+    /// start an uncounted link (leviculum 1110). At most
+    /// [`MAX_WANTED_LINKS`], and a message that ends takes its want along
+    /// ([`LxmfNode::release_want`]).
     wanted_links: BTreeSet<DestinationHash>,
     pending_links: BTreeMap<DestinationHash, LinkId>,
     link_destinations: BTreeMap<LinkId, DestinationHash>,
@@ -715,6 +722,10 @@ impl LxmfNode {
             return Err(LxmfNodeError::UnknownPeer);
         }
 
+        if !self.wanted_links.contains(&destination) && self.wanted_links.len() >= MAX_WANTED_LINKS
+        {
+            self.wanted_links.pop_first();
+        }
         self.wanted_links.insert(destination);
         if !node.has_path(&destination) {
             let mut output = LxmfNodeOutput {
@@ -729,6 +740,12 @@ impl LxmfNode {
 
         let (link_id, output) = self.start_direct_link(node, destination)?;
         Ok((DirectLinkState::Started(link_id), output))
+    }
+
+    /// Stop waiting for a path to `destination`: the last message that
+    /// wanted a link there has ended, so a later announce must not open one.
+    pub(crate) fn release_want(&mut self, destination: &DestinationHash) {
+        self.wanted_links.remove(destination);
     }
 
     fn start_direct_link<R, C, S>(
@@ -2573,6 +2590,30 @@ mod tests {
                 if received.message_id == resource.message_id
                     && received.content.len() == 1_200
         )));
+    }
+
+    /// Order 2005 item 6: wants stay bounded however many pathless
+    /// destinations are asked for, and the newest want is the one kept.
+    #[test]
+    fn wanted_links_stay_bounded() {
+        let (mut node, mut lxmf, _source, _source_hash) = setup();
+        let mut last = DestinationHash::new([0; 16]);
+        for n in 0..600u16 {
+            let mut bytes = [0xD0; 16];
+            bytes[..2].copy_from_slice(&n.to_be_bytes());
+            last = DestinationHash::new(bytes);
+            node.remember_identity(last, identity_from(7));
+            let (state, _) = lxmf
+                .ensure_direct_link(&mut node, last)
+                .expect("a known key asks for a path");
+            assert!(matches!(state, DirectLinkState::PathRequested));
+        }
+        assert!(
+            lxmf.wanted_links.len() <= 256,
+            "{}",
+            lxmf.wanted_links.len()
+        );
+        assert!(lxmf.wanted_links.contains(&last));
     }
 
     #[test]
