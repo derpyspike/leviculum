@@ -2699,3 +2699,70 @@ fn a_mailbox_knowing_more_nodes_than_the_local_client_path_cap_goes_quiet() {
          asks for anything; per tick: {per_tick:?}"
     );
 }
+
+/// Order 2022 (audit of 2002 finding 7): an orphaned propagation node whose
+/// path request the 20 s throttle held back is NOT forgotten — nothing went
+/// out, so nothing can answer and recreate it. It stays known until the
+/// interval opens, is asked then, and only that real request forgets it
+/// (the one-shot recovery a verified announce completes).
+#[test]
+fn audit2002_a_throttled_orphan_is_not_forgotten_unasked() {
+    let client_identity = identity(5);
+    let client_identity_hash = *client_identity.hash();
+    let delivery =
+        LxmfNode::delivery_destination(identity_copy(&client_identity)).expect("delivery");
+    let propagation = PropagationTransport::destination(identity_copy(&client_identity))
+        .expect("propagation client");
+    let (mut client_node, clock) = node_and_clock();
+    let lxmf = LxmfNode::register(&mut client_node, delivery, LxmfNodeConfig::default())
+        .expect("register delivery");
+    let propagation = PropagationTransport::register(&mut client_node, propagation)
+        .expect("register propagation client");
+    let mut router = LxmfRouter::new(lxmf, client_identity_hash, RouterConfig::default());
+    router
+        .enable_propagation_client(propagation, PropagationClientConfig::default())
+        .expect("matching propagation identity");
+
+    let server_destination = Destination::new(
+        Some(identity(6)),
+        Direction::In,
+        DestinationType::Single,
+        APP_NAME,
+        &[PROPAGATION_ASPECT],
+    )
+    .expect("server propagation destination");
+    let server_hash = *server_destination.hash();
+
+    // The last request for this destination is inside the 20 s interval.
+    let _ = client_node.request_path(&server_hash);
+    assert!(router.restore_known_propagation_node(KnownPropagationNode {
+        destination: server_hash,
+        announce: PropagationNodeAnnounce::decode(&propagation_announce())
+            .expect("propagation metadata"),
+    }));
+    assert!(client_node
+        .storage()
+        .get_identity(server_hash.as_bytes())
+        .is_none());
+
+    let _ = router.tick(&mut client_node).expect("tick");
+    assert!(
+        router.known_propagation_node(&server_hash).is_some(),
+        "an orphan may be forgotten only after a request for it really went out"
+    );
+
+    // The interval opens: the refresh really asks now, and only then runs
+    // the one-shot forget a verified announce recovers from.
+    clock.set(clock.get() + 20_001);
+    let ticked = router
+        .tick(&mut client_node)
+        .expect("tick past the interval");
+    assert!(
+        !ticked.core.actions.is_empty(),
+        "once the throttle allows, the refresh puts the request on the wire"
+    );
+    assert!(
+        router.known_propagation_node(&server_hash).is_none(),
+        "with the request out, recovery is one-shot as before"
+    );
+}

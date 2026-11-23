@@ -10191,16 +10191,28 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         on_interface: Option<usize>,
         tag: &[u8; TRUNCATED_HASHBYTES],
     ) -> Result<(), TransportError> {
-        let now = self.clock.now_ms();
         self.distrust_offline_path(dest_hash);
 
         // Rate limiting
-        if let Some(last_request) = self.storage.get_path_request_time(dest_hash) {
-            if now.saturating_sub(last_request) < PATH_REQUEST_MIN_INTERVAL_MS {
-                return Ok(());
-            }
+        if !self.path_request_due(dest_hash) {
+            return Ok(());
         }
         self.send_path_request(dest_hash, on_interface, None, tag)
+    }
+
+    /// Whether [`Self::request_path`] would transmit now, or hold the
+    /// request under the per-destination minimum interval
+    /// ([`PATH_REQUEST_MIN_INTERVAL_MS`]). The throttled call returns `Ok`
+    /// either way, so a caller whose follow-up work is only correct after
+    /// a request really left (the orphan refresh forgetting a propagation
+    /// node, order 2022, audit of 2002 finding 7) asks this first.
+    pub fn path_request_due(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> bool {
+        match self.storage.get_path_request_time(dest_hash) {
+            Some(last_request) => {
+                self.clock.now_ms().saturating_sub(last_request) >= PATH_REQUEST_MIN_INTERVAL_MS
+            }
+            None => true,
+        }
     }
 
     /// [`request_path`](Self::request_path) without the per-destination
