@@ -781,9 +781,6 @@ impl Engine {
                     name,
                     path_response: path_response || self.replayed == Some(destination),
                 });
-                if self.kept_beyond_memory {
-                    self.kept_due.insert(destination);
-                }
             }
             RouterEvent::PropagationSyncComplete(result) => {
                 self.emit(OutboxEvent::SyncDone {
@@ -2249,6 +2246,21 @@ impl Engine {
         event: &NodeEvent,
     ) -> TickOutput {
         let mut out = TickOutput::empty();
+        // A delivery announce brings a sender's key, on a client of a home
+        // node as on a full one: what the store still keeps of that sender
+        // can be checked now.
+        if let NodeEvent::AnnounceReceived { announce, .. } = event {
+            if self.kept_beyond_memory
+                && announce.name_hash()
+                    == &leviculum_core::Destination::compute_name_hash(
+                        leviculum_lxmf::node::APP_NAME,
+                        &[leviculum_lxmf::node::DELIVERY_ASPECT],
+                    )
+            {
+                self.kept_due
+                    .insert(*announce.destination_hash().as_bytes());
+            }
+        }
         // A position the mesh announces needs no router and no
         // destination of ours (1302): a client of a home node shows it as
         // the home node does.
@@ -4937,6 +4949,104 @@ mod tests {
         assert!(settled, "the shed message got no verdict");
         assert!(store.unverified().expect("rows").is_empty());
         assert_eq!(engine.held_bytes, held_total(&engine));
+    }
+
+    /// A client of a home node (the phone, the M9) takes the same way: the
+    /// senders at start, a page per sender, and a sender's announce brings
+    /// its kept messages to their verdict.
+    #[test]
+    fn a_home_client_settles_a_kept_message_when_the_announce_comes() {
+        use leviculum_core::transport::InterfaceId;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = Engine::client([3; 16]);
+        let start = core.now_ms();
+        let _ = engine.on_tick(&mut core, start);
+        let _ = drain(&mut engine);
+        let sender = leviculum_std::generate_identity();
+        let source = delivery_address(&sender).expect("address");
+        engine.submit(Command::KeptSources {
+            sources: vec![source],
+        });
+        let _ = engine.on_tick(&mut core, start + 1);
+        assert!(drain(&mut engine)
+            .iter()
+            .any(|event| *event == OutboxEvent::KeptReadable { source }));
+        engine.submit(Command::Verify {
+            message_id: [0x59; 32],
+            source,
+            packed: vec![0; 8],
+        });
+        let _ = engine.on_tick(&mut core, start + 2);
+        assert!(
+            !drain(&mut engine)
+                .iter()
+                .any(|event| matches!(event, OutboxEvent::Verified { .. })),
+            "no verdict before the key"
+        );
+        let app_data = leviculum_lxmf::announce::delivery(Some(b"real"), None);
+        let bytes = announce_bytes(&sender, "lxmf", &["delivery"], &app_data);
+        let out = core.handle_packet(InterfaceId(0), &bytes);
+        for event in &out.events {
+            let _ = engine.on_event(&mut core, event);
+        }
+        let _ = engine.on_tick(&mut core, start + 3);
+        let events = drain(&mut engine);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, OutboxEvent::Verified { message_id, .. } if *message_id == [0x59; 32])));
+        assert!(
+            events
+                .iter()
+                .any(|event| *event == OutboxEvent::KeptReadable { source }),
+            "the next page is asked for: {events:?}"
+        );
+    }
+
+    /// An announce of another aspect names no sender to read back.
+    #[test]
+    fn only_a_delivery_announce_asks_for_kept_messages() {
+        use leviculum_core::transport::InterfaceId;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut core = core(dir.path());
+        let mut engine = Engine::client([3; 16]);
+        let start = core.now_ms();
+        let _ = engine.on_tick(&mut core, start);
+        engine.submit(Command::KeptSources {
+            sources: vec![[0x60; 16]],
+        });
+        let _ = engine.on_tick(&mut core, start + 1);
+        let _ = drain(&mut engine);
+        let peer = leviculum_std::generate_identity();
+        let bytes = announce_bytes(&peer, "other", &["thing"], b"x");
+        let out = core.handle_packet(InterfaceId(0), &bytes);
+        for event in &out.events {
+            let _ = engine.on_event(&mut core, event);
+        }
+        assert!(engine.kept_due.is_empty());
+    }
+
+    /// The memory of settled ids has its bound, a message held twice is held
+    /// once, and an empty start list changes nothing.
+    #[test]
+    fn the_settled_memory_is_bounded_and_a_repeat_is_held_once() {
+        let mut engine = engine();
+        for n in 0..SETTLED_REMEMBERED as u32 + 8 {
+            let mut id = [0x5A; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            engine.settle(id, [1; 16], true);
+        }
+        assert_eq!(engine.settled_recently.len(), SETTLED_REMEMBERED);
+        engine.hold([0x5B; 32], [2; 16], vec![0; 8]);
+        engine.hold([0x5B; 32], [2; 16], vec![0; 8]);
+        assert_eq!(engine.unheard[&[2; 16]].messages.len(), 1);
+        assert_eq!(engine.held_bytes, 8);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = core(dir.path());
+        let mut fresh = Engine::client([3; 16]);
+        fresh.kept_sources(&core, Vec::new());
+        assert!(!fresh.kept_beyond_memory);
     }
 
     /// A store that keeps handing the same page back (its write failed)

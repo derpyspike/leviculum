@@ -1291,7 +1291,8 @@ for a while has its reason on screen. `$LNMSG_HOME/tui.log` holds the same
 story in words, at `info` for Loquax's targets (`RUST_LOG` replaces the
 filter): one `SEND leg= to= state= elapsed_ms=` line per step of each leg
 (`path_wait`, `queued`, `sending`, `sent`, `proof`, `no_proof`, `failed`),
-`PATH found to= hops= requests= wait_ms=` or `PATH not_found`, and one
+`PATH found to= hops= requests= wait_ms=`, `PATH not_found` or
+`PATH gave_up to= requests= wait_ms=`, and one
 `RPC path_table` line per call to the daemon with its result. Leaving
 gives a running send up to a second to read what the engine already said,
 so a script that quits on the proof still logs the leg's `sending` and
