@@ -1795,21 +1795,38 @@ fn the_board_default_autopeer_depth_stays_four() {
 }
 
 /// Order 2005 item 6: the inbound throttle stays bounded when more peers
-/// than the bound shipped invalid stamps, and lapsed entries leave.
+/// than the bound shipped invalid stamps inside one throttle time, the
+/// entry closest to lapsing is the one displaced, and lapsed entries leave.
 #[test]
 fn the_inbound_throttle_stays_bounded() {
+    let peer = |n: u16| {
+        let mut bytes = [0u8; 16];
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        bytes
+    };
     let mut gate = InboundGate::default();
-    for n in 0..5_000u16 {
-        let mut peer = [0u8; 16];
-        peer[..2].copy_from_slice(&n.to_be_bytes());
-        gate.throttle(peer, u64::from(n));
+    gate.throttle(peer(0), 0);
+    for n in 1..MAX_THROTTLED_PEERS as u16 {
+        gate.throttle(peer(n), 1);
     }
-    assert!(gate.throttled.len() <= 1_024, "{}", gate.throttled.len());
-    let mut newest = [0u8; 16];
-    newest[..2].copy_from_slice(&4_999u16.to_be_bytes());
-    assert!(gate.is_throttled(&newest, 5_000));
+    assert_eq!(gate.throttled.len(), MAX_THROTTLED_PEERS);
+    gate.throttle(peer(1), 1);
+    assert_eq!(
+        gate.throttled.len(),
+        MAX_THROTTLED_PEERS,
+        "a refresh adds none"
+    );
+    gate.throttle(peer(5_000), 1);
+    assert_eq!(gate.throttled.len(), MAX_THROTTLED_PEERS);
+    assert!(!gate.is_throttled(&peer(0), 1), "closest to lapsing goes");
+    assert!(gate.is_throttled(&peer(5_000), 1));
 
-    gate.throttle([0xEE; 16], 5_000 + PN_STAMP_THROTTLE_SECS);
+    for n in 6_000..11_000u16 {
+        gate.throttle(peer(n), 2);
+    }
+    assert!(gate.throttled.len() <= MAX_THROTTLED_PEERS);
+
+    gate.throttle([0xEE; 16], 2 + PN_STAMP_THROTTLE_SECS);
     assert_eq!(
         gate.throttled.len(),
         1,
