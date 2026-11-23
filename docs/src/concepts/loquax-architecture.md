@@ -309,7 +309,7 @@ that vanished.
 Terminal states remove the entry from the outbound map
 (`remove_outbound`, `leviculum-lxmf/src/router.rs:1041-1044`; call sites at
 `:888`, `:1334`, `:1369` and five in the propagation runtime, among them
-`leviculum-lxmf/src/router/propagation_runtime.rs:1065`). If the client does
+`leviculum-lxmf/src/router/propagation_runtime.rs:1005`). If the client does
 not capture the `Message` at `enqueue` time it cannot render its own sent
 message afterwards, and it cannot offer a retry button.
 `MAX_DELIVERY_ATTEMPTS` is 5 (`leviculum-lxmf/src/router.rs:48`).
@@ -325,7 +325,7 @@ router's or you get `RouterError::IdentityMismatch`
 (`leviculum-lxmf/src/router.rs:770-772`).
 
 Node discovery is automatic from announces (`remember_announce`,
-`leviculum-lxmf/src/propagation_client.rs:384-400`, driven from the
+`leviculum-lxmf/src/propagation_client.rs:387-403`, driven from the
 announce arm at `:733-742`), and the decoded announce carries `enabled`,
 `transfer_limit_kb`, `sync_limit_kb`, `stamp_cost`, `peering_cost` and
 `metadata` (`PropagationNodeAnnounce`,
@@ -351,7 +351,7 @@ node the caller named is never swapped: it is waited for, and its attempts
 run out against it, as the reference keeps the node its caller set (1332: a
 group's fresh engine, without a path yet to the home's node, had moved its
 copies to another announced node without a word)
-(`leviculum-lxmf/src/router/propagation_runtime.rs:979-1042`).
+(`leviculum-lxmf/src/router/propagation_runtime.rs:919-982`).
 
 What the router will not do:
 

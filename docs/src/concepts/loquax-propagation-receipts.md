@@ -56,7 +56,7 @@ The **recipient** acknowledges, inside the `lev` namespace
 - messages that **arrived by propagation**: our router hands them on as
   `DeliveryMethod::Propagated` (`leviculum-lxmf/src/message.rs:25-30`,
   set where a collected message is unpacked,
-  `leviculum-lxmf/src/router/propagation_runtime.rs:1741`), as the
+  `leviculum-lxmf/src/router/propagation_runtime.rs#deliver_unstamped`), as the
   reference does with `method=LXMessage.PROPAGATED`
   (`LXMRouter.py:2508`); and
 - whose sender set **capability bit 2**.

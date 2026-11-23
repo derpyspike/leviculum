@@ -941,7 +941,8 @@ fn responder_handshake_death_reports_the_age_it_has() {
 
 /// A shared instance's `first_hop_timeout` RPC answers any finite float, and
 /// the std decoder saturates e.g. 1e300 s to u64::MAX milliseconds
-/// (`leviculum-std/src/rpc/mod.rs:372-375`). The core must survive that
+/// (`leviculum-std/src/rpc/mod.rs#first_hop_timeout_ms_from_answer`). The
+/// core must survive that
 /// answer: pricing the establishment window and running the maintenance tick
 /// must not overflow (debug builds panic on `+`/`*` overflow).
 #[test]
