@@ -18,10 +18,11 @@ const PACKET_HASH_SIZE: usize = 32;
 /// Decode a packet_hashlist msgpack blob, in the file's order, each hash
 /// once.
 ///
-/// The order is the point: our own file lists the newer generation first,
-/// and a reload under a ceiling keeps the head of this list. A sorted set
-/// here kept the numerically smallest hashes instead. The reference writes
-/// its set in no particular order, for which any half is as good.
+/// The order is the point: our own file lists hashes newest first by arrival,
+/// across both generations, and a reload under a ceiling keeps the head of
+/// this list. A sorted set here kept the numerically smallest hashes instead.
+/// The reference writes its set in no particular order, for which any half
+/// is as good.
 pub(crate) fn decode_packet_hashlist(data: &[u8]) -> Result<Vec<[u8; 32]>> {
     let value: rmpv::Value = rmpv::decode::read_value(&mut &data[..])
         .map_err(|e| Error::Serialization(format!("msgpack decode error: {e}")))?;

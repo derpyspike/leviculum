@@ -13,6 +13,7 @@
 //! (called at shutdown from the driver). Ratchet data uses write-through
 //! persistence (written immediately on each update).
 
+use indexmap::IndexSet;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,7 +46,7 @@ use leviculum_core::ratchet_store::RatchetStore;
 /// file-based key-value storage for ratchets.
 /// Default packet hash capacity for FileStorage (100k entries).
 /// Two-generation rotation: each generation holds up to cap/2 entries.
-/// At 32 bytes/entry × 1.5x HashSet overhead ≈ 4.8 MB max.
+/// At 32 bytes/entry × 1.6x IndexSet overhead ≈ 5.1 MB max.
 ///
 /// `pub(crate)` so the RPC census test can assert the daemon reports THIS
 /// cap and not `HASHLIST_MAXSIZE`, which is the inner `MemoryStorage`'s and
@@ -80,8 +81,10 @@ pub struct Storage {
     // those memory let go of back into it from disk.
     known_dest_cap: usize,
     // Packet hash state (two-generation rotation)
-    packet_cache: HashSet<[u8; 32]>,
-    packet_cache_prev: HashSet<[u8; 32]>,
+    // In order of arrival, so a reload under a ceiling keeps the newest
+    // hashes and not an arbitrary part of a generation.
+    packet_cache: IndexSet<[u8; 32]>,
+    packet_cache_prev: IndexSet<[u8; 32]>,
     packet_hash_cap: usize,
     packet_hashes_dirty: bool,
     identities_dirty: bool,
@@ -189,7 +192,7 @@ impl Storage {
 
         // Load packet_hashlist via store
         let mut ph_store = FilePacketHashStore::new(&base_path);
-        let packet_cache: HashSet<[u8; 32]> = match ph_store.load_all() {
+        let packet_cache: IndexSet<[u8; 32]> = match ph_store.load_all() {
             Ok(hashes) => {
                 if !hashes.is_empty() {
                     tracing::info!("Loaded {} packet hashes from storage", hashes.len());
@@ -197,15 +200,14 @@ impl Storage {
                 // The file holds both generations, the newer first; a file
                 // written under a larger ceiling (the desktop 100 000 a
                 // client ran before order 1586) comes in as one generation
-                // of this one.
-                hashes
-                    .into_iter()
-                    .take((packet_hash_cap / 2).max(1))
-                    .collect()
+                // of this one. The file is newest first, memory oldest first.
+                let mut newest: Vec<[u8; 32]> = hashes;
+                newest.truncate((packet_hash_cap / 2).max(1));
+                newest.into_iter().rev().collect()
             }
             Err(e) => {
                 tracing::warn!("Failed to load packet_hashlist: {e}");
-                HashSet::new()
+                IndexSet::new()
             }
         };
 
@@ -262,7 +264,7 @@ impl Storage {
             known_dest_entries: Arc::new(known_dest_entries),
             known_dest_cap,
             packet_cache,
-            packet_cache_prev: HashSet::new(),
+            packet_cache_prev: IndexSet::new(),
             packet_hash_cap,
             packet_hashes_dirty: false,
             identities_dirty: false,
@@ -967,7 +969,8 @@ impl Storage {
             let hashes: Vec<[u8; 32]> = self
                 .packet_cache
                 .iter()
-                .chain(self.packet_cache_prev.iter())
+                .rev()
+                .chain(self.packet_cache_prev.iter().rev())
                 .copied()
                 .collect();
             Some((self.packet_hashes_gen, hashes))
@@ -1059,7 +1062,7 @@ impl Storage {
 // for ratchet compatibility.
 
 impl leviculum_core::traits::Storage for Storage {
-    // Packet Dedup (own HashSet, not inner MemoryStorage)
+    // Packet Dedup (own IndexSets, not inner MemoryStorage)
     fn has_packet_hash(&self, hash: &[u8; 32]) -> bool {
         self.packet_cache.contains(hash) || self.packet_cache_prev.contains(hash)
     }
@@ -1500,25 +1503,26 @@ impl leviculum_core::traits::Storage for Storage {
         let mut s = String::new();
         let mut total = 0u64;
 
-        // packet_cache: HashSet<[u8; 32]>, 1.5x overhead
+        // packet_cache: IndexSet<[u8; 32]>, a stored hash per entry and an
+        // index table, 1.6x overhead
         let n = self.packet_cache.len();
         let raw = (n * 32) as u64;
-        let est = raw * 3 / 2;
+        let est = raw * 8 / 5;
         total += est;
         let _ = writeln!(
             s,
-            "packet_cache: {} entries, raw {} bytes, estimated {} bytes (HashSet 1.5x)",
+            "packet_cache: {} entries, raw {} bytes, estimated {} bytes (IndexSet 1.6x)",
             n, raw, est
         );
 
-        // packet_cache_prev: HashSet<[u8; 32]>, 1.5x
+        // packet_cache_prev: IndexSet<[u8; 32]>, 1.6x
         let n = self.packet_cache_prev.len();
         let raw = (n * 32) as u64;
-        let est = raw * 3 / 2;
+        let est = raw * 8 / 5;
         total += est;
         let _ = writeln!(
             s,
-            "packet_cache_prev: {} entries, raw {} bytes, estimated {} bytes (HashSet 1.5x)",
+            "packet_cache_prev: {} entries, raw {} bytes, estimated {} bytes (IndexSet 1.6x)",
             n, raw, est
         );
 
@@ -2732,7 +2736,7 @@ mod tests {
 
         let (dump, total) = CoreStorage::diagnostic_dump(&storage);
         assert!(
-            dump.contains("HashSet 1.5x"),
+            dump.contains("IndexSet 1.6x"),
             "should report HashSet overhead"
         );
         assert!(
@@ -2915,6 +2919,35 @@ mod tests {
         );
         assert!(!file(1).exists(), "the displaced ratchet kept its file");
         assert!(file(2).exists() && file(3).exists());
+    }
+
+    /// Audit of order 2005: with the newer generation below `cap / 2`, the
+    /// rest of the reload comes from the newest end of the older one.
+    #[test]
+    fn audit_a_reload_keeps_the_newest_by_arrival_inside_a_generation() {
+        let td = tempfile::tempdir().unwrap();
+        let hash = |n: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&n.to_be_bytes());
+            bytes
+        };
+        {
+            let mut storage =
+                Storage::new_with_limits(td.path(), TableCaps::desktop(), 2_000).unwrap();
+            for n in 0..1_500u32 {
+                CoreStorage::add_packet_hash(&mut storage, hash(n));
+            }
+            CoreStorage::flush(&mut storage);
+        }
+        let storage = Storage::new_with_limits(td.path(), TableCaps::desktop(), 2_000).unwrap();
+        let lost = (500..1_500u32)
+            .filter(|n| !CoreStorage::has_packet_hash(&storage, &hash(*n)))
+            .count();
+        assert_eq!(lost, 0, "{lost} of the newest 1000 hashes were lost");
+        let oldest_kept = (0..500u32)
+            .filter(|n| CoreStorage::has_packet_hash(&storage, &hash(*n)))
+            .count();
+        assert_eq!(oldest_kept, 0, "the cap holds 1000 after a reload");
     }
 
     /// Audit of order 2005: a client's own displacement and expiry forget
