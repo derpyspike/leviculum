@@ -1301,3 +1301,6 @@ render-walk-quick	label_overlap	globe-erg-pinch-12-14-1224x2197-f015	4fa1fe818	o
 render-walk-quick	label_overlap	globe-erg-pinch-12-14-1224x2197-rest	4fa1fe818	order 1994
 load-walk	screen_first	load:in-out-in:1120x700	4fa1fe818	order 1994
 load-walk-quick	screen_first	load:in-out-in:1120x700	4fa1fe818	order 1994
+render-walk	label_inside_view	globe-ladder-1080x2400-bani-z10000	451100636	order 2000
+render-walk	label_inside_view	globe-ladder-1224x2197-bani-z10000	451100636	order 2000
+render-walk	label_overlap	globe-jump-street-to-z5-1080x2400-f000	451100636	order 2000
