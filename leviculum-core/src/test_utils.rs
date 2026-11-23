@@ -24,9 +24,11 @@ impl MockClock {
         Self(Cell::new(ms))
     }
 
-    /// Advance time by the given number of milliseconds.
+    /// Advance time by the given number of milliseconds. Saturating: a test
+    /// stepping past a hostile-value window (`u64::MAX`) pins the end of
+    /// time rather than a panic of its own.
     pub(crate) fn advance(&self, ms: u64) {
-        self.0.set(self.0.get() + ms);
+        self.0.set(self.0.get().saturating_add(ms));
     }
 
     /// Set time to an absolute value.

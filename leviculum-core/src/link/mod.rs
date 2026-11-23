@@ -1235,11 +1235,18 @@ impl Link {
             // first_hop_timeout = MTU * per_byte_latency + DEFAULT_PER_HOP_TIMEOUT
             // We split it: first_hop_timeout_extra_ms carries the MTU*latency part,
             // and the base per_hop_timeout is folded into the hops term.
-            self.first_hop_timeout_extra_ms + ESTABLISHMENT_TIMEOUT_PER_HOP_MS * (hops + 1)
+            // Saturating: a shared instance's `first_hop_timeout` RPC answer
+            // is attacker-sized (the std decoder saturates a float like
+            // 1e300 s to `u64::MAX` ms), and any stored extra must yield a
+            // finite window instead of a debug panic or a release wrap.
+            self.first_hop_timeout_extra_ms
+                .saturating_add(ESTABLISHMENT_TIMEOUT_PER_HOP_MS.saturating_mul(hops + 1))
         } else {
-            ESTABLISHMENT_TIMEOUT_PER_HOP_MS * hops + ESTABLISHMENT_RESPONDER_BONUS_MS
+            ESTABLISHMENT_TIMEOUT_PER_HOP_MS
+                .saturating_mul(hops)
+                .saturating_add(ESTABLISHMENT_RESPONDER_BONUS_MS)
         };
-        base + base * self.establishment_jitter_permille as u64 / 1000
+        base.saturating_add(base.saturating_mul(self.establishment_jitter_permille as u64) / 1000)
     }
 
     /// Re-draw the establishment jitter (Codeberg #129). Called on every

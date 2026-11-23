@@ -938,3 +938,29 @@ fn responder_handshake_death_reports_the_age_it_has() {
          age.\n--- logs ---\n{logs}"
     );
 }
+
+/// A shared instance's `first_hop_timeout` RPC answers any finite float, and
+/// the std decoder saturates e.g. 1e300 s to u64::MAX milliseconds
+/// (`leviculum-std/src/rpc/mod.rs:372-375`). The core must survive that
+/// answer: pricing the establishment window and running the maintenance tick
+/// must not overflow (debug builds panic on `+`/`*` overflow).
+#[test]
+fn audit2030_an_absurd_first_hop_answer_does_not_overflow_the_window() {
+    let (_responder, dest_hash, signing_key) = make_responder();
+    let mut initiator = make_initiator();
+    let _iface = add_iface(&mut initiator, "I_mesh");
+
+    let (link_id, _routed, _out) = initiator
+        .connect_with_first_hop_timeout(dest_hash, &signing_key, Some(u64::MAX))
+        .expect("connect with an absurd first-hop answer");
+
+    let timeout_ms = initiator
+        .link(&link_id)
+        .expect("pending link")
+        .establishment_timeout_ms();
+    initiator
+        .transport()
+        .clock()
+        .advance(timeout_ms.saturating_add(1));
+    let _ = initiator.handle_timeout();
+}
