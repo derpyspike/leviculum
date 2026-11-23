@@ -3031,6 +3031,9 @@ load-walk *ARGS:
 # a way played twice gives the same walk, a shifted input time fails
 # the equivalence. The load walk's quick and full sets play the
 # committed ways (patchwork, settle-ladder), so they run there too.
+# Stage 0c (1991): with no mode it walks the matrix, every way on the
+# stores it declares, and a declared store that is absent fails by name;
+# `--grow SEED --minutes N --out DIR` leaves a seeded lived-in store.
 # Parser, player, recorder: loquax/tests/support/ux_way.rs. A measuring
 # tool, never in `guards`.
 [doc('Play a way (.uxt) on the window real path and judge it (1989)')]

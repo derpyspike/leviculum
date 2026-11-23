@@ -6,6 +6,7 @@ window 640x480
 scale 1.5
 view 52.4715 13.3 z13000
 store fresh
+stores own default lived:lew-2026-11-16 lived:lew-2026-11-17
 source throttle 4000 10
 theme dark
 autoload on

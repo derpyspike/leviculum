@@ -29,8 +29,13 @@ use super::load_walk::{
 pub struct WayHead {
     /// The store by NAME ([`store_recipe`]), never a path: `fresh`,
     /// `patchwork-<n>`, `ladder-<n>`, or `outside` — the lived store of
-    /// a flight dump (order 1990), which only plays with `--store`.
+    /// a flight dump (order 1990), which only plays with `--store`;
+    /// since order 1991 also `grown-small`, `grown-<seed>-<minutes>` and
+    /// `lived:<name>`.
     pub store: String,
+    /// The `stores` line (order 1991): the stores of this way's matrix,
+    /// as written ([`expand_stores`]). Empty when the way declares none.
+    pub stores: Vec<String>,
     /// The source's rate in bytes a second (0 for full speed) and the
     /// latency to each first byte. In the file: `source local` or
     /// `source throttle <kB/s> <latency_ms>`.
@@ -195,6 +200,8 @@ const MAX_THROTTLE_KBPS: u64 = 10_000_000;
 const MAX_LATENCY_MS: u64 = 60_000;
 /// The most regions a named store is cut into.
 const MAX_STORE_REGIONS: usize = 64;
+/// The longest wander a grown store's name may ask for.
+const MAX_GROWN_MINUTES: u32 = 240;
 /// The latitude Web Mercator ends at.
 const MAX_LAT: f64 = 85.051_13;
 /// The longest rest label.
@@ -269,8 +276,24 @@ fn store_of(line: usize, word: Option<&str>) -> Result<String, WayError> {
     let Some(name) = word else {
         return err(line, "the store's name is missing");
     };
+    if let Ok(StoreRecipe::Grown(_, minutes)) = store_recipe(name) {
+        if !(1..=MAX_GROWN_MINUTES).contains(&minutes) {
+            return err(
+                line,
+                format!(
+                    "the store {name} grows {minutes} minutes, outside 1 to {MAX_GROWN_MINUTES}"
+                ),
+            );
+        }
+    }
     let count = match store_recipe(name) {
-        Ok(StoreRecipe::Fresh | StoreRecipe::Outside) => 1,
+        Ok(
+            StoreRecipe::Fresh
+            | StoreRecipe::Outside
+            | StoreRecipe::GrowGround
+            | StoreRecipe::Grown(..)
+            | StoreRecipe::Lived(_),
+        ) => 1,
         Ok(StoreRecipe::Patchwork(n) | StoreRecipe::Ladder(n)) => n,
         Err(e) => return err(line, e),
     };
@@ -293,6 +316,7 @@ pub fn parse_way(name: &str, text: &str) -> Result<Way, WayError> {
     let mut scale = None;
     let mut view = None;
     let mut store = None;
+    let mut stores: Option<Vec<String>> = None;
     let mut source = None;
     let mut theme = None;
     let mut autoload = None;
@@ -468,6 +492,20 @@ pub fn parse_way(name: &str, text: &str) -> Result<Way, WayError> {
             }
             "store" if store.is_some() => return dup(n, "store"),
             "store" => store = Some(store_of(n, words.next())?),
+            "stores" if stores.is_some() => return dup(n, "stores"),
+            "stores" => {
+                let mut list = Vec::new();
+                for word in words.by_ref() {
+                    if !matches!(word, "own" | "default" | "empty") {
+                        store_of(n, Some(word))?;
+                    }
+                    list.push(word.to_string());
+                }
+                if list.is_empty() {
+                    return err(n, "the stores line names no store");
+                }
+                stores = Some(list);
+            }
             "source" if source.is_some() => return dup(n, "source"),
             "source" => match words.next() {
                 Some("local") => source = Some((0u64, 0u64)),
@@ -520,6 +558,7 @@ pub fn parse_way(name: &str, text: &str) -> Result<Way, WayError> {
         name: name.to_string(),
         head: WayHead {
             store,
+            stores: stores.unwrap_or_default(),
             rate,
             latency_ms,
             deg: (lat, lon),
@@ -551,6 +590,9 @@ impl Walk {
         out.push_str(&format!("scale {}\n", h.scale));
         out.push_str(&format!("view {} {} z{}\n", h.deg.0, h.deg.1, h.zoom_milli));
         out.push_str(&format!("store {}\n", h.store));
+        if !h.stores.is_empty() {
+            out.push_str(&format!("stores {}\n", h.stores.join(" ")));
+        }
         match (h.rate, h.latency_ms) {
             (0, 0) => out.push_str("source local\n"),
             (rate, latency) => {
@@ -840,6 +882,255 @@ pub fn way_rules(played: &Played) -> Vec<Verdict> {
         zoom: String::new(),
     });
     out
+}
+
+/// The small grown store every test run builds (order 1991): seed and
+/// minutes of its wander.
+pub const GROWN_SMALL: (u64, u32) = (1, 1);
+/// The two window sizes a store under `LOQUAX_UX_STORES` is walked at.
+pub const LIVED_WINDOWS: [(u32, u32); 2] = [(2560, 1377), (3840, 2097)];
+
+thread_local! {
+    /// A test's own stores root, so it need not set the process's
+    /// environment under other running tests.
+    static STORES_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Where lived stores are: a test's own root, else `LOQUAX_UX_STORES`.
+pub fn stores_root() -> Option<PathBuf> {
+    STORES_ROOT
+        .with(|r| r.borrow().clone())
+        .or_else(|| std::env::var_os("LOQUAX_UX_STORES").map(PathBuf::from))
+}
+
+/// The directory of the lived store `name`, or an error that names it.
+pub fn lived_dir(name: &str) -> Result<PathBuf, String> {
+    let Some(root) = stores_root() else {
+        return Err(format!(
+            "the store lived:{name} is missing: LOQUAX_UX_STORES is not set"
+        ));
+    };
+    let dir = root.join(name);
+    if !dir.is_dir() {
+        return Err(format!(
+            "the store lived:{name} is missing: no directory {}",
+            dir.display()
+        ));
+    }
+    Ok(dir)
+}
+
+/// The names of the stores present under `root`, sorted.
+pub fn lived_present(root: Option<&Path>) -> Vec<String> {
+    let Some(entries) = root.and_then(|r| std::fs::read_dir(r).ok()) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A way's `stores` line as concrete store names, in order, each once.
+/// `own` is the header's store, `empty` is `fresh`, and `default` is
+/// `fresh`, `grown-small` and every store present under `root`. A way
+/// that declares nothing has the default.
+pub fn expand_stores(head: &WayHead, root: Option<&Path>) -> Vec<String> {
+    let default = ["default".to_string()];
+    let words: &[String] = match head.stores.is_empty() {
+        true => &default,
+        false => &head.stores,
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    };
+    for word in words {
+        match word.as_str() {
+            "own" => add(head.store.clone()),
+            "empty" => add("fresh".into()),
+            "default" => {
+                add("fresh".into());
+                add("grown-small".into());
+                for name in lived_present(root) {
+                    add(format!("lived:{name}"));
+                }
+            }
+            other => add(other.to_string()),
+        }
+    }
+    out
+}
+
+/// One cell of the matrix: a way on a store at a window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub store: String,
+    pub size: (u32, u32),
+    pub scale: f32,
+}
+
+/// The cells of a way: a lived store at both [`LIVED_WINDOWS`] at scale
+/// 1, any other store at the way's own window. A lived store that is not
+/// under `root` is returned in the second list, by name.
+pub fn matrix_cells(way: &Way, root: Option<&Path>) -> (Vec<Cell>, Vec<String>) {
+    let present = lived_present(root);
+    let (mut cells, mut missing) = (Vec::new(), Vec::new());
+    for store in expand_stores(&way.head, root) {
+        match store.strip_prefix("lived:") {
+            Some(name) if !present.iter().any(|p| p == name) => missing.push(store.clone()),
+            Some(_) => cells.extend(LIVED_WINDOWS.iter().map(|&size| Cell {
+                store: store.clone(),
+                size,
+                scale: 1.0,
+            })),
+            None => cells.push(Cell {
+                store: store.clone(),
+                size: way.head.size,
+                scale: way.head.scale,
+            }),
+        }
+    }
+    (cells, missing)
+}
+
+/// `way` as it plays in `cell`, named for the cell so its pictures and
+/// rows are its own.
+pub fn way_in_cell(way: &Way, cell: &Cell) -> Way {
+    let mut out = way.clone();
+    out.name = format!(
+        "{}--{}--{}x{}",
+        way.name,
+        cell.store.replace(':', "-"),
+        cell.size.0,
+        cell.size.1
+    );
+    out.head.store = cell.store.clone();
+    out.head.size = cell.size;
+    out.head.scale = cell.scale;
+    out
+}
+
+/// A seeded wander (order 1991) as a way's text: pans, zoom ladders and
+/// jumps between a few places, over the grower's archive through a
+/// throttled local source, with the autoload on. The same seed and
+/// minutes write the same text.
+pub fn wander(seed: u64, minutes: u32) -> String {
+    const PLACES: [(f64, f64, u8, u8); 5] = [
+        (52.4715, 13.30, 11, 14),
+        (52.4715, 13.46, 12, 14),
+        (52.10, 12.60, 7, 11),
+        (52.90, 14.40, 7, 10),
+        (48.00, 8.00, 4, 6),
+    ];
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut out = String::from(
+        "uxt 1\nwindow 960x600\nview 52.4715 13.3 z12000\nstore grow-ground\n\
+         source throttle 4000 10\ntheme light\nautoload on\n\n",
+    );
+    let end = u64::from(minutes) * 60_000;
+    let mut t = 0u64;
+    while t < end {
+        match next(10) {
+            0..=3 => {
+                let (dx, dy) = (next(61) as i32 - 30, next(41) as i32 - 20);
+                let (mut x, mut y) = (480, 300);
+                out.push_str(&format!("{t} press {x} {y}\n"));
+                for _ in 0..12 {
+                    t += 16;
+                    x += dx;
+                    y += dy;
+                    out.push_str(&format!("{t} move {x} {y}\n"));
+                }
+                t += 16;
+                out.push_str(&format!("{t} release\n"));
+            }
+            4..=6 => {
+                let turn = if next(2) == 0 { 1000 } else { -1000 };
+                for _ in 0..3 {
+                    out.push_str(&format!("{t} wheel {turn} 480 300\n"));
+                    t += 250;
+                }
+            }
+            _ => {
+                let (lat, lon, low, high) = PLACES[next(PLACES.len() as u64) as usize];
+                let zoom = low + next(u64::from(high - low) + 1) as u8;
+                out.push_str(&format!("{t} jump {lat} {lon} {zoom}\n"));
+            }
+        }
+        t += 100;
+        out.push_str(&format!("{t} drain 6000\n"));
+        t += 2_900;
+    }
+    out
+}
+
+/// Grow the store of `seed` and `minutes` into `to`: the wander played on
+/// the real path, then its files copied with times that depend only on
+/// their order, so the same seed leaves the same listing and bytes.
+pub fn grow_into(seed: u64, minutes: u32, to: &Path) -> Result<(), String> {
+    let text = wander(seed, minutes);
+    let way = parse_way("grow", &text).map_err(|e| e.to_string())?;
+    let played = play(&way, None, None)?;
+    let from = played
+        .walk
+        .maps
+        .dir()
+        .ok_or("the wander has no maps directory")?;
+    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut names: Vec<_> = std::fs::read_dir(from)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name())
+        .filter(|n| {
+            let n = n.to_string_lossy();
+            n.ends_with(".lmr") || n.ends_with(".lmh") || n.ends_with(".lmg")
+        })
+        .collect();
+    names.sort();
+    let base = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for (i, name) in names.iter().enumerate() {
+        let target = to.join(name);
+        std::fs::copy(from.join(name), &target).map_err(|e| e.to_string())?;
+        std::fs::File::options()
+            .write(true)
+            .open(&target)
+            .and_then(|f| f.set_modified(base + std::time::Duration::from_secs(i as u64)))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The grown store of `seed` and `minutes`, built once per process.
+pub fn grown_store(seed: u64, minutes: u32) -> Result<PathBuf, String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    static BUILT: OnceLock<Mutex<HashMap<(u64, u32), tempfile::TempDir>>> = OnceLock::new();
+    let mut built = BUILT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(dir) = built.get(&(seed, minutes)) {
+        return Ok(dir.path().to_path_buf());
+    }
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    grow_into(seed, minutes, dir.path())?;
+    let path = dir.path().to_path_buf();
+    built.insert((seed, minutes), dir);
+    Ok(path)
 }
 
 /// The committed ways' directory.
@@ -1739,6 +2030,7 @@ fn a_recorded_session_replays_on_the_same_store() {
 
     let head = WayHead {
         store: "patchwork-4".into(),
+        stores: Vec::new(),
         rate: 0,
         latency_ms: 0,
         deg: (52.4715, 13.3),
@@ -1881,5 +2173,313 @@ fn an_injected_stall_trips_the_dump_and_replays() {
     assert!(
         slowest >= 400.0,
         "the replay does not show the stall: slowest draw {slowest} ms"
+    );
+}
+
+/// `just ux-walk --grow`: `LOQUAX_UX_WALK_GROW=<seed>:<minutes>:<dir>`
+/// leaves the grown store in the directory.
+#[test]
+fn the_ux_walk_grows_a_store() {
+    let Some(spec) = std::env::var_os("LOQUAX_UX_WALK_GROW") else {
+        return;
+    };
+    let spec = spec.to_string_lossy().into_owned();
+    let mut parts = spec.splitn(3, ':');
+    let seed: u64 = parts.next().and_then(|s| s.parse().ok()).expect("the seed");
+    let minutes: u32 = parts.next().and_then(|s| s.parse().ok()).expect("minutes");
+    let dir = PathBuf::from(parts.next().expect("the directory"));
+    grow_into(seed, minutes, &dir).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("ux-walk-complete grow");
+}
+
+/// The way book: every committed way, parsed, sorted by name.
+fn way_book() -> Vec<Way> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(ways_dir())
+        .expect("the way book")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "uxt"))
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .map(|p| {
+            let name = p
+                .file_stem()
+                .expect("a stem")
+                .to_string_lossy()
+                .into_owned();
+            let text = std::fs::read_to_string(p).expect("the way");
+            parse_way(&name, &text).unwrap_or_else(|e| panic!("the way {name}: {e}"))
+        })
+        .collect()
+}
+
+/// A comma list from the environment; `None` when unset.
+fn env_list(key: &str) -> Option<Vec<String>> {
+    let value = std::env::var(key).ok()?;
+    Some(value.split(',').map(str::to_string).collect())
+}
+
+/// The p50, p95 and largest draw of a walk's presented frames, in ms.
+fn draw_times(walk: &Walk) -> (f64, f64, f64) {
+    let mut ms: Vec<f64> = walk
+        .frames
+        .iter()
+        .filter(|f| f.drew)
+        .filter_map(|f| f.draw_ms)
+        .collect();
+    if ms.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    ms.sort_by(f64::total_cmp);
+    let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
+    (at(0.5), at(0.95), ms[ms.len() - 1])
+}
+
+/// `just ux-walk` (order 1991): every way of the book on each of its
+/// stores and windows, one directory a cell, and `cells.tsv` over them.
+/// A declared store that is absent is named and fails the run, after the
+/// cells that could play have played.
+#[test]
+fn the_ux_walk_plays_the_matrix() {
+    let Some(out) = std::env::var_os("LOQUAX_UX_WALK_MATRIX").map(PathBuf::from) else {
+        return;
+    };
+    let root = stores_root();
+    let only_ways = env_list("LOQUAX_UX_WALK_ONLY_WAY");
+    let only_stores = env_list("LOQUAX_UX_WALK_ONLY_STORE");
+    let mut table = String::from(
+        "way\tstore\twindow\tverdicts\tfailed\tdraw_p50_ms\tdraw_p95_ms\tdraw_max_ms\tstatus\n",
+    );
+    let mut missing = Vec::new();
+    for way in way_book() {
+        if only_ways.as_ref().is_some_and(|o| !o.contains(&way.name)) {
+            continue;
+        }
+        let (cells, absent) = matrix_cells(&way, root.as_deref());
+        for store in absent {
+            if only_stores.as_ref().is_none_or(|o| o.contains(&store)) {
+                eprintln!("ux-walk MISSING {} {store}", way.name);
+                table.push_str(&format!(
+                    "{}\t{store}\t-\t0\t0\t0\t0\t0\tmissing\n",
+                    way.name
+                ));
+                missing.push(format!("{}: {store}", way.name));
+            }
+        }
+        for cell in cells {
+            if only_stores
+                .as_ref()
+                .is_some_and(|o| !o.contains(&cell.store))
+            {
+                continue;
+            }
+            let run = way_in_cell(&way, &cell);
+            let window = format!("{}x{}", cell.size.0, cell.size.1);
+            eprintln!("ux-walk cell {}", run.name);
+            match play(&run, None, None) {
+                Ok(played) => {
+                    let verdicts = way_rules(&played);
+                    write_play(&played, &verdicts, &out.join(&run.name)).expect("the outputs");
+                    let failed = verdicts.iter().filter(|v| !v.pass).count();
+                    let (p50, p95, max) = draw_times(&played.walk);
+                    table.push_str(&format!(
+                        "{}\t{}\t{window}\t{}\t{failed}\t{p50:.1}\t{p95:.1}\t{max:.1}\tplayed\n",
+                        way.name,
+                        cell.store,
+                        verdicts.len()
+                    ));
+                }
+                Err(e) => {
+                    eprintln!("ux-walk ERROR {}: {e}", run.name);
+                    table.push_str(&format!(
+                        "{}\t{}\t{window}\t0\t0\t0\t0\t0\terror\n",
+                        way.name, cell.store
+                    ));
+                    missing.push(format!("{}: {e}", run.name));
+                }
+            }
+            std::fs::write(out.join("cells.tsv"), &table).expect("cells.tsv");
+        }
+    }
+    std::fs::create_dir_all(&out).expect("the matrix directory");
+    std::fs::write(out.join("cells.tsv"), &table).expect("cells.tsv");
+    eprintln!("ux-walk-complete matrix");
+    assert!(
+        missing.is_empty(),
+        "stores missing or unplayable:\n{}",
+        missing.join("\n")
+    );
+}
+
+/// What a directory holds: name, length, modification time and bytes.
+fn listing(dir: &Path) -> Vec<(String, u64, std::time::SystemTime, Vec<u8>)> {
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+        .expect("the directory")
+        .flatten()
+        .map(|e| {
+            let m = e.metadata().expect("metadata");
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                m.len(),
+                m.modified().expect("mtime"),
+                std::fs::read(e.path()).expect("the file"),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// A region file's zoom span, from its name's `-z<a>-<b>.lmr`.
+fn span_of(name: &str) -> Option<(u8, u8)> {
+    let stem = name.strip_suffix(".lmr")?;
+    let (_, zooms) = stem.rsplit_once("-z")?;
+    let (a, b) = zooms.split_once('-')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// The small grown store is lived-in and under its size bound: many
+/// regions, mixed spans, low-zoom ones, and a seed decides every byte.
+#[test]
+fn a_grown_store_is_lived_in_and_deterministic() {
+    let (seed, minutes) = GROWN_SMALL;
+    let (a, b, other) = (
+        tempfile::tempdir().expect("a"),
+        tempfile::tempdir().expect("b"),
+        tempfile::tempdir().expect("other"),
+    );
+    grow_into(seed, minutes, a.path()).expect("grows");
+    grow_into(seed, minutes, b.path()).expect("grows again");
+    grow_into(seed + 1, minutes, other.path()).expect("another seed grows");
+    let (la, lb) = (listing(a.path()), listing(b.path()));
+    assert_eq!(la, lb, "one seed left two different stores");
+    assert_ne!(la, listing(other.path()), "the seed decides nothing");
+    let bytes: u64 = la.iter().map(|f| f.1).sum();
+    assert!(bytes < 20 << 20, "the small store has {bytes} bytes");
+    let spans: Vec<(u8, u8)> = la.iter().filter_map(|f| span_of(&f.0)).collect();
+    assert!(spans.len() >= 8, "only {} regions", spans.len());
+    let kinds: std::collections::BTreeSet<_> = spans.iter().collect();
+    assert!(kinds.len() >= 4, "the spans are not mixed: {kinds:?}");
+    assert!(
+        spans.iter().any(|s| s.0 <= 6),
+        "no low-zoom region: {kinds:?}"
+    );
+    assert!(spans.iter().any(|s| s.1 >= 12), "no deep region: {kinds:?}");
+}
+
+/// The `stores` line: what parses, what is refused with its line, and
+/// the default's expansion, each name once.
+#[test]
+fn a_way_declares_its_stores() {
+    let with =
+        |line: &str| TINY_WAY.replacen("store fresh\n", &format!("store fresh\n{line}\n"), 1);
+    let way = parse_way("t", &with("stores own default lived:a")).expect("parses");
+    let root = tempfile::tempdir().expect("root");
+    std::fs::create_dir(root.path().join("b")).expect("a store");
+    assert_eq!(
+        expand_stores(&way.head, Some(root.path())),
+        ["fresh", "grown-small", "lived:b", "lived:a"]
+    );
+    let (cells, absent) = matrix_cells(&way, Some(root.path()));
+    assert_eq!(absent, ["lived:a"], "the absent store is named");
+    let lived: Vec<_> = cells.iter().filter(|c| c.store == "lived:b").collect();
+    assert_eq!(
+        lived.iter().map(|c| c.size).collect::<Vec<_>>(),
+        LIVED_WINDOWS,
+        "a lived store runs at both windows"
+    );
+    assert_eq!(
+        cells.iter().find(|c| c.store == "fresh").map(|c| c.size),
+        Some(way.head.size),
+        "any other store runs at the way's window"
+    );
+    for bad in [
+        "stores grown-1-0",
+        "stores grown-1-241",
+        "stores",
+        "stores nonsense",
+        "stores lived:../x",
+        "stores own\nstores own",
+    ] {
+        let e = parse_way("t", &with(bad)).expect_err(bad);
+        assert!(e.line >= 4, "{bad}: refused at line {}", e.line);
+    }
+    let bare = parse_way("t", TINY_WAY).expect("parses");
+    assert_eq!(expand_stores(&bare.head, None), ["fresh", "grown-small"]);
+}
+
+/// Every way of the book says where it runs.
+#[test]
+fn every_way_declares_its_stores() {
+    let book = way_book();
+    assert!(book.len() >= 4, "the way book has {} ways", book.len());
+    for way in book {
+        assert!(
+            !way.head.stores.is_empty(),
+            "{} declares no stores",
+            way.name
+        );
+    }
+}
+
+/// A named lived store that is absent stops the play with its name.
+#[test]
+fn a_missing_store_is_named() {
+    let root = tempfile::tempdir().expect("root");
+    STORES_ROOT.with(|r| *r.borrow_mut() = Some(root.path().to_path_buf()));
+    let text = TINY_WAY.replacen("store fresh", "store lived:gone-away", 1);
+    let way = parse_way("t", &text).expect("parses");
+    let e = play(&way, None, None).err().expect("an absent store");
+    STORES_ROOT.with(|r| *r.borrow_mut() = None);
+    assert!(e.contains("lived:gone-away"), "not named: {e}");
+}
+
+/// A way on a named store plays a copy: a read-only fixture keeps every
+/// name, length, time and byte, and the play did stand on it.
+#[test]
+fn a_way_never_writes_into_a_fixture() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().expect("root");
+    let fixture = root.path().join("fixture");
+    grow_into(GROWN_SMALL.0, GROWN_SMALL.1, &fixture).expect("grows");
+    let mode = |p: &Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
+    };
+    for entry in std::fs::read_dir(&fixture).expect("fixture").flatten() {
+        mode(&entry.path(), 0o444);
+    }
+    mode(&fixture, 0o555);
+    let before = listing(&fixture);
+    STORES_ROOT.with(|r| *r.borrow_mut() = Some(root.path().to_path_buf()));
+    let text = TINY_WAY.replacen("store fresh", "store lived:fixture", 1);
+    let way = parse_way("t", &text).expect("parses");
+    let played = play(&way, None, None);
+    STORES_ROOT.with(|r| *r.borrow_mut() = None);
+    let played = played.expect("plays on a read-only fixture");
+    let dir = played.walk.maps.dir().expect("the maps").to_path_buf();
+    assert_ne!(dir, fixture, "the play stood on the fixture itself");
+    let copied = std::fs::read_dir(&dir).expect("the copy").flatten().count();
+    assert!(
+        copied >= before.len(),
+        "the play did not stand on the store"
+    );
+    drop(played);
+    let after = listing(&fixture);
+    mode(&fixture, 0o755);
+    assert_eq!(before, after, "the play changed the fixture");
+}
+
+/// A committed way plays on the small grown store in every test run.
+#[test]
+fn a_way_plays_on_the_small_grown_store() {
+    let text = TINY_WAY.replacen("store fresh", "store grown-small", 1);
+    let way = parse_way("tiny-grown", &text).expect("parses");
+    let played = play(&way, None, None).expect("plays");
+    assert!(!played.walk.frames.is_empty(), "no frame");
+    assert!(
+        !played.walk.maps.headers().is_empty(),
+        "the play stood on no region"
     );
 }

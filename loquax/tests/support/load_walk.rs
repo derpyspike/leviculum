@@ -764,6 +764,7 @@ impl Walk {
                 // Named by the builder that knows its ground: a walk
                 // over any other ground dumps no way ([`Walk::way`]).
                 store: String::new(),
+                stores: Vec::new(),
                 rate,
                 latency_ms,
                 deg,
@@ -2009,12 +2010,46 @@ pub enum StoreRecipe {
     /// recorder's dump says `store outside`, and the play takes the
     /// dumped map directory with `--store`.
     Outside,
+    /// An empty maps directory over the grower's archive
+    /// ([`grow_tiers`]): the ground a seeded wander starts from.
+    GrowGround,
+    /// The store a seeded wander leaves (order 1991,
+    /// [`super::ux_way::grown_store`]): seed and minutes.
+    Grown(u64, u32),
+    /// A lived-in store by name, a directory under `LOQUAX_UX_STORES`.
+    Lived(String),
 }
 
-/// Parse a store's name: `fresh`, `patchwork-<n>` or `ladder-<n>`.
+/// Parse a store's name: `fresh`, `patchwork-<n>`, `ladder-<n>`,
+/// `grow-ground`, `grown-small`, `grown-<seed>-<minutes>` or
+/// `lived:<name>`.
 pub fn store_recipe(name: &str) -> Result<StoreRecipe, String> {
     if name == "fresh" {
         return Ok(StoreRecipe::Fresh);
+    }
+    if name == "grow-ground" {
+        return Ok(StoreRecipe::GrowGround);
+    }
+    if name == "grown-small" {
+        let (seed, minutes) = super::ux_way::GROWN_SMALL;
+        return Ok(StoreRecipe::Grown(seed, minutes));
+    }
+    if let Some(rest) = name.strip_prefix("grown-") {
+        return match rest.split_once('-').map(|(s, m)| (s.parse(), m.parse())) {
+            Some((Ok(seed), Ok(minutes))) => Ok(StoreRecipe::Grown(seed, minutes)),
+            _ => Err(format!("no store recipe named {name}")),
+        };
+    }
+    if let Some(lived) = name.strip_prefix("lived:") {
+        let safe = !lived.is_empty()
+            && !lived.starts_with('.')
+            && lived
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        return match safe {
+            true => Ok(StoreRecipe::Lived(lived.to_string())),
+            false => Err(format!("no store recipe named {name}")),
+        };
     }
     if name == "outside" {
         return Ok(StoreRecipe::Outside);
@@ -2040,6 +2075,19 @@ pub fn ladder_tiers() -> [(Bounds, core::ops::RangeInclusive<u8>); 2] {
     [(BIG_BOX, 7..=11), (WIDE_BOX, 12..=15)]
 }
 
+/// The grower's archive tiers (order 1991): the coarse levels over much
+/// of Europe, so a wander leaves low-zoom regions, then the settle
+/// ladder's two tiers.
+pub fn grow_tiers() -> [(Bounds, core::ops::RangeInclusive<u8>); 3] {
+    const EUROPE: Bounds = Bounds {
+        west: -100_000_000,
+        south: 400_000_000,
+        east: 300_000_000,
+        north: 600_000_000,
+    };
+    [(EUROPE, 3..=6), (BIG_BOX, 7..=11), (WIDE_BOX, 12..=15)]
+}
+
 /// The walk a way's header asks for (stage 0a): the named store's
 /// archive and cuts, the start view, the source's throttle, the theme —
 /// built exactly as the coded sessions built theirs, so a dumped
@@ -2057,9 +2105,23 @@ pub fn walk_for_way(
             "the way {name} stands on the outside store; play it with --store <the dump's map directory>"
         ));
     }
+    // A named lived or grown store is played as `--store` plays one: over
+    // a private copy.
+    let named_dir = match &recipe {
+        StoreRecipe::Lived(lived) if store_dir.is_none() => Some(super::ux_way::lived_dir(lived)?),
+        StoreRecipe::Grown(seed, minutes) if store_dir.is_none() => {
+            Some(super::ux_way::grown_store(*seed, *minutes)?)
+        }
+        _ => None,
+    };
+    let store_dir = store_dir.or(named_dir.as_deref());
     let archive = match recipe {
-        StoreRecipe::Fresh | StoreRecipe::Patchwork(_) | StoreRecipe::Outside => wide_archive(),
+        StoreRecipe::Fresh
+        | StoreRecipe::Patchwork(_)
+        | StoreRecipe::Outside
+        | StoreRecipe::Lived(_) => wide_archive(),
         StoreRecipe::Ladder(_) => tiered(&ladder_tiers()),
+        StoreRecipe::GrowGround | StoreRecipe::Grown(..) => tiered(&grow_tiers()),
     };
     let serve =
         Serve::start(vec![("w.pmtiles".into(), archive)]).map_err(|e| format!("serve: {e}"));
@@ -2098,7 +2160,11 @@ pub fn walk_for_way(
     if store_dir.is_none() {
         let dir = walk.maps.dir().expect("the maps directory").to_path_buf();
         match recipe {
-            StoreRecipe::Fresh | StoreRecipe::Outside => {}
+            StoreRecipe::Fresh
+            | StoreRecipe::Outside
+            | StoreRecipe::GrowGround
+            | StoreRecipe::Grown(..)
+            | StoreRecipe::Lived(_) => {}
             StoreRecipe::Patchwork(n) => {
                 cut_patchwork(&dir, n);
                 walk.maps.changed();
@@ -2151,6 +2217,11 @@ fn copy_store(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<(
         }
         let target = to.join(entry.file_name());
         std::fs::copy(entry.path(), &target)?;
+        // The copy is the walk's own, even of a read-only fixture.
+        let mut perms = std::fs::metadata(&target)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&target, perms)?;
         std::fs::File::options()
             .write(true)
             .open(&target)?
