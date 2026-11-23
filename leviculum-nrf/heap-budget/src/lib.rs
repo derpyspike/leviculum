@@ -219,7 +219,7 @@ pub const SERVE_RESOURCE_SDU: usize = 500 - RESOURCE_SDU_OVERHEAD;
 /// it funds 14 296 B, and the whole announced 8 KB cap costs 17 264 B
 /// instead of 48 922.)
 ///
-/// And what it costs: the slack is 8 B and one endpoint link is
+/// And what it costs: the slack is 64 B and one endpoint link is
 /// [`budget_per_link`] ≈ 2 696 B, so raising this
 /// still has to come out of the four links the budget affords — and
 /// [`MAX_LINKS`] is also four, asserted at boot and at
@@ -232,7 +232,7 @@ pub const SERVE_RESOURCE_SDU: usize = 500 - RESOURCE_SDU_OVERHEAD;
 /// bigger floor, not a bigger serve, and it would cost a link.
 ///
 /// **Decided, not open (Lead, 2026-11-11, order 1676): zero.** Funding
-/// the whole [`SERVE_PEAK_BYTES`] would take 17 256 B the plan does not
+/// the whole [`SERVE_PEAK_BYTES`] would take 17 248 B the plan does not
 /// have (8 B of slack), which is three of the four links with their
 /// BLE sessions ([`budget_per_link`] + [`SESSION_BUDGET_BYTES`] =
 /// 6 644 B each), and a propagation node with one link is no
@@ -320,11 +320,11 @@ pub const SERVE_PEAK_BYTES: usize = serve_peak_bytes(SYNC_SLICE_BYTES, SERVE_RES
 ///   the response out of the store and the four whole copies between
 ///   the store and the advertisement stopped existing);
 /// * what the plan leaves for it = [`SERVE_RESERVE_BYTES`] plus
-///   [`budget_slack`], **8 B** on the T114 — the
+///   [`budget_slack`], **0 B** on the T114 — the
 ///   remainder after `max_endpoint_links` floors its division, and it
 ///   cannot grow without taking a link away from
 ///   [`MAX_LINKS`];
-/// * deficit against the full announced cap = **17 256 B**;
+/// * deficit against the full announced cap = **17 264 B**;
 /// * so the BOOT-funded fetch response,
 ///   [`budget_serve_cap`], is **0 B** — not one
 ///   message, and that is what `serve_cap=` on the boot line
@@ -468,7 +468,7 @@ pub const fn budget_total(node_box: usize) -> usize {
 ///
 /// Named because the propagation role's unfunded outbound serve
 /// transient ([`SERVE_PEAK_BYTES`]) is measured against it:
-/// on a T114 this is 8 B against a 17 264 B need (it was 880 B against
+/// on a T114 this is 0 B against a 17 264 B need (it was 880 B against
 /// 48 922 B before the serve was streamed, #384 B2).
 pub const fn budget_slack(node_box: usize) -> usize {
     HEAP_SIZE.saturating_sub(budget_total(node_box))
@@ -498,7 +498,7 @@ pub const fn budget_slack(node_box: usize) -> usize {
 /// `plaintext` block the T114 died in on 2026-09-23 (5 450 B = 4 + 5 427
 /// + 19) is one of the four whole copies that stopped existing.
 ///
-/// At the slack this board prints today, 8 B, this is **0 B**: not even
+/// At the slack this board prints today, 0 B, this is **0 B**: not even
 /// the smallest LXMF message the store takes, let alone a field one
 /// (224 B of body accounts to 296 B). The field build ed0754e4 printed
 /// 154 B at 608 B of slack (`rig-run/ble-drop/feld-t114.log`, 2026-10-11).
@@ -559,7 +559,7 @@ const _: () = assert!(SERVE_MARGIN_BYTES == 14_696);
 /// than the heap its boot plan feared (#388, order 138).
 ///
 /// [`budget_serve_cap`] is a worst case: every term of the plan at its
-/// maximum at once, which on a T114 leaves 8 B of slack and funds a
+/// maximum at once, which on a T114 leaves 64 B of slack and funds a
 /// 0 B response — not one message, let alone a field one.
 /// The heap that board actually had when it died was 30 380 B free
 /// (`[HEAP_CENSUS] … free=30380 largest=30320`,
@@ -772,7 +772,7 @@ pub const fn held_announce_bytes(per_iface: usize, ifaces: usize) -> usize {
 /// Lead can move: [`BOARD_MAX_HELD_ANNOUNCES`] is derived from it.
 ///
 /// **Not in [`budget_total`], and the boot plan funds none of it.** The
-/// plan's slack is [`budget_slack`], 8 B on a T114, and one interface's
+/// plan's slack is [`budget_slack`], 0 B on a T114, and one interface's
 /// first held announce costs 1 220 B (a 536 B map node, the 184 B outer
 /// node, a 500 B raw announce). Putting this slice into the sum would cost
 /// three of the four endpoint links the heap affords, below [`MAX_LINKS`].
