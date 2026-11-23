@@ -432,7 +432,7 @@ pub const fn budget_reserve() -> usize {
 /// [`budget_per_link`], the carrier-independent cost of one more link.
 /// With today's numbers (node box [`NODE_BOX_BYTES`], role 22 144 B,
 /// reserve 17 824 B, sessions 4 × 3 948 B, per-link 2 696 B) the
-/// division yields 4 with 0 B over — the heap affords exactly the
+/// division yields 4 with 16 B over — the heap affords exactly the
 /// BLE-session count, and no extra LoRa-backed links until a fixed term shrinks. The
 /// binaries assert `>=` [`MAX_LINKS`]: a node box grown past
 /// that line is a budget violation at compile time, not a dead session
@@ -893,13 +893,10 @@ const _: () =
 /// 1380 (Codeberg #230) moved the path-choice evidence map, 12 B inline,
 /// into a box allocated only while some interface prices loss, beside the
 /// per-interface declaration that order added: measured on the bsp-t114
-/// build the node box was 31 744 B then, with 16 B of slack. Order 2002
-/// spent exactly those 16 B — the per-interface path-request answer
-/// window (the map head), its withheld counter, and the truncated
-/// drop-summary signature — so the slack is 0 and the very next byte in
-/// `NodeCore` costs a link. The box is never allocated on a board, which
-/// declares no interface.
-pub const NODE_BOX_BYTES: usize = 31_760;
+/// build the node box is 31 744 B, 8 B smaller, and the slack is 16 B, so
+/// it now takes 17 more bytes in `NodeCore` to cost a link. The box is
+/// never allocated on a board, which declares no interface.
+pub const NODE_BOX_BYTES: usize = 31_744;
 
 // The role's structural term against what the bench measured (order 1641,
 // Refs LV-1006). Declared last, like the node box above, so the book's line
