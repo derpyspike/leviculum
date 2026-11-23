@@ -147,13 +147,12 @@ async fn start_waiting_still_fails_when_no_daemon_ever_appears() {
     );
 }
 
-/// The fail-fast start does no disk work before it asks for the daemon
-/// (order 1998). "At once" used to be false on a loaded disk: the build
-/// minted a transport identity and fsynced it durably before the first
-/// connect, and on the forge's shared runner that one fsync was measured at
-/// over a second (4 s under an io.max throttle; strace: fsync, fsync, then
-/// the refused connect). An untouched data dir is the deterministic form of
-/// the same contract — no clock, no load sensitivity.
+/// The fail-fast start writes nothing before it asks for the daemon (order
+/// 1998). The build mints a transport identity and fsyncs it before the
+/// first connect; under a local 1 KB/s io.max throttle that fsync took
+/// 4.06 s. The forge's red was 1.213 s in total, and its steps were not
+/// measured there. An untouched data dir is the same contract with no clock
+/// and no load sensitivity.
 #[tokio::test]
 async fn plain_start_touches_no_disk_when_the_daemon_is_absent() {
     let instance_name = format!("lblogd-1998-notrace-{}", std::process::id());
@@ -174,11 +173,79 @@ async fn plain_start_touches_no_disk_when_the_daemon_is_absent() {
     );
 }
 
+/// A storage path that cannot be created is a permanent fault. With no
+/// daemon present it must still be the reported error, not a wait that ends
+/// in "is lnsd or rnsd running?".
+#[tokio::test]
+async fn audit_storage_fault_is_not_hidden_behind_the_daemon_wait() {
+    let instance_name = format!("lblogd-audit-fault-{}", std::process::id());
+    let data_dir = tempfile::tempdir().expect("data dir");
+    std::fs::write(data_dir.path().join("storage"), b"not a directory")
+        .expect("plant a file where the storage directory belongs");
+    let (content, _posts) = empty_content();
+
+    let started = Instant::now();
+    let result = BlogNode::start_waiting(
+        blog_config(&instance_name, data_dir.path()),
+        content,
+        Duration::from_secs(3),
+    )
+    .await;
+
+    let err = result.err().expect("a broken storage path cannot start");
+    let message = err.to_string();
+    assert!(
+        message.contains("storage error"),
+        "the permanent storage fault must be the reported error, got: {message}"
+    );
+    assert!(
+        !message.contains("is lnsd or rnsd running?"),
+        "the storage fault was reported as an absent daemon: {message}"
+    );
+    // Under the first `DAEMON_POLL`: the wait never slept.
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a permanent fault must not wait (took {:?})",
+        started.elapsed()
+    );
+}
+
+/// A transport identity the build would refuse is the same permanent fault,
+/// and looking at it must not rewrite it.
+#[tokio::test]
+async fn a_corrupt_transport_identity_is_not_hidden_behind_the_daemon_wait() {
+    let instance_name = format!("lblogd-2027-identity-{}", std::process::id());
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let storage = data_dir.path().join("storage");
+    std::fs::create_dir(&storage).expect("storage dir");
+    let identity = storage.join("transport_identity");
+    std::fs::write(&identity, b"short").expect("plant a corrupt identity");
+    let (content, _posts) = empty_content();
+
+    let result = BlogNode::start_waiting(
+        blog_config(&instance_name, data_dir.path()),
+        content,
+        Duration::from_secs(3),
+    )
+    .await;
+
+    let message = result.err().expect("no node").to_string();
+    assert!(
+        message.contains("storage error") && message.contains("wrong size"),
+        "the corrupt identity must be the reported error, got: {message}"
+    );
+    assert_eq!(
+        std::fs::read(&identity).expect("identity still there"),
+        b"short",
+        "the check must leave the file as it found it"
+    );
+}
+
 /// The plain `start` keeps its fail-fast contract: `lncp`, `lnstatus` and
 /// `--print-hash` want an absent daemon reported at once, not waited on.
-/// Since order 1998 the window this clocks holds one refused connect and no
-/// disk work (the test above pins that), so the one-second bound is a loose
-/// backstop, not a budget the build has to fit.
+/// Since order 1998 the window this clocks holds one refused connect and a
+/// read-only storage check, no disk write (the test above pins that), so the
+/// one-second bound is a loose backstop, not a budget the build has to fit.
 #[tokio::test]
 async fn plain_start_still_fails_fast() {
     let instance_name = format!("lblogd-311-fast-{}", std::process::id());
