@@ -834,25 +834,65 @@ fn a_malformed_way_is_refused_with_its_line_number() {
     }
 }
 
-/// A way round-trips through its text: parse, render, parse again.
+/// A way round-trips through its text: parse, render, parse again —
+/// with every record kind and header option the format has.
 #[test]
 fn a_way_round_trips_through_its_text() {
-    let way = parse_way("tiny", TINY_WAY).expect("parses");
-    let mut text = String::from("uxt 1\n");
-    text.push_str(&format!("window {}x{}\n", way.head.size.0, way.head.size.1));
-    text.push_str(&format!("scale {}\n", way.head.scale));
-    text.push_str(&format!(
-        "view {} {} z{}\n",
-        way.head.deg.0, way.head.deg.1, way.head.zoom_milli
-    ));
-    text.push_str(&format!("store {}\n", way.head.store));
-    text.push_str("source local\ntheme light\nautoload on\n");
-    for (t, rec) in &way.records {
-        text.push_str(&format!("{t} {}\n", rec.line()));
+    let every = "\
+uxt 1
+window 800x600
+scale 1.5
+view 51.95 12.8 z8000 rot 0
+store ladder-16
+source throttle 200 40
+theme dark
+autoload off
+
+0 rest start 1500 free
+100 jump 52.4715 13.3 10
+200 key zoom-in
+300 press 400 300
+316 move 392 300
+400 release
+500 wheel -1000 400 300
+700 resize 640x480
+800 settle 10 60
+900 rest later
+1000 net down
+1100 source fault 503
+1200 source fault stall 120000
+1300 net up
+1400 recover
+1500 drain 6000
+";
+    for (name, source) in [("tiny", TINY_WAY), ("every", every)] {
+        let way = parse_way(name, source).expect("parses");
+        let mut text = String::from("uxt 1\n");
+        text.push_str(&format!("window {}x{}\n", way.head.size.0, way.head.size.1));
+        text.push_str(&format!("scale {}\n", way.head.scale));
+        text.push_str(&format!(
+            "view {} {} z{}\n",
+            way.head.deg.0, way.head.deg.1, way.head.zoom_milli
+        ));
+        text.push_str(&format!("store {}\n", way.head.store));
+        match (way.head.rate, way.head.latency_ms) {
+            (0, 0) => text.push_str("source local\n"),
+            (rate, latency) => {
+                text.push_str(&format!("source throttle {} {latency}\n", rate / 1000));
+            }
+        }
+        text.push_str(&format!(
+            "theme {}\nautoload {}\n",
+            if way.head.dark { "dark" } else { "light" },
+            if way.head.autoload { "on" } else { "off" }
+        ));
+        for (t, rec) in &way.records {
+            text.push_str(&format!("{t} {}\n", rec.line()));
+        }
+        let again = parse_way(name, &text).expect("the rendered way parses");
+        assert_eq!(way.head, again.head, "{name}");
+        assert_eq!(way.records, again.records, "{name}");
     }
-    let again = parse_way("tiny", &text).expect("the rendered way parses");
-    assert_eq!(way.head, again.head);
-    assert_eq!(way.records, again.records);
 }
 
 /// The player's own controls (deliverable 5): a way played twice gives
