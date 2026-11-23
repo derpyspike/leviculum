@@ -402,7 +402,15 @@ pub fn check_storage_usable(base: &Path) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 existing = match existing.parent() {
                     Some(parent) if !parent.as_os_str().is_empty() => parent,
-                    _ => Path::new("."),
+                    _ if existing != Path::new(".") => Path::new("."),
+                    // Nothing left to walk up to: the working directory
+                    // itself is gone.
+                    _ => {
+                        return Err(Error::Storage(format!(
+                            "Failed to create storage dir: {}: {e}",
+                            base.display()
+                        )))
+                    }
                 };
             }
             Err(e) => {
@@ -2990,6 +2998,14 @@ mod check_storage_usable_tests {
         let base = dir.path().join("a/b/storage");
         check_storage_usable(&base).unwrap();
         assert!(!dir.path().join("a").exists(), "the check created a path");
+    }
+
+    /// A relative path walks up to the working directory and stops there.
+    #[test]
+    fn a_missing_relative_path_is_usable_and_stays_missing() {
+        let top = format!("no-such-storage-{}", std::process::id());
+        check_storage_usable(std::path::Path::new(&top).join("storage").as_path()).unwrap();
+        assert!(!std::path::Path::new(&top).exists());
     }
 
     #[test]
