@@ -431,12 +431,12 @@ fn rekey_retry_emits_no_resource_failed() {
     let (_caller_link_id, _routed, _out) =
         initiator.connect(dest_hash, &signing_key).expect("connect");
 
-    // A pathless link retransmits on the one-hop cadence inside its
-    // unknown-hops deadline (order 2022): step past the cadence.
+    // Pathless window is hop-count-unknown priced (order 2002): step past
+    // the link's own figure rather than a constant.
     let establishment_window_ms = initiator
         .link(&_caller_link_id)
         .expect("pending link")
-        .pathless_retransmit_interval_ms();
+        .establishment_timeout_ms();
     let now = initiator.transport().clock().now_ms();
     initiator
         .transport()

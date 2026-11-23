@@ -24,7 +24,7 @@
 //! Finding (asserted below): the state machine is NOT one-shot. On
 //! establishment timeout the initiator REGENERATES its ephemeral keys and
 //! RETRANSMITS the LinkRequest (Codeberg #66), up to
-//! `LINK_REQUEST_MAX_RETRIES` times before emitting
+//! `max(LINK_REQUEST_MAX_RETRIES, hops)` times before emitting
 //! `LINK_DIED detail=handshake_timeout`. A SINGLE proof or request loss is
 //! therefore RECOVERED by the retransmit, not fatal. Only persistent loss that
 //! outlasts every retry reaches the timeout-death path. This characterises that
@@ -220,26 +220,10 @@ fn tick_past_establishment_timeout(
     initiator: &mut EndpointNode,
     caller_link_id: &LinkId,
 ) -> TickOutput {
-    // A pathless link separates its two clocks (order 2022): while retries
-    // remain it retransmits on the one-hop cadence, and once they are spent
-    // the unknown-hops window is the deadline that kills the last attempt.
-    // Step past whichever threshold currently applies.
-    let (window_ms, retx_ms, wire_id) = {
-        let link = initiator
-            .link(caller_link_id)
-            .expect("link must still be pending");
-        (
-            link.establishment_timeout_ms(),
-            link.pathless_retransmit_interval_ms(),
-            *link.id(),
-        )
-    };
-    let retries_left = initiator
-        .link_retry_state
-        .get(&wire_id)
-        .map(|r| r.remaining)
-        .unwrap_or(0);
-    let timeout_ms = if retries_left > 0 { retx_ms } else { window_ms };
+    let timeout_ms = initiator
+        .link(caller_link_id)
+        .expect("link must still be pending")
+        .establishment_timeout_ms();
     initiator.transport().clock().advance(timeout_ms + 1);
     initiator.handle_timeout()
 }
@@ -433,8 +417,9 @@ fn establishment_link_request_dropped_once_recovers_via_retransmit() {
 /// dropped (loss outlasts every retry). The initiator retransmits the
 /// LinkRequest a bounded number of times and then, with no retries left, emits
 /// `LINK_DIED reason=other detail=handshake_timeout` and a `LinkClosed(Timeout)`
-/// event. Asserts the exact attempt budget: `1 + LINK_REQUEST_MAX_RETRIES`
-/// total LinkRequests (initial + retries), which is `1 + 2 = 3`. This is the deterministic stand-in for the cold-link
+/// event. Asserts the exact attempt budget: `1 + max(LINK_REQUEST_MAX_RETRIES,
+/// hops)` total LinkRequests (initial + retries). For this direct 1-hop link
+/// that is `1 + 2 = 3`. This is the deterministic stand-in for the cold-link
 /// `handshake_timeout` failure: the lever is the retry budget vs. the path's
 /// loss rate, not a missing retransmit.
 #[test]
@@ -630,7 +615,7 @@ fn destination_rejecting_links_emits_no_proof_and_no_link() {
 /// the characterisation below can replay the identical run under two different
 /// tracing filters. Returns whether the link died (it always should within the
 /// bounded retry budget). The initiator's `connect()` populates
-/// `link_retry_state` with `LINK_REQUEST_MAX_RETRIES` — the very
+/// `link_retry_state` with `max(LINK_REQUEST_MAX_RETRIES, hops)` — the very
 /// budget the field path was hypothesised to bypass; it does not.
 fn drive_persistent_proof_loss_to_death() -> bool {
     let (mut responder, dest_hash, signing_key) = make_responder();
@@ -664,7 +649,7 @@ fn drive_persistent_proof_loss_to_death() -> bool {
 /// budget. This test refutes that reading deterministically:
 ///
 ///   * CONTROL — under full DEBUG capture the IDENTICAL run visibly retransmits
-///     `LINK_REQUEST_MAX_RETRIES` times (Codeberg #66 fresh keys)
+///     `max(LINK_REQUEST_MAX_RETRIES, hops)` times (Codeberg #66 fresh keys)
 ///     before it dies. The retries DO engage on the `connect()` path.
 ///   * FIELD — replayed under the verbatim field `RUST_LOG`, the same run still
 ///     retransmits and still dies, yet the captured log contains ONLY the
@@ -952,59 +937,4 @@ fn responder_handshake_death_reports_the_age_it_has() {
         "a link with no recorded inbound packet must not print an activity \
          age.\n--- logs ---\n{logs}"
     );
-}
-
-/// Order 2025 (audit of 2022): a driver that sleeps until `next_deadline`,
-/// as the M9 loop does, retransmits a lost pathless request inside one
-/// 180 s sync round.
-#[test]
-fn audit2022b_a_deadline_driven_loop_retransmits_inside_a_sync_round() {
-    use crate::traits::Clock as _;
-
-    let (_responder, dest_hash, signing_key) = make_responder();
-    let mut initiator = make_initiator();
-    let _iface = add_iface(&mut initiator, "I_mesh");
-    let (_link, routed, _out) = initiator.connect(dest_hash, &signing_key).expect("connect");
-    assert!(!routed, "precondition: no path entry");
-
-    let start = initiator.transport().clock().now_ms();
-    let mut wakes = 0;
-    while let Some(due) = initiator.next_deadline() {
-        if due > start + 180_000 || wakes >= 1_000 {
-            break;
-        }
-        let now = initiator.transport().clock().now_ms();
-        initiator.transport().clock().set(due.max(now + 1));
-        let _ = initiator.handle_timeout();
-        wakes += 1;
-    }
-    assert!(
-        initiator.link_retry_state.values().any(|r| r.attempt > 1),
-        "no retransmit inside the round when woken only by next_deadline"
-    );
-}
-
-/// Order 2025 (audit of 2022): a shared instance's first-hop answer of
-/// `1e300` saturates to `u64::MAX`. The timers neither panic nor wrap below
-/// the 12 s one-hop base.
-#[test]
-fn audit2022b_a_huge_first_hop_answer_does_not_overflow_the_cadence() {
-    let (_responder, dest_hash, signing_key) = make_responder();
-    let mut initiator = make_initiator();
-    let _iface = add_iface(&mut initiator, "I_mesh");
-    let (link_id, _routed, _out) = initiator
-        .connect_with_first_hop_timeout(dest_hash, &signing_key, Some(u64::MAX))
-        .expect("connect");
-    let link = initiator.link(&link_id).expect("pending link");
-    let interval = link.pathless_retransmit_interval_ms();
-    assert!(
-        interval >= 12_000,
-        "the cadence wrapped to {interval} ms on a hostile first-hop answer"
-    );
-    assert!(
-        link.establishment_timeout_ms() >= interval,
-        "the overall deadline is not shorter than the cadence"
-    );
-    assert!(initiator.next_deadline().is_some());
-    let _ = initiator.handle_timeout();
 }

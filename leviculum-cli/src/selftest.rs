@@ -1725,11 +1725,14 @@ pub async fn run_selftest(
 
         let stream_a = node_a.connect(&dest_hash_b, &signing_key_b).await?;
 
-        // Link-request retry budget: (1 + LINK_REQUEST_MAX_RETRIES) attempts,
-        // each up to ESTABLISHMENT_TIMEOUT_PER_HOP_MS × (hops + 1) ms.
+        // Link-request retry budget: (1 + max(LINK_REQUEST_MAX_RETRIES, hops))
+        // attempts, each up to ESTABLISHMENT_TIMEOUT_PER_HOP_MS × (hops + 1) ms.
         // Add 25% margin for scheduling jitter.
         let effective_hops = core::cmp::max(1, hops as u64);
-        let effective_retries = leviculum_core::constants::LINK_REQUEST_MAX_RETRIES as u64;
+        let effective_retries = core::cmp::max(
+            leviculum_core::constants::LINK_REQUEST_MAX_RETRIES as u64,
+            effective_hops,
+        );
         let per_attempt_ms =
             leviculum_core::constants::ESTABLISHMENT_TIMEOUT_PER_HOP_MS * (effective_hops + 1);
         let total_attempts = 1 + effective_retries;

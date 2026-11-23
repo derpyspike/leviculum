@@ -937,8 +937,14 @@ copies, so a citation moved from one copy to another is refused, and so
 is one whose cited file changed while it stands on such a line ("guard: a
 label-less citation moved from one code fence of a markdown file to an
 identical one is refused", "guard: a label-less citation moved between
-two identical comment lines of a Rust file is refused"; audit of 1965,
-order 1971).
+two identical comment lines of a Rust file is refused", "guard: a
+label-less citation standing on a repeated line is refused when its file
+changes"; audit of 1965, order 1971). Each half has its own control: a
+text unique at the base and copied at head ("guard: a label-less citation
+moved from a unique line onto a new copy of its text is refused"), and a
+text held twice at the base and once at head ("guard: a label-less
+citation moved from a deleted copy onto the one that remains is refused";
+order 1973).
 
 **The rule for every pass (order 1971).** A pass that moves code moves
 the citations of that code, by name where this page allows it, and runs
@@ -946,9 +952,9 @@ the citations of that code, by name where this page allows it, and runs
 the citation at the item its text names or by restoring the base line
 where the change made it worse; it is not argued with, and it is never
 cleared by loosening the guard, moving its base or adding an exemption.
-Order 1971 cleared the 52 refusals that had piled up against the guard's
-base while other passes moved line citations, one by one, and its report
-lists them.
+Order 1971 cleared 53 refusals one by one, and its report lists them: the
+52 that had piled up against the guard's base while other passes moved
+line citations, and one that the pass's own edit of a citing line caused.
 
 The same pairing judges a citation on an unchanged line whose cited file
 changed. So a drifting citation renumbered with its item passes ("guard: a

@@ -363,12 +363,15 @@ async fn test_diamond_originator_echo() {
         "Py-Exit should have hops=1 (direct from Rust-Node, Python +1 on recv)"
     );
 
-    // Wait for all 3 announce retransmits to complete (~16.5s from announce time).
-    // Locally-originated announces are retransmitted 3 times for LoRa reliability
-    // (leviculum-core/src/transport.rs#Transport::schedule_own_announce_retry, Rust extension. Python does not retransmit these).
-    // Each retransmit increments packets_forwarded via forward_on_all_except().
-    // After retries exhaust (retries > PATHFINDER_RETRIES), the entry is removed
-    // and no further forwarding occurs.
+    // Let the diamond's announce traffic die out before the assertions. This
+    // is an ordinary destination, so each `announce_destination` call above is
+    // one emission with no scheduled retry; only a management destination gets
+    // one extra (leviculum-core/src/transport.rs#Transport::schedule_own_announce_retry).
+    // The echoes come from the Python daemons, which emit a received announce
+    // twice: within PATHFINDER_RW (0.5 s), then PATHFINDER_G + PATHFINDER_RW
+    // (5.5 s) later, each on a 1 s job check. Over the longest chain, Entry to
+    // Bypass to Exit, the last emission falls about 11 s after the last
+    // announce, so 25 s covers it with margin on a loaded host.
     tokio::time::sleep(Duration::from_secs(25)).await;
 
     // Diagnostic: dump transport stats for investigation

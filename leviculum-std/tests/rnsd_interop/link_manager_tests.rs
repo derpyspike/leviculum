@@ -1415,32 +1415,32 @@ async fn test_manager_handshake_timeout() {
     assert_eq!(node.pending_link_count(), 1);
     assert!(node.link(&link_id).is_some());
 
-    // A pathless link retransmits on its short cadence inside one overall
-    // window (order 2022), so the test wakes when the node says a timer is
-    // due, as a driver does, instead of pricing each attempt itself. The
-    // link survives both retries and is removed by the last timeout.
-    let mut retransmits = 0;
-    let mut output = None;
-    for _ in 0..10_000 {
-        let due = node.next_deadline().expect("a pending link has a deadline");
-        clock_handle.advance(due.saturating_sub(node.now_ms()).max(1));
-        let tick = node.handle_timeout();
-        retransmits += tick
-            .actions
-            .iter()
-            .filter(|action| match action {
-                Action::Broadcast { data, .. } | Action::SendPacket { data, .. } => {
-                    data[0] & 0b11 == 2
-                }
-            })
-            .count();
-        if node.link(&link_id).is_none() {
-            output = Some(tick);
-            break;
-        }
-    }
-    assert_eq!(retransmits, 2, "both retries leave before the link dies");
-    let output = output.expect("the link must time out");
+    // Three attempts, each with its own timeout. The base is 12_000ms but
+    // the #129 establishment jitter adds up to 25% and re-rolls per retry,
+    // so read the LIVE timeout from the link before each advance (the node's
+    // link accessor resolves the re-keyed id via aliases).
+    // Attempt 1: times out → retry (remaining: 2 → 1)
+    let timeout_ms = node.link(&link_id).unwrap().establishment_timeout_ms();
+    clock_handle.advance(timeout_ms + 1);
+    let _ = node.handle_timeout();
+    assert!(
+        node.link(&link_id).is_some(),
+        "link should survive first retry"
+    );
+
+    // Attempt 2: times out → retry (remaining: 1 → 0)
+    let timeout_ms = node.link(&link_id).unwrap().establishment_timeout_ms();
+    clock_handle.advance(timeout_ms + 1);
+    let _ = node.handle_timeout();
+    assert!(
+        node.link(&link_id).is_some(),
+        "link should survive second retry"
+    );
+
+    // Attempt 3: times out → no retries left → link removed
+    let timeout_ms = node.link(&link_id).unwrap().establishment_timeout_ms();
+    clock_handle.advance(timeout_ms + 1);
+    let output = node.handle_timeout();
 
     // Link should be removed
     assert!(node.link(&link_id).is_none());
