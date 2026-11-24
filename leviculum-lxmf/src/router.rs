@@ -1080,12 +1080,11 @@ impl LxmfRouter {
 
     /// `ended` has left the queue: unless another message still goes to its
     /// destination over a link, nothing accounts for a link opened there.
-    /// Every path by which an entry ends calls this.
     fn release_want_unless_queued(&mut self, ended: &OutboundEntry) {
         let destination = ended.message().destination_hash;
         let still_wanted = self.outbound.values().any(|entry| {
             entry.message().destination_hash == destination
-                && LxmfNode::travels_over_a_link(entry.message())
+                && entry.message().method != DeliveryMethod::Propagated
         });
         if !still_wanted {
             self.node.release_want(&DestinationHash::new(destination));
@@ -1579,7 +1578,6 @@ impl LxmfRouter {
                     self.preemptive_path_requests.remove(&message_id);
                     self.persistence_dirty = true;
                     entry.set_state(MessageState::Delivered, &mut self.build_epochs);
-                    self.release_want_unless_queued(&entry);
                     if entry.message().fields.iter().any(|(key, raw)| {
                         *key == FIELD_TICKET
                             && Ticket::from_field_value(raw).is_ok_and(|ticket| {
@@ -1615,7 +1613,6 @@ impl LxmfRouter {
                     self.preemptive_path_requests.remove(&message_id);
                     self.persistence_dirty = true;
                     entry.set_state(MessageState::Rejected, &mut self.build_epochs);
-                    self.release_want_unless_queued(&entry);
                     out.push(RouterEvent::MessageState {
                         message_id,
                         state: MessageState::Rejected,
