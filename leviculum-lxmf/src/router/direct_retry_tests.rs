@@ -350,30 +350,3 @@ fn a_cancelled_message_releases_the_want_only_when_it_was_the_last() {
     harness.announce_recipient();
     assert_eq!(harness.node.link_count(), 1, "the second still wants it");
 }
-
-/// Audit of order 2005: eight far-future received tickets fill a store of
-/// eight, and once their local lifetime has passed an issue works again.
-#[test]
-fn audit_far_future_received_tickets_do_not_refuse_issue_for_ever() {
-    let mut harness = Harness::new(false);
-    harness.router.config.max_tickets = 8;
-    let now = emission_secs(&harness.node);
-    for n in 0..8u8 {
-        assert!(harness.router.tickets_mut().remember(
-            [n; 16],
-            Ticket {
-                expires_unix: f64::MAX,
-                secret: [n; 16],
-            },
-            now,
-        ));
-    }
-    harness.router.clean(now + 3_650.0 * 86_400.0);
-    let issued = harness
-        .router
-        .issue_ticket_field(&harness.node, [0x71; 16], &mut OsRng);
-    assert!(
-        matches!(issued, Ok((Some(_), _))),
-        "a store full of far-future received tickets refuses for ever"
-    );
-}

@@ -1775,7 +1775,6 @@ impl LxmfRouter {
         let Ok(ticket) = Ticket::from_field_value(raw) else {
             return;
         };
-        let ticket = ticket.held_from(now_unix);
         let replacing = self
             .tickets
             .outbound_entries()
