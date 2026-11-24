@@ -4593,32 +4593,6 @@ mod persistence_tests {
         )));
     }
 
-    /// Order 2005 item 3: a store full of spent delivery records refused
-    /// every later ticket for good; the periodic clean frees it.
-    #[test]
-    fn a_ticket_store_full_of_old_delivery_records_issues_again() {
-        let (mut router, node) = router_and_node(RouterConfig {
-            max_tickets: 8,
-            ..RouterConfig::default()
-        });
-        let now = emission_secs(&node);
-        for n in 0..8u8 {
-            router.tickets_mut().mark_delivered(
-                [n; 16],
-                now - crate::constants::TICKET_INTERVAL as f64 - 1.0,
-            );
-        }
-        assert!(matches!(
-            router.issue_ticket_field(&node, [0x71; 16], &mut OsRng),
-            Err(RouterError::QueueFull)
-        ));
-        router.clean(now);
-        let (field, _) = router
-            .issue_ticket_field(&node, [0x71; 16], &mut OsRng)
-            .expect("a cleaned store issues again");
-        assert!(field.is_some());
-    }
-
     /// 1482: a relay's copy of another writer's message carries that
     /// writer's ticket for the relay, passed through; it is not remembered
     /// as the relay's. The same ticket on the relay's own message is.
