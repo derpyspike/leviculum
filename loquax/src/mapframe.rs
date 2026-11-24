@@ -796,6 +796,20 @@ impl Frames {
                 self.place_zooming(ask, (&exact, &drawn), rest_zoom, now);
                 self.rest_key = None;
             }
+        } else if !names_off && !ask.moving {
+            // A frame at rest whose names pass waits (the budget held it
+            // back, 1422): names placed at another zoom are another
+            // view's, a jump's street names over Europe (2050). They
+            // leave as on a host that placed anew, through `leaving`, and
+            // the frame draws the same names on any host; a pan at their
+            // zoom keeps riding them.
+            let set_at = self.set_view.map(|v| v.zoom_milli());
+            let drawn_at = self.names_view.map(|v| v.zoom_milli());
+            let other = set_at != Some(exact.zoom_milli()) || drawn_at != Some(drawn.zoom_milli());
+            if let Some(views) = self.set_view.zip(self.names_view).filter(|_| other) {
+                self.carry_over(Vec::new(), Vec::new(), views, now);
+                self.rest_key = None;
+            }
         }
         self.last_view = Some(exact);
         self.last_drawn = Some(drawn);
@@ -2642,7 +2656,6 @@ mod tests {
     /// costs are set here, not measured, as in the 1422 test above; the
     /// render walk measures them, so its f000 depends on the host's load.
     #[test]
-    #[ignore = "order 2048: red until the fix order; run with --ignored"]
     fn the_first_frame_after_a_jump_draws_the_same_names_on_any_host() {
         use leviculum_map::ladder::BUDGET_US;
         let (w, h) = (1224u32, 2197u32);
@@ -2675,21 +2688,76 @@ mod tests {
                 frames.ladder.observe(Pass::Ground, us);
                 frames.ladder.observe(Pass::Labels, us);
             }
-            let shot = frames.frame(&at(now + 16, europe));
+            frames.frame(&at(now + 16, europe));
+            // Only what is drawn: the ladder may run other passes on
+            // another host (`ladder.rs`, rule 6), the picture may not
+            // differ.
             let drawn: Vec<(String, u8)> = frames
                 .drawn_names()
                 .into_iter()
                 .filter(|n| n.alpha > 0)
                 .map(|n| (n.text, n.alpha))
                 .collect();
-            (shot.layers.has(Pass::Labels), drawn)
+            drawn
         };
         let quick = first_after_jump(0);
         let slow = first_after_jump(BUDGET_US);
         assert_eq!(
             slow, quick,
-            "the jump's first frame (names pass run, names drawn) differs between a slow host \
-             (left) and a quick one (right)"
+            "the jump's first frame draws other names on a slow host (left) than on a quick \
+             one (right)"
+        );
+    }
+
+    /// Order 2050, the control of the test above: a small pan at rest is
+    /// no jump. On a slow host the frame after it defers the names pass
+    /// too, and the names placed for the view a few pixels away keep being
+    /// drawn, whole, where the map moved them.
+    #[test]
+    fn a_small_pan_at_rest_keeps_its_names_while_the_names_pass_waits() {
+        use leviculum_map::ladder::BUDGET_US;
+        let (w, h) = (1224u32, 2197u32);
+        let street = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            16 * MILLI,
+            w,
+            h,
+        );
+        let at = |now: u64, view: ExactView| Ask {
+            now_ms: Some(now),
+            ..ask(view, false, 1.0, MapTheme::Light)
+        };
+        let mut frames = florence();
+        let mut now = 0u64;
+        for _ in 0..40 {
+            frames.frame(&at(now, street));
+            now += 1_000;
+        }
+        let whole = |frames: &Frames| -> Vec<String> {
+            frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha == 255)
+                .map(|n| n.text)
+                .collect()
+        };
+        let before = whole(&frames);
+        assert!(!before.is_empty(), "the street view shows names");
+        for _ in 0..200 {
+            frames.ladder.observe(Pass::Ground, BUDGET_US);
+            frames.ladder.observe(Pass::Labels, BUDGET_US);
+        }
+        let mut panned = street;
+        panned.pan(12, 0);
+        let shot = frames.frame(&at(now + 16, panned));
+        assert!(
+            !shot.layers.has(Pass::Labels),
+            "the control needs a frame whose names pass waits"
+        );
+        let after = whole(&frames);
+        assert!(
+            !after.is_empty() && after.iter().all(|t| before.contains(t)),
+            "the pan's frame draws the names it had, whole: before {before:?}, after {after:?}"
         );
     }
 
