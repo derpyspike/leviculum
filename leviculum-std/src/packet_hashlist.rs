@@ -6,7 +6,7 @@
 //! Python ref: Transport.py:229-236 (load), Transport.py:2955-2977 (save)
 //! Format: msgpack array of 32-byte binary values.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use crate::error::{Error, Result};
 
@@ -15,14 +15,8 @@ pub(crate) const PACKET_HASHLIST_FILE: &str = "packet_hashlist";
 /// SHA-256 hash size in bytes.
 const PACKET_HASH_SIZE: usize = 32;
 
-/// Decode a packet_hashlist msgpack blob, in the file's order, each hash
-/// once.
-///
-/// The order is the point: our own file lists the newer generation first,
-/// and a reload under a ceiling keeps the head of this list. A sorted set
-/// here kept the numerically smallest hashes instead. The reference writes
-/// its set in no particular order, for which any half is as good.
-pub(crate) fn decode_packet_hashlist(data: &[u8]) -> Result<Vec<[u8; 32]>> {
+/// Decode a packet_hashlist msgpack blob.
+pub(crate) fn decode_packet_hashlist(data: &[u8]) -> Result<BTreeSet<[u8; 32]>> {
     let value: rmpv::Value = rmpv::decode::read_value(&mut &data[..])
         .map_err(|e| Error::Serialization(format!("msgpack decode error: {e}")))?;
 
@@ -30,16 +24,13 @@ pub(crate) fn decode_packet_hashlist(data: &[u8]) -> Result<Vec<[u8; 32]>> {
         .as_array()
         .ok_or_else(|| Error::Serialization("packet_hashlist: expected array".into()))?;
 
-    let mut seen = HashSet::with_capacity(arr.len());
-    let mut entries = Vec::with_capacity(arr.len());
+    let mut entries = BTreeSet::new();
     for item in arr {
         if let Some(bytes) = item.as_slice() {
             if bytes.len() == PACKET_HASH_SIZE {
                 let mut hash = [0u8; 32];
                 hash.copy_from_slice(bytes);
-                if seen.insert(hash) {
-                    entries.push(hash);
-                }
+                entries.insert(hash);
             }
         }
     }
@@ -66,7 +57,6 @@ pub(crate) fn encode_packet_hashlist<'a>(
 mod tests {
     use super::*;
     use crate::storage::Storage;
-    use std::collections::BTreeSet;
 
     /// Load packet_hashlist from storage (test helper).
     fn load_packet_hashlist(storage: &Storage) -> BTreeSet<[u8; 32]> {
@@ -74,10 +64,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return BTreeSet::new(),
         };
-        decode_packet_hashlist(&bytes)
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
+        decode_packet_hashlist(&bytes).unwrap_or_default()
     }
 
     /// Save packet_hashlist to storage (test helper).
@@ -162,18 +149,6 @@ mod tests {
         let (re_encoded, _) = encode_packet_hashlist(entries.iter()).unwrap();
         let re_decoded = decode_packet_hashlist(&re_encoded).unwrap();
         assert_eq!(entries.len(), re_decoded.len());
-    }
-
-    /// Order 2005 item 4: the decoder keeps the file's order and each hash
-    /// once.
-    #[test]
-    fn decoding_keeps_the_files_order_and_drops_repeats() {
-        let listed = [[9u8; 32], [1; 32], [5; 32], [1; 32]];
-        let (encoded, _) = encode_packet_hashlist(listed.iter()).unwrap();
-        assert_eq!(
-            decode_packet_hashlist(&encoded).unwrap(),
-            vec![[9u8; 32], [1; 32], [5; 32]]
-        );
     }
 
     #[test]

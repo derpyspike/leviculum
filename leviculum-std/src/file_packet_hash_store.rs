@@ -27,7 +27,10 @@ impl PacketHashStore for FilePacketHashStore {
 
     fn load_all(&mut self) -> core::result::Result<Vec<[u8; 32]>, Error> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => decode_packet_hashlist(&bytes),
+            Ok(bytes) => {
+                let set = decode_packet_hashlist(&bytes)?;
+                Ok(set.into_iter().collect())
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(Error::Storage(format!("{e}"))),
         }
