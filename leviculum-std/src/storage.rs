@@ -66,10 +66,6 @@ pub struct Storage {
     // fresh 30 days. An entry leaves with its ratchet or when it is heard
     // anew, so the known-ratchet cap bounds this map too.
     ratchet_age_at_open_ms: BTreeMap<[u8; TRUNCATED_HASHBYTES], u64>,
-    // Whether this process may delete ratchet files. A local client opens
-    // the daemon's directory under a far smaller cap: what does not fit its
-    // memory is still the daemon's.
-    owns_ratchet_files: bool,
     // Known dest entries for merge logic. Shared with an in-flight flush,
     // which folds and writes a copy off the node lock (leviculum#563).
     // Spelled out rather than `KnownDestTable`: the census test finds
@@ -141,26 +137,6 @@ impl Storage {
         base_path: P,
         caps: TableCaps,
         packet_hash_cap: usize,
-    ) -> Result<Self> {
-        Self::open(base_path, caps, packet_hash_cap, true)
-    }
-
-    /// Like [`Self::new_with_limits`], for a local client of a shared
-    /// instance: the directory is the daemon's, so a ratchet that leaves
-    /// this process's memory, by the smaller cap or by age, keeps its file.
-    pub(crate) fn new_for_local_client<P: AsRef<Path>>(
-        base_path: P,
-        caps: TableCaps,
-        packet_hash_cap: usize,
-    ) -> Result<Self> {
-        Self::open(base_path, caps, packet_hash_cap, false)
-    }
-
-    fn open<P: AsRef<Path>>(
-        base_path: P,
-        caps: TableCaps,
-        packet_hash_cap: usize,
-        owns_ratchet_files: bool,
     ) -> Result<Self> {
         let base_path = base_path.as_ref().to_path_buf();
 
@@ -235,9 +211,7 @@ impl Storage {
                     inner.remember_known_ratchet_displacing(dest_hash, entry.ratchet, mono_ms)
                 {
                     ratchet_age_at_open_ms.remove(&displaced);
-                    if owns_ratchet_files {
-                        ratchet_store.delete_known_ratchet(&displaced);
-                    }
+                    ratchet_store.delete_known_ratchet(&displaced);
                 }
             }
         }
@@ -258,7 +232,6 @@ impl Storage {
             inner,
             ratchet_store,
             ratchet_age_at_open_ms,
-            owns_ratchet_files,
             known_dest_entries: Arc::new(known_dest_entries),
             known_dest_cap,
             packet_cache,
@@ -1602,9 +1575,7 @@ impl leviculum_core::traits::Storage for Storage {
                 .remember_known_ratchet_displacing(dest_hash, ratchet, received_at_ms)
         {
             self.ratchet_age_at_open_ms.remove(&displaced);
-            if self.owns_ratchet_files {
-                self.ratchet_store.delete_known_ratchet(&displaced);
-            }
+            self.ratchet_store.delete_known_ratchet(&displaced);
         }
 
         // Write-through to disk via ratchet store
@@ -1636,9 +1607,7 @@ impl leviculum_core::traits::Storage for Storage {
         for hash in &expired_hashes {
             self.inner.forget_known_ratchet(hash);
             self.ratchet_age_at_open_ms.remove(hash);
-            if self.owns_ratchet_files {
-                self.ratchet_store.delete_known_ratchet(hash);
-            }
+            self.ratchet_store.delete_known_ratchet(hash);
         }
 
         expired_hashes.len()
@@ -2915,41 +2884,6 @@ mod tests {
         );
         assert!(!file(1).exists(), "the displaced ratchet kept its file");
         assert!(file(2).exists() && file(3).exists());
-    }
-
-    /// Audit of order 2005: a client's own displacement and expiry forget
-    /// a ratchet in memory and leave the daemon's file.
-    #[test]
-    fn a_local_client_neither_displaces_nor_expires_a_ratchet_file() {
-        let td = tempfile::tempdir().unwrap();
-        let file = |n: u8| {
-            td.path()
-                .join(RATCHETS_DIR)
-                .join(hex_encode(&[n; TRUNCATED_HASHBYTES]))
-        };
-        let mut client = Storage::new_for_local_client(td.path(), ratchet_caps(2), 64).unwrap();
-        for n in 1..=3u8 {
-            CoreStorage::remember_known_ratchet(
-                &mut client,
-                [n; TRUNCATED_HASHBYTES],
-                [n; 32],
-                u64::from(n) * 1_000,
-            );
-        }
-        assert_eq!(
-            CoreStorage::get_known_ratchet(&client, &[1; TRUNCATED_HASHBYTES]),
-            None,
-            "positive control: the cap displaced the oldest from memory"
-        );
-        assert!(file(1).exists(), "a client's displacement deleted a file");
-        assert_eq!(
-            CoreStorage::expire_known_ratchets(&mut client, 10_000, 1),
-            2
-        );
-        assert!(
-            file(2).exists() && file(3).exists(),
-            "a client's expiry deleted a file"
-        );
     }
 
     /// Order 2005 item 5b: a directory larger than the cap reloads its

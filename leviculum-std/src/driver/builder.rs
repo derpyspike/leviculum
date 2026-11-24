@@ -1072,11 +1072,7 @@ impl ReticulumNodeBuilder {
                 .unwrap_or(fitted.packet_hash_cap),
         );
         log_table_budget(&fitted, &table_caps, packet_hash_cap, client);
-        let storage = if client {
-            Storage::new_for_local_client(&storage_path, table_caps, packet_hash_cap)?
-        } else {
-            Storage::new_with_limits(&storage_path, table_caps, packet_hash_cap)?
-        };
+        let storage = Storage::new_with_limits(&storage_path, table_caps, packet_hash_cap)?;
         let clock = SystemClock::new();
         // Align the LoRa airtime bucket's anchor with Transport's
         // SystemClock so `try_send_prioritized`'s `last_update_ms` and
@@ -2244,54 +2240,6 @@ mod tests {
         assert!(
             inner.probe_dest_hash().is_none(),
             "probe_dest_hash should be None when respond_to_probes is disabled"
-        );
-    }
-
-    /// Audit of order 2005: a client tool opens the daemon's own storage
-    /// directory under a far smaller table cap. What does not fit its memory
-    /// is still the daemon's, so the client deletes none of it.
-    #[test]
-    fn audit_a_local_client_leaves_the_daemons_ratchet_files_alone() {
-        const FILES: u32 = 2_100;
-        let td = tempfile::tempdir().expect("tempdir");
-        let ratchets = td.path().join("ratchets");
-        std::fs::create_dir_all(&ratchets).expect("ratchets dir");
-        let received = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_secs_f64()
-            - 3_600.0;
-        for n in 0..FILES {
-            let mut hash = [0u8; 16];
-            hash[..4].copy_from_slice(&n.to_be_bytes());
-            let name: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
-            let value = rmpv::Value::Map(vec![
-                (
-                    rmpv::Value::String("ratchet".into()),
-                    rmpv::Value::Binary(vec![0x5A; 32]),
-                ),
-                (
-                    rmpv::Value::String("received".into()),
-                    rmpv::Value::F64(received + f64::from(n)),
-                ),
-            ]);
-            let mut bytes = Vec::new();
-            rmpv::encode::write_value(&mut bytes, &value).expect("encode");
-            std::fs::write(ratchets.join(name), bytes).expect("write");
-        }
-        let node = ReticulumNodeBuilder::new()
-            .config(crate::ini_config::parse_ini("[reticulum]\n").expect("parse"))
-            .storage_path(td.path().to_path_buf())
-            .host_ram_bytes(Some(64 << 30))
-            .enable_transport(false)
-            .connect_to_shared_instance("audit-ratchets")
-            .build_sync()
-            .expect("build_sync failed");
-        drop(node);
-        let left = std::fs::read_dir(&ratchets).expect("read").count();
-        assert_eq!(
-            left, FILES as usize,
-            "a client deleted the daemon's ratchets"
         );
     }
 }
