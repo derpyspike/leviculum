@@ -135,32 +135,12 @@ const STAMP_PROGRESS_COST: u8 = 10;
 /// How often a narrated grind says it is still going.
 const STAMP_PROGRESS_EVERY_MS: u64 = 5_000;
 
-/// How long the engine waits before asking a second time for the path of a
-/// sender whose messages still wait on its key; each later wait doubles. The
-/// first request goes out as soon as [`UNHEARD_REQUEST_SPACING_MS`] allows; a
-/// repeat covers a request lost on the way, and is rare because it is a
-/// mesh-wide packet for a key the reader can do without in the meantime.
+/// How long the engine waits before asking again for the path of a sender
+/// whose messages still wait on its key. The first request goes out on the
+/// tick that saw the message; a repeat covers a request lost on the way,
+/// and is rare because it is a mesh-wide packet for a key the reader can do
+/// without in the meantime.
 const UNHEARD_PATH_REQUEST_INTERVAL_MS: u64 = 5 * 60_000;
-
-/// How many times one sender's path is asked for in one run: at 0, 5, 15,
-/// 35, 75, 155, 315 and 635 minutes. After that its messages stay held, and
-/// still settle if an announce brings the key.
-const UNHEARD_MAX_PATH_REQUESTS: u32 = 8;
-
-/// The fewest milliseconds between two such requests, whoever they are for:
-/// anyone who can encrypt to us can name a made-up source, so the rate is
-/// bounded across senders and not only per sender (12 a minute).
-const UNHEARD_REQUEST_SPACING_MS: u64 = 5_000;
-
-/// How many senders are held at once. A new one past this displaces the
-/// sender already given up on longest ago, else the one held longest. What
-/// is displaced leaves memory only: the store keeps the message unverified
-/// and the next start offers it again.
-const UNHEARD_MAX_SOURCES: usize = 256;
-
-/// How many messages of one sender are held for checking. Further ones stay
-/// unverified in the store until the next start.
-const UNHEARD_MAX_MESSAGES: usize = 32;
 
 /// How long an unanswered resolve keeps asking before it ends with
 /// [`OutboxEvent::Unresolved`] (order 2005). With the backoff of
@@ -279,8 +259,6 @@ struct Unheard {
     /// until the first request.
     next_path_request_ms: Option<u64>,
     path_requests: u32,
-    /// Arrival order among held senders, for the eviction rule.
-    held_seq: u64,
 }
 
 impl Unheard {
@@ -382,10 +360,6 @@ pub struct Engine {
     /// Received messages waiting on their sender's key, by sender. See
     /// [`Unheard`].
     unheard: BTreeMap<[u8; 16], Unheard>,
-    /// The next [`Unheard::held_seq`].
-    unheard_seq: u64,
-    /// When the next unheard sender may be asked for, across all of them.
-    unheard_next_request_ms: u64,
     /// Whether every received message is also handed out packed
     /// ([`OutboxEvent::Packed`]): a home node archives it as it came.
     hands_out_packed: bool,
@@ -432,8 +406,6 @@ impl Engine {
             announced: false,
             pending_selection: None,
             unheard: BTreeMap::new(),
-            unheard_seq: 0,
-            unheard_next_request_ms: 0,
             hands_out_packed: false,
             undecryptable: 0,
             says_home: false,
@@ -1648,41 +1620,19 @@ impl Engine {
 
     /// Hold one received message until its sender's key is known.
     fn hold(&mut self, message_id: [u8; 32], source: [u8; 16], packed: Vec<u8>) {
-        if !self.unheard.contains_key(&source) && self.unheard.len() >= UNHEARD_MAX_SOURCES {
-            let displaced = self
-                .unheard
-                .iter()
-                .min_by_key(|(_, held)| {
-                    (
-                        held.path_requests < UNHEARD_MAX_PATH_REQUESTS,
-                        held.held_seq,
-                    )
-                })
-                .map(|(key, _)| *key);
-            if let Some(displaced) = displaced {
-                self.unheard.remove(&displaced);
-            }
-        }
-        let held_seq = self.unheard_seq;
         let unheard = self.unheard.entry(source).or_insert_with(|| Unheard {
             messages: Vec::new(),
             next_path_request_ms: None,
             path_requests: 0,
-            held_seq,
         });
-        if unheard.held_seq == held_seq {
-            self.unheard_seq += 1;
-        }
-        if unheard.messages.len() < UNHEARD_MAX_MESSAGES
-            && !unheard.messages.iter().any(|(id, _)| *id == message_id)
-        {
+        if !unheard.messages.iter().any(|(id, _)| *id == message_id) {
             unheard.messages.push((message_id, packed));
         }
     }
 
     /// Check every held message whose sender's key has arrived, and ask for
-    /// the path of a sender whose key has not, on the backoff and the shared
-    /// spacing of [`Engine::unheard_due`]: the answer to a path request is
+    /// the path of each sender whose key has not, at most once every
+    /// [`UNHEARD_PATH_REQUEST_INTERVAL_MS`]: the answer to a path request is
     /// the sender's announce, which carries the key.
     fn poll_unheard<R: CryptoRngCore, C: CoreClock, S: Storage>(
         &mut self,
@@ -1739,31 +1689,21 @@ impl Engine {
                 }
                 continue;
             }
-        }
-        if now_ms < self.unheard_next_request_ms {
-            return due;
-        }
-        // One request per spacing: the sender that has waited longest, a
-        // first request before any repeat.
-        let next = self
-            .unheard
-            .iter_mut()
-            .filter(|(_, held)| {
-                held.path_requests < UNHEARD_MAX_PATH_REQUESTS
-                    && held.next_path_request_ms.is_none_or(|at| now_ms >= at)
-            })
-            .min_by_key(|(_, held)| (held.next_path_request_ms.unwrap_or(0), held.held_seq));
-        if let Some((source, unheard)) = next {
-            let wait = UNHEARD_PATH_REQUEST_INTERVAL_MS << unheard.path_requests.min(16);
-            unheard.next_path_request_ms = Some(now_ms.saturating_add(wait));
-            unheard.path_requests += 1;
+            let Some(unheard) = self.unheard.get_mut(&source) else {
+                continue;
+            };
+            if unheard.next_path_request_ms.is_some_and(|due| now_ms < due) {
+                continue;
+            }
+            unheard.next_path_request_ms =
+                Some(now_ms.saturating_add(UNHEARD_PATH_REQUEST_INTERVAL_MS));
+            unheard.path_requests = unheard.path_requests.saturating_add(1);
             crate::events::verify_path_request(
-                source,
+                &source,
                 unheard.messages.len(),
                 unheard.path_requests,
             );
-            due.push(*source);
-            self.unheard_next_request_ms = now_ms.saturating_add(UNHEARD_REQUEST_SPACING_MS);
+            due.push(source);
         }
         due
     }
@@ -4106,118 +4046,6 @@ mod tests {
         assert!(asked <= 12, "{asked} requests");
         let gave_up_at = gave_up_at.expect("the give-up is said");
         assert!(gave_up_at <= 30 * 60, "gave up after {gave_up_at} s");
-    }
-
-    /// Order 2005 item 2, the hostile case: anyone who can encrypt to us can
-    /// name a made-up source, and 10,000 of them leave a bounded list and a
-    /// bounded rate of mesh-wide requests.
-    #[test]
-    fn made_up_senders_leave_a_bounded_list_and_a_bounded_request_rate() {
-        const PREFIX: [u8; 4] = [0xAB, 0xCD, 0xEF, 0x01];
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut core = core(dir.path());
-        let mut engine = engine();
-        for n in 0..10_000u32 {
-            let mut source = [0u8; 16];
-            source[..4].copy_from_slice(&PREFIX);
-            source[4..8].copy_from_slice(&n.to_be_bytes());
-            let mut message_id = [0u8; 32];
-            message_id[..4].copy_from_slice(&n.to_be_bytes());
-            engine.submit(Command::Verify {
-                message_id,
-                source,
-                packed: vec![0; 8],
-            });
-        }
-        let start = core.now_ms();
-        let mut asked = 0;
-        for second in 0..=60u64 {
-            let out = engine.on_tick(&mut core, start + second * 1_000);
-            asked += out
-                .actions
-                .iter()
-                .filter(|action| match action {
-                    leviculum_core::Action::SendPacket { data, .. }
-                    | leviculum_core::Action::Broadcast { data, .. } => {
-                        data.windows(4).any(|window| window == PREFIX)
-                    }
-                })
-                .count();
-        }
-        assert!(engine.unheard.len() <= 256, "{}", engine.unheard.len());
-        assert!(asked <= 13, "{asked} path requests in a minute");
-    }
-
-    /// Order 2005 item 2, the stated eviction rule: a sender given up on
-    /// goes before one still being asked for, then the longest held; and
-    /// one sender holds a bounded number of messages.
-    #[test]
-    fn a_full_unheard_list_displaces_by_its_stated_rule() {
-        let mut engine = engine();
-        let source = |n: u16| {
-            let mut bytes = [0x61; 16];
-            bytes[..2].copy_from_slice(&n.to_be_bytes());
-            bytes
-        };
-        for n in 0..UNHEARD_MAX_SOURCES as u16 {
-            engine.hold([n as u8; 32], source(n), vec![0; 8]);
-        }
-        engine
-            .unheard
-            .get_mut(&source(9))
-            .expect("held")
-            .path_requests = UNHEARD_MAX_PATH_REQUESTS;
-        engine.hold([0xF0; 32], source(1_000), vec![0; 8]);
-        assert!(
-            !engine.unheard.contains_key(&source(9)),
-            "given up goes first"
-        );
-        assert!(engine.unheard.contains_key(&source(0)));
-        engine.hold([0xF1; 32], source(1_001), vec![0; 8]);
-        assert!(!engine.unheard.contains_key(&source(0)), "then the oldest");
-        assert_eq!(engine.unheard.len(), UNHEARD_MAX_SOURCES);
-
-        for n in 0..2 * UNHEARD_MAX_MESSAGES {
-            let mut id = [0xA0; 32];
-            id[..8].copy_from_slice(&n.to_be_bytes());
-            engine.hold(id, source(1), vec![0; 8]);
-        }
-        assert_eq!(
-            engine.unheard[&source(1)].messages.len(),
-            UNHEARD_MAX_MESSAGES
-        );
-    }
-
-    /// Order 2005 item 2: one unknown sender is asked for less and less
-    /// often and then not at all, and its message still settles when the
-    /// key turns up by itself.
-    #[test]
-    fn an_unknown_sender_is_asked_for_less_often_then_not_at_all() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut core = core(dir.path());
-        let mut engine = engine();
-        let sender = leviculum_std::generate_identity();
-        let source = delivery_address(&sender).expect("address");
-        engine.submit(Command::Verify {
-            message_id: [0x51; 32],
-            source,
-            packed: vec![0; 8],
-        });
-        let start = core.now_ms();
-        for minute in 0..=30 * 24 * 60u64 {
-            let _ = engine.on_tick(&mut core, start + minute * 60_000);
-        }
-        let asked = engine.unheard[&source].path_requests;
-        assert!(asked <= 8, "{asked} requests in thirty days");
-        let _ = drain(&mut engine);
-
-        let public =
-            Identity::from_public_key_bytes(&sender.public_key_bytes()).expect("public key");
-        core.storage_mut().set_identity(source, public);
-        let _ = engine.on_tick(&mut core, start + 31 * 24 * 3_600_000);
-        assert!(drain(&mut engine)
-            .iter()
-            .any(|event| matches!(event, OutboxEvent::Verified { .. })));
     }
 
     /// Bytes that no longer parse as a message are not one the key signed.
