@@ -370,14 +370,6 @@ async fn run_send_steps<O: Outbox>(
                     }
                 }
                 OutboxEvent::Resolved { .. } => {}
-                // The engine's give-up is shorter than a long `--timeout`:
-                // this run's budget is what ends this run, so it asks again.
-                OutboxEvent::Unresolved { destination: which }
-                    if which == destination && phase == Phase::Resolved =>
-                {
-                    outbox.submit(Command::Resolve { destination })?;
-                }
-                OutboxEvent::Unresolved { .. } => {}
                 OutboxEvent::Queued { message_id: id } => {
                     message_id = Some(id);
                     events::enqueued(&id, &destination, body_len, via.as_str());
@@ -852,34 +844,6 @@ mod tests {
         assert_eq!(commands.len(), 2, "one resolve then one send: {commands:?}");
         assert!(matches!(commands[0], Command::Resolve { .. }));
         assert!(matches!(commands[1], Command::Send(_)));
-    }
-
-    /// Order 2005: the engine's give-up does not end a send whose budget is
-    /// longer, it asks again; another address's give-up is not this send's.
-    #[tokio::test(start_paused = true)]
-    async fn a_send_inside_its_budget_asks_again_after_the_engine_gave_up() {
-        let mut outbox = FakeOutbox::new(vec![
-            OutboxEvent::Ready { address: [1; 16] },
-            OutboxEvent::Unresolved {
-                destination: [0x99; 16],
-            },
-            OutboxEvent::Unresolved { destination: DST },
-            OutboxEvent::Resolved { destination: DST },
-            OutboxEvent::Queued { message_id: ID },
-            OutboxEvent::State {
-                message_id: ID,
-                state: MessageState::Sent,
-            },
-        ]);
-
-        run_send(&mut outbox, request(), &options(), &Tokio::new())
-            .await
-            .expect("the path came after the second ask");
-
-        let commands = outbox.commands.borrow();
-        assert_eq!(commands.len(), 3, "resolve, resolve, send: {commands:?}");
-        assert!(matches!(commands[1], Command::Resolve { .. }));
-        assert!(matches!(commands[2], Command::Send(_)));
     }
 
     /// A transport proof is also a success, and is still not called delivery

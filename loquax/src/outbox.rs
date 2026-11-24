@@ -254,10 +254,6 @@ pub enum OutboxEvent {
     Broken { detail: String },
     /// A [`Command::Resolve`] destination is now reachable.
     Resolved { destination: [u8; 16] },
-    /// A [`Command::Resolve`] destination stayed without a path for the
-    /// engine's whole give-up time, and the engine stopped asking. A
-    /// frontend still inside its own budget may ask again.
-    Unresolved { destination: [u8; 16] },
     /// The router accepted a message and gave it an id.
     Queued { message_id: [u8; 32] },
     /// The router refused a message. No id exists.
