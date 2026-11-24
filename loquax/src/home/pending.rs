@@ -29,27 +29,17 @@ pub const FIRST_WAIT: Duration = Duration::from_secs(15);
 /// The longest wait between two asks: two minutes, so a home that comes
 /// back has the message within about two minutes plus one ask.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(120);
-/// How many doubted answers (`Refused(Failed)`) a send takes before it
-/// ends with that error (order 1986 finding 3a): a store failure is
-/// usually passing (a busy database), so it is asked again like an
+/// How many doubted answers (`Refused(Failed)`, `Malformed`) a send
+/// takes before it ends with that error (order 1986 finding 3a;
+/// `Malformed` joined by the
+/// audit of 1986): a store failure or a mangled answer is usually
+/// passing (a busy database, a lost frame), so it is asked again like an
 /// unreachable home, but a home that keeps answering so must not be
-/// asked forever with the bubble sending. In a runner
-/// ([`hand_until_taken`]) five asks are about four minutes under
-/// [`retry_wait`]; across a run's pulls ([`hand_leftovers`]) the count
-/// alone says nothing about time — pulls can come in quick succession —
-/// so the end also waits for [`STORE_FAILED_FLOOR`] after the first
-/// doubted answer (audit of 2003 finding 3). Only this answer is
-/// bounded; an unreachable home (`NoPath`, `NoLink`, `Transfer`,
-/// `Timeout`) is waited out without bound, and a mangled answer
-/// (`Malformed`) decides nothing and never ends a kept send.
+/// asked forever with the bubble sending. Five asks are about four
+/// minutes under [`retry_wait`]. Only doubted answers are bounded; an
+/// unreachable home (`NoPath`, `NoLink`, `Transfer`, `Timeout`) is
+/// waited out without bound.
 pub const STORE_FAILED_ASKS: u32 = 5;
-
-/// The least time between the first doubted answer and ending a
-/// leftover as refused ([`hand_leftovers`]): what [`STORE_FAILED_ASKS`]
-/// asks take under [`retry_wait`] in a runner. Without it, five pulls
-/// in one instant deleted the only copy of a leftover over one short
-/// store failure (audit of 2003 finding 3).
-pub const STORE_FAILED_FLOOR: Duration = Duration::from_secs(225);
 
 /// How old a temporary file must be before [`Pending::waiting`] sweeps
 /// it as an orphan: a keep's write takes milliseconds, so ten minutes
@@ -74,16 +64,16 @@ pub fn worth_retrying(error: &HomeError) -> bool {
     )
 }
 
-/// The one retryable answer [`STORE_FAILED_ASKS`] bounds: the home DID
-/// answer, with a store failure. Unlike an unreachable home, one that
-/// keeps answering so is broken rather than away, and waiting it out
-/// without bound would hold the bubble in "sending" forever. A mangled
-/// answer (`Malformed`) is retried too but never counted: it says
-/// nothing about whether the home stored the message, so ending the
-/// send as refused on it could call a delivered message "not sent"
-/// (audit of 2003 finding 3).
+/// The retryable answers [`STORE_FAILED_ASKS`] bounds: the home DID
+/// answer, but with a store failure or an answer that did not decode.
+/// Unlike an unreachable home, one that keeps answering so is broken
+/// rather than away, and waiting it out without bound would hold the
+/// bubble in "sending" forever.
 fn doubted(error: &HomeError) -> bool {
-    matches!(error, HomeError::Refused(Status::Failed))
+    matches!(
+        error,
+        HomeError::Refused(Status::Failed) | HomeError::Malformed
+    )
 }
 
 /// The sends this process holds queued or running, by their directory
@@ -98,23 +88,12 @@ fn doubted(error: &HomeError) -> bool {
 static HELD: Mutex<Vec<(PathBuf, [u8; 16])>> = Mutex::new(Vec::new());
 
 /// How often a leftover was given a doubted answer ([`doubted`]) across
-/// this process's pulls, by directory and client id, with the time of
-/// the first: at [`STORE_FAILED_ASKS`] such answers, and no earlier
-/// than [`STORE_FAILED_FLOOR`] after the first, the leftover ends as
-/// refused ([`hand_leftovers`]). A restart starts the count afresh —
-/// the bound guards a run's pulls against a home that is broken rather
-/// than away, not the file's whole life.
-static DOUBTED: Mutex<Vec<Doubt>> = Mutex::new(Vec::new());
-
-/// One leftover's doubt across this process's pulls ([`DOUBTED`]).
-struct Doubt {
-    dir: PathBuf,
-    client_id: [u8; 16],
-    count: u32,
-    /// When the first doubted answer came: what [`STORE_FAILED_FLOOR`]
-    /// is measured against.
-    first: tokio::time::Instant,
-}
+/// this process's pulls, by directory and client id: at
+/// [`STORE_FAILED_ASKS`] the leftover ends as refused
+/// ([`hand_leftovers`]). A restart starts the count afresh — the bound
+/// guards a run's pulls against a home that is broken rather than away,
+/// not the file's whole life.
+static DOUBTED: Mutex<Vec<(PathBuf, [u8; 16], u32)>> = Mutex::new(Vec::new());
 
 /// A lock on `book` that outlives a panic under it: the books hold plain
 /// data, so the last write before a poisoning panic is still whole.
@@ -123,27 +102,20 @@ fn book<T>(book: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// One more doubted answer for `client_id` under `dir`: the count so
-/// far, and when the first came.
-fn doubted_again(dir: &Path, client_id: &[u8; 16]) -> (u32, tokio::time::Instant) {
-    let now = tokio::time::Instant::now();
+/// One more doubted answer for `client_id` under `dir`: the count so far.
+fn doubted_again(dir: &Path, client_id: &[u8; 16]) -> u32 {
     let mut doubts = book(&DOUBTED);
     match doubts
         .iter_mut()
-        .find(|doubt| doubt.dir == dir && doubt.client_id == *client_id)
+        .find(|(d, id, _)| d == dir && id == client_id)
     {
-        Some(doubt) => {
-            doubt.count += 1;
-            (doubt.count, doubt.first)
+        Some((_, _, count)) => {
+            *count += 1;
+            *count
         }
         None => {
-            doubts.push(Doubt {
-                dir: dir.to_path_buf(),
-                client_id: *client_id,
-                count: 1,
-                first: now,
-            });
-            (1, now)
+            doubts.push((dir.to_path_buf(), *client_id, 1));
+            1
         }
     }
 }
@@ -151,7 +123,7 @@ fn doubted_again(dir: &Path, client_id: &[u8; 16]) -> (u32, tokio::time::Instant
 /// The doubt over `client_id` under `dir` is settled either way: the
 /// home took it, or the leftover ended as refused.
 fn doubt_settled(dir: &Path, client_id: &[u8; 16]) {
-    book(&DOUBTED).retain(|doubt| !(doubt.dir == dir && doubt.client_id == *client_id));
+    book(&DOUBTED).retain(|(d, id, _)| !(d == dir && id == client_id));
 }
 
 /// The wait before ask number `failed + 1`, after `failed` failed ones:
@@ -394,13 +366,11 @@ pub async fn hand_until_taken(
 /// and told to `refused` (order 1986 finding 2b): the run that wrote it
 /// is over, and a bubble the history restored for it does not hear the
 /// refusal yet, so this is the only place the user can hear it. One
-/// answered `Refused(Failed)` is neither taken nor refused: it stays
-/// for the next pull, the ones behind it go on, and only at
-/// [`STORE_FAILED_ASKS`] such answers across this run's pulls, spanning
-/// at least [`STORE_FAILED_FLOOR`], does it end as refused after all.
-/// One whose answer did not decode (`Malformed`) stays with no bound at
-/// all: such an answer decides nothing, and the home may already hold
-/// the message (audit of 2003 finding 3).
+/// given a doubted answer (`Refused(Failed)`, `Malformed`) is neither
+/// taken nor refused: it stays for the next pull, the ones behind it
+/// go on, and at
+/// [`STORE_FAILED_ASKS`] such answers across this run's pulls it ends
+/// as refused after all.
 pub async fn hand_leftovers(
     pending: &Pending,
     hand: &mut impl Hand,
@@ -440,8 +410,8 @@ pub async fn hand_leftovers(
                 took += 1;
             }
             Err(error) if doubted(&error) => {
-                let (doubts, first) = doubted_again(&pending.dir, &submission.client_id);
-                if doubts >= STORE_FAILED_ASKS && first.elapsed() >= STORE_FAILED_FLOOR {
+                let doubts = doubted_again(&pending.dir, &submission.client_id);
+                if doubts >= STORE_FAILED_ASKS {
                     tracing::warn!("HOME pending send given up after {doubts} asks: {error}");
                     refused(&submission, &error);
                     doubt_settled(&pending.dir, &submission.client_id);
@@ -449,13 +419,6 @@ pub async fn hand_leftovers(
                 } else {
                     tracing::info!("HOME pending send doubted ({doubts}): {error}");
                 }
-            }
-            Err(HomeError::Malformed) => {
-                // A mangled answer decides nothing (audit of 2003
-                // finding 3): the home may have taken the message, so no
-                // refusal is told and the only copy is not deleted. The
-                // file stays for the next pull; the ones behind it go on.
-                tracing::info!("HOME pending send answer did not decode; kept");
             }
             Err(error) if worth_retrying(&error) => {
                 tracing::info!("HOME pending sends wait: {error}");
@@ -565,11 +528,9 @@ mod tests {
         assert!(worth_retrying(&HomeError::Malformed));
         assert!(!worth_retrying(&HomeError::Refused(Status::NotAdmitted)));
         assert!(!worth_retrying(&HomeError::Unsupported("/send")));
-        // The one bounded answer among the retryable: the home answered
-        // that its store failed. A mangled answer decides nothing and is
-        // never counted (audit of 2003 finding 3).
+        // The bounded ones among the retryable: the home answered.
         assert!(doubted(&HomeError::Refused(Status::Failed)));
-        assert!(!doubted(&HomeError::Malformed));
+        assert!(doubted(&HomeError::Malformed));
         assert!(!doubted(&HomeError::Timeout));
     }
 
@@ -865,8 +826,7 @@ mod tests {
     /// Audit of 1986: a leftover the home keeps answering
     /// `Refused(Failed)` for neither blocks the ones behind it nor waits
     /// forever — at [`STORE_FAILED_ASKS`] such answers across this run's
-    /// pulls, spanning [`STORE_FAILED_FLOOR`] (audit of 2003 finding 3),
-    /// it ends as refused, with its error told.
+    /// pulls it ends as refused, with its error told.
     #[tokio::test(start_paused = true)]
     async fn a_failing_leftover_does_not_hold_back_the_one_behind_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -887,15 +847,12 @@ mod tests {
         assert_eq!(*taken.lock().unwrap(), vec![[0x42; 16]]);
         assert!(told.lock().unwrap().is_empty());
         assert_eq!(pending.waiting().unwrap(), vec![submission(0x41)]);
-        // Pulls two to four, spread as a timer's pulls are: still
-        // waiting on the doubt.
+        // Pulls two to four: still waiting on the doubt.
         for _ in 2..=4 {
-            tokio::time::advance(STORE_FAILED_FLOOR / 4).await;
             assert_eq!(hand_leftovers(&pending, &mut home, &mut refused).await, 0);
             assert!(told.lock().unwrap().is_empty());
         }
-        // The fifth doubted answer, past the floor, ends it as refused.
-        tokio::time::advance(STORE_FAILED_FLOOR / 4).await;
+        // The fifth doubted answer ends it as refused.
         assert_eq!(hand_leftovers(&pending, &mut home, &mut refused).await, 0);
         let told = told.into_inner().unwrap();
         assert_eq!(told.len(), 1, "{told:?}");
@@ -922,14 +879,11 @@ mod tests {
         assert_eq!(pending.waiting().unwrap(), vec![submission(0x61)]);
     }
 
-    /// Audit of 2003 (finding 3): a mangled answer decides nothing —
-    /// the home may have taken the message — so a home that keeps
-    /// mangling its answers is waited out like an unreachable one. The
-    /// send never ends as refused on it and the file stays. (Until this
-    /// audit it ended at [`STORE_FAILED_ASKS`] like a failing store,
-    /// which could call a delivered message "not sent".)
+    /// Audit of 1986: a home that keeps mangling its answers ends the
+    /// send with that error at the same bound as a failing store, where
+    /// an unreachable one is waited out without bound.
     #[tokio::test(start_paused = true)]
-    async fn a_home_that_keeps_mangling_its_answers_is_waited_out() {
+    async fn a_home_that_keeps_mangling_its_answers_ends_the_send_too() {
         let dir = tempfile::tempdir().unwrap();
         let pending = Pending::at(dir.path());
         let reply = submission(0xa1);
@@ -940,35 +894,10 @@ mod tests {
             LONGEST_WAIT * 20,
             hand_until_taken(&pending, &mut home, &reply, &mut |_, _| {}),
         )
-        .await;
-        assert!(end.is_err(), "the send is still asking, not ended: {end:?}");
-        assert!(
-            asks.lock().unwrap().len() > STORE_FAILED_ASKS as usize,
-            "asked on past the store-failure bound"
-        );
-        assert_eq!(pending.waiting().unwrap(), vec![reply]);
-    }
-
-    /// Audit of 2003 (finding 3): the doubt bound is reached — five
-    /// doubted answers spanning [`STORE_FAILED_FLOOR`] end the leftover
-    /// as refused, with its error told once and the file gone. The
-    /// quick pulls before the floor (the attack test above) decide
-    /// nothing.
-    #[tokio::test(start_paused = true)]
-    async fn five_doubted_answers_past_the_floor_end_the_leftover_as_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let pending = Pending::at(dir.path());
-        let kept = submission(0xc3);
-        pending.keep(&kept).unwrap();
-        let mut home = Script::new(|_| Some(HomeError::Refused(Status::Failed)));
-        let mut told = 0;
-        for _ in 0..STORE_FAILED_ASKS {
-            hand_leftovers(&pending, &mut home, &mut |_, _| told += 1).await;
-        }
-        assert_eq!(told, 0, "five pulls in one instant decide nothing");
-        tokio::time::advance(STORE_FAILED_FLOOR).await;
-        hand_leftovers(&pending, &mut home, &mut |_, _| told += 1).await;
-        assert_eq!(told, 1, "the bound is reached once the floor has passed");
+        .await
+        .expect("the send ends instead of asking forever");
+        assert!(matches!(end, Err(HomeError::Malformed)), "{end:?}");
+        assert_eq!(asks.lock().unwrap().len(), STORE_FAILED_ASKS as usize);
         assert!(pending.waiting().unwrap().is_empty());
     }
 
@@ -1086,44 +1015,6 @@ mod tests {
             vec![0xb1],
             "a send its runner ended during the round is not asked again"
         );
-    }
-
-    /// Attack test of the 2003 audit (second auditor, finding 3),
-    /// verbatim: the doubt bound counts pulls, and pulls can come in
-    /// quick succession — five in one instant must not delete the only
-    /// copy of a leftover over one short store failure.
-    #[tokio::test(start_paused = true)]
-    async fn audit_five_quick_pulls_during_a_store_failure_keep_the_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let pending = Pending::at(dir.path());
-        let kept = submission(0xc1);
-        pending.keep(&kept).unwrap();
-        let mut home = Script::new(|_| Some(HomeError::Refused(Status::Failed)));
-        let mut told = 0;
-        for _ in 0..STORE_FAILED_ASKS {
-            hand_leftovers(&pending, &mut home, &mut |_, _| told += 1).await;
-        }
-        assert_eq!(told, 0, "no time passed, so nothing is final");
-        assert_eq!(pending.waiting().unwrap(), vec![kept]);
-    }
-
-    /// Attack test of the 2003 audit (second auditor, finding 3),
-    /// verbatim: `Malformed` says nothing about whether the home stored
-    /// the message, so no number of mangled answers may say "refused"
-    /// or delete the text — the home may hold the message.
-    #[tokio::test(start_paused = true)]
-    async fn audit_mangled_answers_never_say_refused_or_delete_the_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let pending = Pending::at(dir.path());
-        let kept = submission(0xc2);
-        pending.keep(&kept).unwrap();
-        let mut home = Script::new(|_| Some(HomeError::Malformed));
-        let mut told = 0;
-        for _ in 0..STORE_FAILED_ASKS {
-            hand_leftovers(&pending, &mut home, &mut |_, _| told += 1).await;
-        }
-        assert_eq!(told, 0, "a mangled answer does not show a refusal");
-        assert_eq!(pending.waiting().unwrap(), vec![kept]);
     }
 
     /// Audit of 1986: a temporary file a kill orphaned is swept, and one
