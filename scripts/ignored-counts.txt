@@ -243,3 +243,13 @@
 # by sigusr1_census and census::tests, which run in the suite. Run it with
 # `just pn-growth-soak`.
 1    -p lnpnd --test pn_growth_soak
+
+# 0 -> 1 (2026-11-24, order 2048):
+# mapframe::tests::the_first_frame_after_a_jump_draws_the_same_names_on_any_host
+# is the red reproducer of a defect whose fix is its own order: the first
+# frame at rest after a jump draws the old view's names on a host whose
+# measured passes pass the budget, and none on a quick one. Red by design
+# until that fix lands; the fix order removes the #[ignore] and this line.
+# Run by hand: cargo test -p loquax --features screenmap --lib -- --ignored
+# the_first_frame_after_a_jump
+1    -p loquax --lib

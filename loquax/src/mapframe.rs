@@ -2630,6 +2630,69 @@ mod tests {
         assert_eq!(frames.frame(&at(None, true, moved)).layers, Layers::ALL);
     }
 
+    /// Order 2048: the first frame at rest after a jump from the street to
+    /// z5 must draw the same names whatever the host measured its passes
+    /// at. It does not: that frame is a new view at rest, so `layers` asks
+    /// `Ladder::rest_plan`, which adds passes while their measured
+    /// wall-clock averages fit one budget. On a host where the ground and
+    /// the names together pass `BUDGET_US` the names wait a frame, and the
+    /// street's names ride along onto Europe (the walk's `label_overlap`
+    /// on `globe-jump-street-to-z5-*-f000`); on a quick host they are
+    /// placed anew and fade in from nothing, and the frame shows none. The
+    /// costs are set here, not measured, as in the 1422 test above; the
+    /// render walk measures them, so its f000 depends on the host's load.
+    #[test]
+    #[ignore = "order 2048: red until the fix order; run with --ignored"]
+    fn the_first_frame_after_a_jump_draws_the_same_names_on_any_host() {
+        use leviculum_map::ladder::BUDGET_US;
+        let (w, h) = (1224u32, 2197u32);
+        let street = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            16 * MILLI,
+            w,
+            h,
+        );
+        let europe = ExactView::new(project(LatLon::from_degrees(50.0, 10.0)), 5 * MILLI, w, h);
+        let at = |now: u64, view: ExactView| Ask {
+            now_ms: Some(now),
+            ..ask(view, false, 1.0, MapTheme::Light)
+        };
+        // The names the jump's first frame draws, after the street view
+        // came to rest and its names faded in, on a host whose ground and
+        // names each cost `us`.
+        let first_after_jump = |us: u32| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, street));
+                now += 1_000;
+            }
+            assert!(
+                frames.drawn_names().iter().any(|n| n.alpha > 0),
+                "the street view shows names before the jump"
+            );
+            for _ in 0..200 {
+                frames.ladder.observe(Pass::Ground, us);
+                frames.ladder.observe(Pass::Labels, us);
+            }
+            let shot = frames.frame(&at(now + 16, europe));
+            let drawn: Vec<(String, u8)> = frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha > 0)
+                .map(|n| (n.text, n.alpha))
+                .collect();
+            (shot.layers.has(Pass::Labels), drawn)
+        };
+        let quick = first_after_jump(0);
+        let slow = first_after_jump(BUDGET_US);
+        assert_eq!(
+            slow, quick,
+            "the jump's first frame (names pass run, names drawn) differs between a slow host \
+             (left) and a quick one (right)"
+        );
+    }
+
     /// A drag in a blended view keeps the DRAWN ground under the finger
     /// (audit of 1818, condition 2): the finger-less `drag` panned a
     /// blend in Mercator pixels, which the blend bends, so the ground slid
