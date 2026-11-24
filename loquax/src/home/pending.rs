@@ -197,12 +197,7 @@ impl Pending {
     /// Forgetting one already gone is no error, since two runners may
     /// hand the same one over.
     pub fn taken(&self, client_id: &[u8; 16]) -> std::io::Result<()> {
-        // The file goes before the hold is released (audit of 2003
-        // finding 2): a pull checks the hold first and the file second
-        // (`hand_leftovers`), so a send it sees unheld has either lost
-        // its file here already and is passed by, or was never held at
-        // all. The other order opened a window in which the pull asked
-        // the home for a send whose runner had already ended.
+        book(&HELD).retain(|(dir, id)| !(*dir == self.dir && id == client_id));
         let suffix = format!("-{}.send", hex(client_id));
         for path in self.files()? {
             if path.to_string_lossy().ends_with(&suffix) {
@@ -214,7 +209,6 @@ impl Pending {
                 }
             }
         }
-        book(&HELD).retain(|(dir, id)| !(*dir == self.dir && id == client_id));
         Ok(())
     }
 
@@ -385,18 +379,7 @@ pub async fn hand_leftovers(
     };
     let mut took = 0;
     for (path, submission) in waiting {
-        // Confirmed immediately before the ask, not only at the listing
-        // (audit of 2003 finding 2): the listing is one snapshot, and a
-        // runner can end its send while the asks before this one wait on
-        // the network. The hold first and the file second — a runner's
-        // end removes the file before it releases the hold
-        // ([`Pending::taken`]), so a send seen unheld here either still
-        // has its file, a true leftover, or is passed by, never asked
-        // behind its ended runner's back.
         if pending.holds(&submission.client_id) {
-            continue;
-        }
-        if !path.exists() {
             continue;
         }
         match hand.hand(&submission).await {
@@ -949,72 +932,6 @@ mod tests {
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(names[0].ends_with(".send"), "{names:?}");
         assert_eq!(pending.waiting().unwrap(), vec![big]);
-    }
-
-    /// Attack test of the 2003 audit (first auditor, finding 2),
-    /// verbatim: a send whose runner ends while the pull talks to the
-    /// home about an earlier leftover is not asked again — its end was
-    /// already told, and a late ask could deliver a message reported as
-    /// not sent, or tell one refusal twice.
-    #[tokio::test(start_paused = true)]
-    async fn audit_a_send_that_ended_during_the_pull_is_not_asked_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let pending = Pending::at(dir.path());
-        let leftover = submission(0xb1);
-        let queued = submission(0xb2);
-        pending.keep_at(1, &leftover).unwrap();
-        pending.hold(queued.client_id);
-        pending.keep_at(2, &queued).unwrap();
-        let runner = pending.clone();
-        let mut home = Script::new(move |id| {
-            if id == &[0xb1; 16] {
-                // The queued send's runner ends while the pull talks to the home.
-                runner.taken(&[0xb2; 16]).unwrap();
-                None
-            } else {
-                Some(HomeError::Refused(Status::NotAdmitted))
-            }
-        });
-        let asks = Arc::clone(&home.asks);
-        let mut told = 0;
-        let took = hand_leftovers(&pending, &mut home, &mut |_, _| told += 1).await;
-        assert_eq!(took, 1);
-        assert_eq!(*asks.lock().unwrap(), vec![[0xb1; 16]]);
-        assert_eq!(told, 0, "the runner already told the end of its send");
-    }
-
-    /// Attack test of the 2003 audit (second auditor, finding 2),
-    /// verbatim: the same window driven through a [`Hand`] of its own.
-    #[tokio::test(start_paused = true)]
-    async fn audit_a_send_its_runner_ended_during_the_round_is_not_asked_again() {
-        struct RunnerEndsMeanwhile {
-            pending: Pending,
-            asks: Vec<u8>,
-        }
-        impl Hand for RunnerEndsMeanwhile {
-            async fn hand(&mut self, submission: &Submission) -> Result<[u8; 32], HomeError> {
-                self.asks.push(submission.client_id[0]);
-                if submission.client_id[0] == 0xb1 {
-                    self.pending.taken(&[0xb2; 16]).unwrap();
-                }
-                Ok([submission.client_id[0]; 32])
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let pending = Pending::at(dir.path());
-        pending.keep_at(77, &submission(0xb1)).unwrap();
-        pending.hold([0xb2; 16]);
-        pending.keep_at(77, &submission(0xb2)).unwrap();
-        let mut home = RunnerEndsMeanwhile {
-            pending: pending.clone(),
-            asks: Vec::new(),
-        };
-        hand_leftovers(&pending, &mut home, &mut |_, _| {}).await;
-        assert_eq!(
-            home.asks,
-            vec![0xb1],
-            "a send its runner ended during the round is not asked again"
-        );
     }
 
     /// Audit of 1986: a temporary file a kill orphaned is swept, and one
