@@ -667,7 +667,7 @@ terminal and window get no tab (the second question, answered no for now).
   lnomad-core-no-std` still build both for the firmware triples. The tab
   is `Browse` (`loquax/src/ui/browse.rs:38`): whether the host has the tab
   (`enabled`, set by the phone's session from the config, on unless it
-  says off, at `loquax-android/src/session.rs:2433`), whether it is in front, and
+  says off, at `loquax-android/src/session.rs:2423`), whether it is in front, and
   lnomad's `Model`, marked `hosted`. `TabId::Browse`
   (`loquax/src/ui/scene.rs:82`) joins Chats and Map where enabled, and the
   scene carries lnomad's scene as `browse` (`loquax/src/ui/scene.rs:1066`;
@@ -683,7 +683,7 @@ terminal and window get no tab (the second question, answered no for now).
   address field as they are. An announce is kept while the tab is off.
 - **Chat and page hand over.** A NomadNet page link in a chat
   (`<hash>:/page/...`) opens the tab at that page where the host has the
-  tab (`loquax/src/ui.rs:5603`) and is copied for lnomad where not. A
+  tab (`loquax/src/ui.rs:5589`) and is copied for lnomad where not. A
   page's `lxmf@` link raises lnomad's new `Effect::Write`
   (`lnomad/src/app/model.rs:456`) when hosted
   (`lnomad/src/app/event.rs:1658`), and Loquax opens that chat for
@@ -782,7 +782,7 @@ two).** Slice 3's network seam: one node, lent, not a second one.
   key named (`lnomad/src/app/event.rs:370`, English and German).
 - **On by default since 1618.** The browser is Explore's way in: on
   unless the config's `browse_tab` says off
-  (`loquax-android/src/session.rs:2433`). It was held back, off in the
+  (`loquax-android/src/session.rs:2423`). It was held back, off in the
   APK, until the fetch had been seen on a device; the walk of 17024c3a
   found Explore listing every page and opening none.
 - **Measured.** From the tap on a node's row to the first screen that
@@ -836,9 +836,9 @@ as the phone, on by default since 1618.
   the bookmarks and pins to their files. A write and a quit stay the
   core's (`effects_of`).
 - **The keys.** While the tab is in front the core hands keys and the
-  mouse to the browser (`loquax/src/ui.rs:4013`, `loquax/src/ui.rs:4068`),
+  mouse to the browser (`loquax/src/ui.rs:4003`, `loquax/src/ui.rs:4058`),
   so lnomad's whole key table works, its `q` leaves the tab, and the
-  terminal's screen size is the page's (`loquax/src/ui.rs:4066`). `B` and
+  terminal's screen size is the page's (`loquax/src/ui.rs:4056`). `B` and
   the palette's `browse` bring the tab to the front
   (`loquax/src/keys.rs:650`, `browse::open`, `loquax/src/ui/browse.rs:453`);
   with the tab off they say how to switch it on.

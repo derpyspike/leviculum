@@ -68,47 +68,47 @@ Rows marked (1341) or (1371) were MISSING before that pass and are closed by it.
 
 | # | Feature | Android | Window | Terminal |
 |---|---------|---------|--------|----------|
-| 1 | Chats: list, open, send text | `Core.send` (`ChatActivity.java:2206`) | `Intent::Send` (`loquax/src/gui.rs:1971`) | `PaletteCommand::Send` (`loquax/src/ui.rs:4579`) |
+| 1 | Chats: list, open, send text | `Core.send` (`ChatActivity.java:2206`) | `Intent::Send` (`loquax/src/gui.rs:1971`) | `PaletteCommand::Send` (`loquax/src/ui.rs:4565`) |
 | 2 | Drafts | `Core.draft` (`ChatActivity.java:2941`) | `tell_draft` (`loquax/src/gui.rs#App::tell_draft`) | `set_draft` (`loquax/src/ui.rs:1807`) |
-| 3 | React | `Core.react` (`ChatActivity.java:2331`) | `Intent::React` (`loquax/src/gui.rs:2096`) | `PaletteCommand::React` (`loquax/src/ui.rs:6148`) (palette `react`) |
-| 4 | Reply | `Core.reply` (`ChatActivity.java:2206`) | `Intent::Reply` (`loquax/src/gui.rs:2110`) | `PaletteCommand::Reply` (`loquax/src/ui.rs:6075`) (palette `reply`) (1371) |
-| 5 | Forward | `Core.forward` (`ChatActivity.java:2464`) | `Message::ForwardPick` (`loquax/src/gui/chat.rs:2489`), `Intent::Forward` (`loquax/src/gui.rs:2054`) (1371) | `PaletteCommand::Forward` (`loquax/src/ui.rs:6077`) (palette `forward`) (1371) |
-| 6 | Send again | `Core.sendAgain` (`ChatActivity.java:3074`) | `Intent::SendAgain` (`loquax/src/gui.rs:2156`) | `PaletteCommand::SendAgain` (`loquax/src/ui.rs:6076`) (palette `send again`) (1371) |
-| 7 | Delete a message | `Core.delete` (`ChatActivity.java:2554`) | `Intent::Delete` (`loquax/src/gui.rs:2167`) | `PaletteCommand::DeleteMessage` (`loquax/src/ui.rs:6065`) |
-| 8 | Copy a message | `setPrimaryClip` (`ChatActivity.java:2491`) | `Intent::Copy` (`loquax/src/gui.rs:2146`) | `Action::Copy` (`loquax/src/ui.rs:4787`) (OSC 52) |
-| 9 | Search | `searching` (`ConversationsActivity.java:755`) | `Intent::Search` (`loquax/src/gui.rs:1961`) | `PaletteCommand::Search` (`loquax/src/ui.rs:6061`) |
-| 10 | Read receipts on/off | `Core.receipts` (`loquax-android/android/src/network/leviculum/loquax/SettingsActivity.java#SettingsActivity::receipts`) | `Intent::ReadReceipts` (`loquax/src/gui.rs:1927`) | `PaletteCommand::ReadReceipts` (`loquax/src/ui.rs:6039`) |
-| 11 | Send a picture (Gallery) | `Core.photo` (`ChatActivity.java:1662`) | `Intent::SendPhoto` (`loquax/src/gui.rs:1834`), `pick` (`loquax/src/desktop.rs:158`) (1341) | `PaletteCommand::SendPicture` (`loquax/src/ui.rs:6104`) (palette `send picture`, a typed path), `UiEffect::Attach` (`loquax/src/shell.rs:462`) (1371) |
-| 12 | Photo size, three tiers | `Core.photoSize` in `photoSize` (`loquax-android/android/src/network/leviculum/loquax/SettingsActivity.java:541`) | `photo_rows` (`loquax/src/gui/chat.rs:1377`) (settings) (1371) | `PaletteCommand::PhotoSize` (`loquax/src/ui.rs:6090`) (palette `photo size`) (1371) |
-| 13 | View a photo | `PhotoActivity` (`ChatActivity.java:2015`) | `Intent::ViewPhoto` (`loquax/src/gui.rs:2157`) (own viewer) | `view_photo` (`loquax/src/ui.rs:4828`), `UiEffect::ShowPhoto` (`loquax/src/shell.rs:492`) (system viewer) |
+| 3 | React | `Core.react` (`ChatActivity.java:2331`) | `Intent::React` (`loquax/src/gui.rs:2096`) | `PaletteCommand::React` (`loquax/src/ui.rs:6134`) (palette `react`) |
+| 4 | Reply | `Core.reply` (`ChatActivity.java:2206`) | `Intent::Reply` (`loquax/src/gui.rs:2110`) | `PaletteCommand::Reply` (`loquax/src/ui.rs:6061`) (palette `reply`) (1371) |
+| 5 | Forward | `Core.forward` (`ChatActivity.java:2464`) | `Message::ForwardPick` (`loquax/src/gui/chat.rs:2489`), `Intent::Forward` (`loquax/src/gui.rs:2054`) (1371) | `PaletteCommand::Forward` (`loquax/src/ui.rs:6063`) (palette `forward`) (1371) |
+| 6 | Send again | `Core.sendAgain` (`ChatActivity.java:3074`) | `Intent::SendAgain` (`loquax/src/gui.rs:2156`) | `PaletteCommand::SendAgain` (`loquax/src/ui.rs:6062`) (palette `send again`) (1371) |
+| 7 | Delete a message | `Core.delete` (`ChatActivity.java:2554`) | `Intent::Delete` (`loquax/src/gui.rs:2167`) | `PaletteCommand::DeleteMessage` (`loquax/src/ui.rs:6051`) |
+| 8 | Copy a message | `setPrimaryClip` (`ChatActivity.java:2491`) | `Intent::Copy` (`loquax/src/gui.rs:2146`) | `Action::Copy` (`loquax/src/ui.rs:4773`) (OSC 52) |
+| 9 | Search | `searching` (`ConversationsActivity.java:755`) | `Intent::Search` (`loquax/src/gui.rs:1961`) | `PaletteCommand::Search` (`loquax/src/ui.rs:6047`) |
+| 10 | Read receipts on/off | `Core.receipts` (`loquax-android/android/src/network/leviculum/loquax/SettingsActivity.java#SettingsActivity::receipts`) | `Intent::ReadReceipts` (`loquax/src/gui.rs:1927`) | `PaletteCommand::ReadReceipts` (`loquax/src/ui.rs:6025`) |
+| 11 | Send a picture (Gallery) | `Core.photo` (`ChatActivity.java:1662`) | `Intent::SendPhoto` (`loquax/src/gui.rs:1834`), `pick` (`loquax/src/desktop.rs:158`) (1341) | `PaletteCommand::SendPicture` (`loquax/src/ui.rs:6090`) (palette `send picture`, a typed path), `UiEffect::Attach` (`loquax/src/shell.rs:438`) (1371) |
+| 12 | Photo size, three tiers | `Core.photoSize` in `photoSize` (`loquax-android/android/src/network/leviculum/loquax/SettingsActivity.java:541`) | `photo_rows` (`loquax/src/gui/chat.rs:1377`) (settings) (1371) | `PaletteCommand::PhotoSize` (`loquax/src/ui.rs:6076`) (palette `photo size`) (1371) |
+| 13 | View a photo | `PhotoActivity` (`ChatActivity.java:2015`) | `Intent::ViewPhoto` (`loquax/src/gui.rs:2157`) (own viewer) | `view_photo` (`loquax/src/ui.rs:4814`), `UiEffect::ShowPhoto` (`loquax/src/shell.rs:468`) (system viewer) |
 | 14 | Camera | `Core.stage` (`ChatActivity.java:1215`) | n/a | n/a |
-| 15 | Send a file | `Core.file` (`ChatActivity.java:1715`) | `Intent::SendFile` (`loquax/src/gui.rs:1837`), `Finished::Send` (`loquax/src/shell.rs#Finished::Send`) (1341) | `PaletteCommand::SendFile` (`loquax/src/ui.rs:6108`) (palette `send file`, a typed path), `UiEffect::Attach` (`loquax/src/shell.rs:462`) (1371) |
-| 16 | Open and save a received file | `Core.saveFile` (`ChatActivity.java:1915`) | `Intent::OpenFile` (`loquax/src/gui.rs:2158`), `UiEffect::OpenFile` (`loquax/src/shell.rs:510`) | `open_file` (`loquax/src/ui.rs:4837`), `UiEffect::OpenFile` (`loquax/src/shell.rs:510`) |
-| 17 | Record a voice message | `input` (`RecordingBar.java:368`) | `Message::RecPress` (`loquax/src/gui/chat.rs:2657`), `UiEffect::Recording` (`loquax/src/shell.rs:597`), `mic.rs` | `record_key` (`loquax/src/ui.rs#record_key`), `UiEffect::Recording` (`loquax/src/shell.rs:597`), `mic.rs` |
-| 18 | Play a voice message | `Core.voicePcm` (`ChatActivity.java:1864`) | `Intent::PlayVoice` (`loquax/src/gui.rs:2161`), `UiEffect::PlayVoice` (`loquax/src/shell.rs:529`) | `play_voice` (`loquax/src/ui.rs:4846`), `UiEffect::PlayVoice` (`loquax/src/shell.rs:529`) |
-| 19 | Groups: new, join, members, add, remove, leave, delete, start again | `Core.group` (`GroupDialogs.java:51`) | `Intent::Group` (`loquax/src/gui.rs:1920`) (all verbs) | `PaletteCommand::NewGroup` (`loquax/src/ui.rs:6175`) to `PaletteCommand::StartAgain` (`loquax/src/ui.rs:6257`) |
-| 20 | Map with positions | `Core.friends` (`MapPane.java:456`) | `Intent::ShowMap` (`loquax/src/gui.rs:2000`) | `PaletteCommand::Map` (`loquax/src/ui.rs:6125`), `tui/map.rs` |
+| 15 | Send a file | `Core.file` (`ChatActivity.java:1715`) | `Intent::SendFile` (`loquax/src/gui.rs:1837`), `Finished::Send` (`loquax/src/shell.rs#Finished::Send`) (1341) | `PaletteCommand::SendFile` (`loquax/src/ui.rs:6094`) (palette `send file`, a typed path), `UiEffect::Attach` (`loquax/src/shell.rs:438`) (1371) |
+| 16 | Open and save a received file | `Core.saveFile` (`ChatActivity.java:1915`) | `Intent::OpenFile` (`loquax/src/gui.rs:2158`), `UiEffect::OpenFile` (`loquax/src/shell.rs:486`) | `open_file` (`loquax/src/ui.rs:4823`), `UiEffect::OpenFile` (`loquax/src/shell.rs:486`) |
+| 17 | Record a voice message | `input` (`RecordingBar.java:368`) | `Message::RecPress` (`loquax/src/gui/chat.rs:2657`), `UiEffect::Recording` (`loquax/src/shell.rs:573`), `mic.rs` | `record_key` (`loquax/src/ui.rs#record_key`), `UiEffect::Recording` (`loquax/src/shell.rs:573`), `mic.rs` |
+| 18 | Play a voice message | `Core.voicePcm` (`ChatActivity.java:1864`) | `Intent::PlayVoice` (`loquax/src/gui.rs:2161`), `UiEffect::PlayVoice` (`loquax/src/shell.rs:505`) | `play_voice` (`loquax/src/ui.rs:4832`), `UiEffect::PlayVoice` (`loquax/src/shell.rs:505`) |
+| 19 | Groups: new, join, members, add, remove, leave, delete, start again | `Core.group` (`GroupDialogs.java:51`) | `Intent::Group` (`loquax/src/gui.rs:1920`) (all verbs) | `PaletteCommand::NewGroup` (`loquax/src/ui.rs:6161`) to `PaletteCommand::StartAgain` (`loquax/src/ui.rs:6243`) |
+| 20 | Map with positions | `Core.friends` (`MapPane.java:456`) | `Intent::ShowMap` (`loquax/src/gui.rs:2000`) | `PaletteCommand::Map` (`loquax/src/ui.rs:6111`), `tui/map.rs` |
 | 21 | Buildings on the map | `draws_buildings` (`loquax/src/picture.rs:1656`) (shared) | `draws_buildings` (`loquax/src/picture.rs:1656`) | `draws_buildings` (`loquax/src/picture.rs:1656`) (sixel, kitty) |
-| 22 | Load the map area | `prefetch` (`loquax-android/android/src/network/leviculum/loquax/MapView.java#MapView::prefetch`) (autoload) | `Intent::LoadMapArea` (`loquax/src/gui.rs:2185`) | `PaletteCommand::LoadMapArea` (`loquax/src/ui.rs:6121`) |
-| 23 | Delete all downloaded maps | `Core.deleteRegions` (`loquax-android/android/src/network/leviculum/loquax/SettingsActivity.java#SettingsActivity::deleteAllRegions`) | `Intent::DeleteAllRegions` (`loquax/src/gui.rs:1948`) | `PaletteCommand::DeleteAllMaps` (`loquax/src/ui.rs:6100`) (palette `delete all maps`), `UiEffect::DeleteAllMaps` (`loquax/src/shell.rs:480`) (1371) |
+| 22 | Load the map area | `prefetch` (`loquax-android/android/src/network/leviculum/loquax/MapView.java#MapView::prefetch`) (autoload) | `Intent::LoadMapArea` (`loquax/src/gui.rs:2185`) | `PaletteCommand::LoadMapArea` (`loquax/src/ui.rs:6107`) |
+| 23 | Delete all downloaded maps | `Core.deleteRegions` (`loquax-android/android/src/network/leviculum/loquax/SettingsActivity.java#SettingsActivity::deleteAllRegions`) | `Intent::DeleteAllRegions` (`loquax/src/gui.rs:1948`) | `PaletteCommand::DeleteAllMaps` (`loquax/src/ui.rs:6086`) (palette `delete all maps`), `UiEffect::DeleteAllMaps` (`loquax/src/shell.rs:456`) (1371) |
 | 24 | Mesh positions (nodes nearby) | `nearby` (`MapPane.java:498`) | `Message::AddNearby` (`loquax/src/gui.rs#Message::AddNearby`) | `nearby` (`loquax/src/tui/map.rs:1796`) |
-| 25 | Share the position, once or timed | `Core.shareFix` (`ChatActivity.java:1106`), `ShareService` (`ShareService.java:37`) | `Intent::EnterPosition` (`loquax/src/gui.rs:1786`), `Intent::FixAtMapCentre` (`loquax/src/gui.rs:1794`), position by hand `parse` (`loquax/src/ui/by_hand.rs:27`) (1371) | `PaletteCommand::Position` (`loquax/src/ui.rs:6091`) (palette `position`), `PaletteCommand::SharePosition` (`loquax/src/ui.rs:6095`) (`share position`, `stop sharing`) (1371) |
-| 26 | Pin | `Core.pin` (`ConversationsActivity.java:730`) | row menu `row_actions` (`loquax/src/gui/chat.rs:2354`), `Intent::Pin` (`loquax/src/gui.rs:2081`) (1371) | `PaletteCommand::Pin` (`loquax/src/ui.rs:6073`) |
-| 27 | Mute | `Core.mute` (`ContactActivity.java:540`) | row menu (1371) | `PaletteCommand::Mute` (`loquax/src/ui.rs:6081`) (palette `mute`) (1371) |
-| 28 | Archive | `Core.archive` (`ConversationsActivity.java:740`) | row menu (1371) | `PaletteCommand::Archive` (`loquax/src/ui.rs:6116`) |
-| 29 | Block | `Core.block` (`ContactActivity.java:447`) | row menu (1371) | `PaletteCommand::Block` (`loquax/src/ui.rs:6152`) |
-| 30 | Verify | `Core.verify` (`ContactActivity.java:348`) | row menu (1371) | `PaletteCommand::Verify` (`loquax/src/ui.rs:6082`) (palette `verify`) (1371) |
-| 31 | Mark unread | `Core.unread` (`ConversationsActivity.java:723`) | row menu (1371) | `PaletteCommand::MarkUnread` (`loquax/src/ui.rs:6086`) (palette `mark unread`) (1371) |
-| 32 | Rename | `Core.rename` (`ContactActivity.java:610`) | row menu, its field (1371) | `PaletteCommand::Rename` (`loquax/src/ui.rs:6144`) |
-| 33 | Forget a conversation | `Core.forget` (`ContactActivity.java:489`) | row menu, asked once (1371) | `PaletteCommand::DeleteConversation` (`loquax/src/ui.rs:6069`) (palette `delete conversation`, asked once) |
-| 34 | Add a contact by code, typed or pasted | `Core.addContact` (`AddContact.java:96`) | `Message::NewGo` (`loquax/src/gui.rs#Message::NewGo`) | `PaletteCommand::AddContact` (`loquax/src/ui.rs:6169`) |
-| 35 | A contact code from a QR | `Java_network_leviculum_loquax_Native_scan` (`loquax-android/src/lib.rs:396`) (the scanner screen's decoder) | `Message::PickCode` (`loquax/src/gui.rs#Message::PickCode`), `Message::PickCode` (`loquax/src/gui/chat.rs:1479`), `image_codes` (`loquax/src/scan.rs:39`) (1341) | `PaletteCommand::CodeFromPicture` (`loquax/src/ui.rs:6112`) (palette `code in a picture`, a typed path), `UiEffect::ScanCode` (`loquax/src/shell.rs:465`) (1371) |
-| 36 | My code | `EXTRA_TEXT` (`ProfileActivity.java:285`) | `Intent::ShareCode` (`loquax/src/gui.rs:1854`), `profile_layer` (`loquax/src/gui.rs:3529`) (settings row, QR) (1371) | `PaletteCommand::MyCode` (`loquax/src/ui.rs:6274`) |
+| 25 | Share the position, once or timed | `Core.shareFix` (`ChatActivity.java:1106`), `ShareService` (`ShareService.java:37`) | `Intent::EnterPosition` (`loquax/src/gui.rs:1786`), `Intent::FixAtMapCentre` (`loquax/src/gui.rs:1794`), position by hand `parse` (`loquax/src/ui/by_hand.rs:27`) (1371) | `PaletteCommand::Position` (`loquax/src/ui.rs:6077`) (palette `position`), `PaletteCommand::SharePosition` (`loquax/src/ui.rs:6081`) (`share position`, `stop sharing`) (1371) |
+| 26 | Pin | `Core.pin` (`ConversationsActivity.java:730`) | row menu `row_actions` (`loquax/src/gui/chat.rs:2354`), `Intent::Pin` (`loquax/src/gui.rs:2081`) (1371) | `PaletteCommand::Pin` (`loquax/src/ui.rs:6059`) |
+| 27 | Mute | `Core.mute` (`ContactActivity.java:540`) | row menu (1371) | `PaletteCommand::Mute` (`loquax/src/ui.rs:6067`) (palette `mute`) (1371) |
+| 28 | Archive | `Core.archive` (`ConversationsActivity.java:740`) | row menu (1371) | `PaletteCommand::Archive` (`loquax/src/ui.rs:6102`) |
+| 29 | Block | `Core.block` (`ContactActivity.java:447`) | row menu (1371) | `PaletteCommand::Block` (`loquax/src/ui.rs:6138`) |
+| 30 | Verify | `Core.verify` (`ContactActivity.java:348`) | row menu (1371) | `PaletteCommand::Verify` (`loquax/src/ui.rs:6068`) (palette `verify`) (1371) |
+| 31 | Mark unread | `Core.unread` (`ConversationsActivity.java:723`) | row menu (1371) | `PaletteCommand::MarkUnread` (`loquax/src/ui.rs:6072`) (palette `mark unread`) (1371) |
+| 32 | Rename | `Core.rename` (`ContactActivity.java:610`) | row menu, its field (1371) | `PaletteCommand::Rename` (`loquax/src/ui.rs:6130`) |
+| 33 | Forget a conversation | `Core.forget` (`ContactActivity.java:489`) | row menu, asked once (1371) | `PaletteCommand::DeleteConversation` (`loquax/src/ui.rs:6055`) (palette `delete conversation`, asked once) |
+| 34 | Add a contact by code, typed or pasted | `Core.addContact` (`AddContact.java:96`) | `Message::NewGo` (`loquax/src/gui.rs#Message::NewGo`) | `PaletteCommand::AddContact` (`loquax/src/ui.rs:6155`) |
+| 35 | A contact code from a QR | `Java_network_leviculum_loquax_Native_scan` (`loquax-android/src/lib.rs:396`) (the scanner screen's decoder) | `Message::PickCode` (`loquax/src/gui.rs#Message::PickCode`), `Message::PickCode` (`loquax/src/gui/chat.rs:1479`), `image_codes` (`loquax/src/scan.rs:39`) (1341) | `PaletteCommand::CodeFromPicture` (`loquax/src/ui.rs:6098`) (palette `code in a picture`, a typed path), `UiEffect::ScanCode` (`loquax/src/shell.rs:441`) (1371) |
+| 36 | My code | `EXTRA_TEXT` (`ProfileActivity.java:285`) | `Intent::ShareCode` (`loquax/src/gui.rs:1854`), `profile_layer` (`loquax/src/gui.rs:3529`) (settings row, QR) (1371) | `PaletteCommand::MyCode` (`loquax/src/ui.rs:6260`) |
 | 37 | Home setup | `Core.startHere` (`WelcomeActivity.java:589`) | CLI (`Setup` (`loquax/src/main.rs:211`)) | CLI (`Setup` (`loquax/src/main.rs:211`)) |
 | 38 | Link a device | `Core.linkDevice` (`ProfileActivity.java:385`) | CLI (`Join` (`loquax/src/main.rs:241`), `Admit` (`loquax/src/main.rs:225`)) | CLI (`Join` (`loquax/src/main.rs:241`), `Admit` (`loquax/src/main.rs:225`)) |
 | 39 | Move the phone | `Core.movePhone` (`ProfileActivity.java:433`) | MISSING | MISSING |
 | 40 | Backup | `Core.backup` (`BackupActivity.java:130`) | MISSING | MISSING |
-| 41 | Help | `R.string.help` (`ConversationsActivity.java:662`) | `Intent::Help` (`loquax/src/gui.rs:1842`), `help_layer` (`loquax/src/gui.rs:3651`) (the shared overlay) (1371) | `PaletteCommand::Help` (`loquax/src/ui.rs:6007`) (palette `help`) |
+| 41 | Help | `R.string.help` (`ConversationsActivity.java:662`) | `Intent::Help` (`loquax/src/gui.rs:1842`), `help_layer` (`loquax/src/gui.rs:3651`) (the shared overlay) (1371) | `PaletteCommand::Help` (`loquax/src/ui.rs:5993`) (palette `help`) |
 | 42 | Settings, nine sections in one order (1450) | `entries` (`SettingsActivity.java:191`) | `settings_pane` (`loquax/src/gui/chat.rs:444`) (gear) | `settings_view` (`loquax/src/ui.rs#settings_view`) (`S`, palette `settings`) |
 | 43 | Browse tab | `Core.browse` (`BrowsePane.java:499`) (behind `browse_tab`) | `browse_view` (`loquax/src/gui.rs#App::browse_view`), behind `browse_tab` (1369) | `draw_screen` (`loquax/src/tui.rs:1755`), behind `browse_tab` (1369) |
 | 44 | Notifications of new messages | `notify` (`LoquaxService.java:342`) | `desktop::post` (`loquax/src/gui.rs:487`), `post` (`loquax/src/desktop.rs:118`) (1341) | `notify` (`loquax/src/tui.rs:784`), bell and `post` (`loquax/src/desktop.rs:118`) (1341) |
@@ -195,10 +195,10 @@ a channel layer on top of propagation nodes is not to be built again.
   (`attach` (`loquax/src/shell.rs#Shell::attach`)): a picture scaled at the reader's photo size, a file
   whole up to what a receiver takes. Saving a received file is the
   existing save under the home's `files/` and the system's handler
-  (`UiEffect::OpenFile` (`loquax/src/shell.rs:510`)), the same in both desktop targets.
+  (`UiEffect::OpenFile` (`loquax/src/shell.rs:486`)), the same in both desktop targets.
 - **Voice** was already on both desktop targets: recording through the
   system's recorder (`pw-record`, `parecord`, `arecord`, `mic.rs`),
-  playback as a WAV file for the system's player (`UiEffect::PlayVoice` (`loquax/src/shell.rs:529`)). No
+  playback as a WAV file for the system's player (`UiEffect::PlayVoice` (`loquax/src/shell.rs:505`)). No
   audio crate was added.
 - **QR without a camera.** The phone's decoder (rqrr) moved from
   `loquax-android` into `loquax::scan`, and `scan::image_codes` reads a
