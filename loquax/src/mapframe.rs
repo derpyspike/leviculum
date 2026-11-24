@@ -805,10 +805,22 @@ impl Frames {
             // zoom keeps riding them.
             let set_at = self.set_view.map(|v| v.zoom_milli());
             let drawn_at = self.names_view.map(|v| v.zoom_milli());
-            let other = set_at != Some(exact.zoom_milli()) || drawn_at != Some(drawn.zoom_milli());
-            if let Some(views) = self.set_view.zip(self.names_view).filter(|_| other) {
-                self.carry_over(Vec::new(), Vec::new(), views, now);
-                self.rest_key = None;
+            if set_at != Some(exact.zoom_milli()) {
+                if let Some(views) = self.set_view.zip(self.names_view) {
+                    self.carry_over(Vec::new(), Vec::new(), views, now);
+                    self.rest_key = None;
+                }
+            } else if drawn_at != Some(drawn.zoom_milli()) {
+                // A pinch's names (audit of 2050): placed for this zoom,
+                // drawn into the step's frame the frontend scaled. They
+                // stay, as a host that places anew keeps them, drawn
+                // again at this zoom: a ride moves a sprite, it does not
+                // scale it.
+                if let Some(set_view) = self.set_view {
+                    self.names = self.sprites_of(&self.set);
+                    self.names_view = Some(set_view);
+                    self.rest_key = None;
+                }
             }
         }
         self.last_view = Some(exact);
@@ -2712,7 +2724,9 @@ mod tests {
     /// Order 2050, the control of the test above: a small pan at rest is
     /// no jump. On a slow host the frame after it defers the names pass
     /// too, and the names placed for the view a few pixels away keep being
-    /// drawn, whole, where the map moved them.
+    /// drawn, whole, where the map moved them. Kept, not leaving (audit of
+    /// 2050): a name that starts to fade out is still drawn whole on its
+    /// first frame, so the test reads `DrawnName::shown` as well.
     #[test]
     fn a_small_pan_at_rest_keeps_its_names_while_the_names_pass_waits() {
         use leviculum_map::ladder::BUDGET_US;
@@ -2737,7 +2751,7 @@ mod tests {
             frames
                 .drawn_names()
                 .into_iter()
-                .filter(|n| n.alpha == 255)
+                .filter(|n| n.alpha == 255 && n.shown)
                 .map(|n| n.text)
                 .collect()
         };
@@ -2754,10 +2768,180 @@ mod tests {
             !shot.layers.has(Pass::Labels),
             "the control needs a frame whose names pass waits"
         );
+        let leaving: Vec<String> = frames
+            .drawn_names()
+            .into_iter()
+            .filter(|n| n.alpha > 0 && !n.shown)
+            .map(|n| n.text)
+            .collect();
+        assert!(
+            leaving.is_empty(),
+            "a pan at rest sends no name away: {leaving:?}"
+        );
         let after = whole(&frames);
         assert!(
             !after.is_empty() && after.iter().all(|t| before.contains(t)),
             "the pan's frame draws the names it had, whole: before {before:?}, after {after:?}"
+        );
+    }
+
+    /// Audit of 2050, the second clause at rest: a pinch with a frontend
+    /// that scales the frame (`scaled_while_moving`) draws the step's frame
+    /// and places its names there (`place_zooming`), so they were drawn at
+    /// another zoom than the frame at rest draws, though placed for the
+    /// zoom the view comes to rest at. On a host whose ground and names
+    /// each cost `BUDGET_US` the first frame at rest defers the names pass,
+    /// the second runs it. Both frames must show what a quick host shows,
+    /// which places at once: the pinch's names, whole, on the first frame
+    /// at rest, and on the second the names placed at rest, those the pinch
+    /// had kept whole. No name blinks out at the end of a pinch.
+    #[test]
+    fn a_pinch_that_comes_to_rest_draws_the_same_names_on_any_host() {
+        use leviculum_map::ladder::BUDGET_US;
+        let (w, h) = (1224u32, 2197u32);
+        let start = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            15 * MILLI,
+            w,
+            h,
+        );
+        let pinched = |z: u32| {
+            let mut v = start;
+            v.zoom_about(z, f64::from(w) / 2.0, f64::from(h) / 2.0);
+            v
+        };
+        let at = |now: u64, view: ExactView, moving: bool| Ask {
+            now_ms: Some(now),
+            scaled_while_moving: true,
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        // Text, alpha and the size of each box: a name drawn at the
+        // step's scale on the frame at rest is the wrong size.
+        type Seen = (String, u8, Vec<(i32, i32)>);
+        let drawn = |frames: &Frames| -> Vec<Seen> {
+            let mut drawn: Vec<Seen> = frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha > 0)
+                .map(|n| {
+                    let sizes = n.boxes.iter().map(|b| (b.x1 - b.x0, b.y1 - b.y0)).collect();
+                    (n.text, n.alpha, sizes)
+                })
+                .collect();
+            drawn.sort();
+            drawn
+        };
+        // The two frames at rest after the pinch, on a host whose ground
+        // and names each cost `us`.
+        let at_rest = |us: u32| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, start, false));
+                now += 1_000;
+            }
+            for z in [15_100, 15_200, 15_300, 15_400] {
+                frames.frame(&at(now, pinched(z), true));
+                now += 16;
+            }
+            // The pinch holds still until its names faded in.
+            for _ in 0..40 {
+                let shot = frames.frame(&at(now, pinched(15_400), true));
+                assert_eq!(shot.shows.zoom_milli(), 15_000, "the pinch draws the step");
+                now += 1_000;
+            }
+            let pinch = drawn(&frames);
+            assert!(!pinch.is_empty(), "the pinch draws names");
+            for _ in 0..200 {
+                frames.ladder.observe(Pass::Ground, us);
+                frames.ladder.observe(Pass::Labels, us);
+            }
+            let first = frames.frame(&at(now + 16, pinched(15_400), false));
+            assert_eq!(first.shows.zoom_milli(), 15_400, "at rest, the exact zoom");
+            let first_names = drawn(&frames);
+            let second = frames.frame(&at(now + 32, pinched(15_400), false));
+            assert!(second.layers.has(Pass::Labels), "the second frame places");
+            (
+                pinch,
+                first.layers.has(Pass::Labels),
+                first_names,
+                drawn(&frames),
+            )
+        };
+        let (pinch, placed, quick_first, quick_second) = at_rest(0);
+        assert!(placed, "a quick host places on the first frame at rest");
+        let (_, waited, slow_first, slow_second) = at_rest(BUDGET_US);
+        assert!(
+            !waited,
+            "a slow host's first frame at rest defers its names"
+        );
+        let texts = |names: &[Seen]| -> Vec<(String, u8)> {
+            names.iter().map(|(t, a, _)| (t.clone(), *a)).collect()
+        };
+        let pinch_texts = texts(&pinch);
+        assert!(
+            texts(&quick_first).iter().all(|n| pinch_texts.contains(n)),
+            "the quick host's first frame at rest: the pinch's names, whole: \
+             {quick_first:?} of {pinch:?}"
+        );
+        assert_eq!(
+            slow_first, quick_first,
+            "first frame at rest: slow (left), quick (right)"
+        );
+        assert_eq!(
+            slow_second, quick_second,
+            "second frame at rest: slow (left), quick (right)"
+        );
+    }
+
+    /// Audit of 2050: a jump between two flat views, the street at z16 to
+    /// the town at z12, draws the same names on its first frame on any
+    /// host, as the jump onto the curved z5 does above.
+    #[test]
+    fn a_flat_jump_draws_the_same_names_on_any_host() {
+        use leviculum_map::ladder::BUDGET_US;
+        let (w, h) = (1224u32, 2197u32);
+        let centre = project(LatLon::from_degrees(43.7731, 11.2560));
+        let street = ExactView::new(centre, 16 * MILLI, w, h);
+        let town = ExactView::new(centre, 12 * MILLI, w, h);
+        let at = |now: u64, view: ExactView| Ask {
+            now_ms: Some(now),
+            ..ask(view, false, 1.0, MapTheme::Light)
+        };
+        let first_after_jump = |us: u32| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, street));
+                now += 1_000;
+            }
+            assert!(
+                frames.drawn_names().iter().any(|n| n.alpha > 0),
+                "the street view shows names before the jump"
+            );
+            assert!(
+                frames.tiles.world_blend(&town).is_none(),
+                "the jump's target is flat"
+            );
+            for _ in 0..200 {
+                frames.ladder.observe(Pass::Ground, us);
+                frames.ladder.observe(Pass::Labels, us);
+            }
+            frames.frame(&at(now + 16, town));
+            let mut drawn: Vec<(String, u8)> = frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha > 0)
+                .map(|n| (n.text, n.alpha))
+                .collect();
+            drawn.sort();
+            drawn
+        };
+        let quick = first_after_jump(0);
+        let slow = first_after_jump(BUDGET_US);
+        assert_eq!(
+            slow, quick,
+            "a flat jump's first frame: slow (left), quick (right)"
         );
     }
 
