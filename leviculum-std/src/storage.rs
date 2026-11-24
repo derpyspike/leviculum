@@ -60,12 +60,6 @@ pub struct Storage {
     // Persistent store for write-through ratchets. The flush-on-interval
     // stores are stateless path wrappers, built on demand from base_path.
     ratchet_store: FileRatchetStore,
-    // How old each ratchet loaded from disk already was when this process
-    // opened the store. The monotonic clock cannot name a time before its
-    // start, so without this every restart gave every ratchet on disk a
-    // fresh 30 days. An entry leaves with its ratchet or when it is heard
-    // anew, so the known-ratchet cap bounds this map too.
-    ratchet_age_at_open_ms: BTreeMap<[u8; TRUNCATED_HASHBYTES], u64>,
     // Known dest entries for merge logic. Shared with an in-flight flush,
     // which folds and writes a copy off the node lock (leviculum#563).
     // Spelled out rather than `KnownDestTable`: the census test finds
@@ -192,27 +186,10 @@ impl Storage {
 
         // Load ratchets via store
         let mut ratchet_store = FileRatchetStore::new(&base_path);
-        let mut ratchet_age_at_open_ms = BTreeMap::new();
-        if let Ok(mut ratchets) = ratchet_store.load_known_ratchets() {
-            // Oldest first, so the bounded map lets go of the oldest and the
-            // newest survive whatever order the directory listed them in. An
-            // unreadable time counts as the oldest.
-            let age_key = |secs: f64| if secs.is_finite() { secs } else { 0.0 };
-            ratchets.sort_by(|a, b| {
-                age_key(a.1.received_at_secs).total_cmp(&age_key(b.1.received_at_secs))
-            });
+        if let Ok(ratchets) = ratchet_store.load_known_ratchets() {
             for (dest_hash, entry) in ratchets {
                 let mono_ms = wallclock_secs_to_mono_ms(entry.received_at_secs, mono_offset_ms);
-                let age_ms = age_at_open_ms(entry.received_at_secs, mono_offset_ms);
-                if age_ms > 0 {
-                    ratchet_age_at_open_ms.insert(dest_hash, age_ms);
-                }
-                if let Some(displaced) =
-                    inner.remember_known_ratchet_displacing(dest_hash, entry.ratchet, mono_ms)
-                {
-                    ratchet_age_at_open_ms.remove(&displaced);
-                    ratchet_store.delete_known_ratchet(&displaced);
-                }
+                inner.remember_known_ratchet(dest_hash, entry.ratchet, mono_ms);
             }
         }
         if let Ok(keys) = ratchet_store.load_dest_ratchet_keys() {
@@ -231,7 +208,6 @@ impl Storage {
             base_path,
             inner,
             ratchet_store,
-            ratchet_age_at_open_ms,
             known_dest_entries: Arc::new(known_dest_entries),
             known_dest_cap,
             packet_cache,
@@ -357,12 +333,6 @@ fn mono_to_wallclock_secs(mono_ms: u64, mono_offset_ms: u64) -> f64 {
 fn wallclock_secs_to_mono_ms(secs: f64, mono_offset_ms: u64) -> u64 {
     let wallclock_ms = (secs * 1000.0) as u64;
     wallclock_ms.saturating_sub(mono_offset_ms)
-}
-
-/// How long before the store opened a time read from disk lies; 0 for one
-/// after it. An unreadable time reads as the epoch, so it expires at once.
-fn age_at_open_ms(secs: f64, mono_offset_ms: u64) -> u64 {
-    mono_offset_ms.saturating_sub((secs * 1000.0) as u64)
 }
 
 /// Atomic write: write to .tmp then rename into place.
@@ -1454,17 +1424,6 @@ impl leviculum_core::traits::Storage for Storage {
             self.remembered_at.len(),
             2 * self.known_dest_cap.max(1),
         ));
-        // A subset of the known ratchets, so held to their ceiling.
-        let ratchet_cap = counts
-            .iter()
-            .find(|row| row.name == "known_ratchets")
-            .and_then(|row| row.capacity)
-            .unwrap_or(0);
-        counts.push(CollectionCount::bounded(
-            "ratchet_age_at_open_ms",
-            self.ratchet_age_at_open_ms.len(),
-            ratchet_cap,
-        ));
         counts
     }
 
@@ -1536,17 +1495,6 @@ impl leviculum_core::traits::Storage for Storage {
             n, raw, est
         );
 
-        // ratchet_age_at_open_ms: BTreeMap<[u8; 16], u64>, 1.5x.
-        let n = self.ratchet_age_at_open_ms.len();
-        let raw = (n * (TRUNCATED_HASHBYTES + std::mem::size_of::<u64>())) as u64;
-        let est = raw * 3 / 2;
-        total += est;
-        let _ = writeln!(
-            s,
-            "ratchet_age_at_open_ms: {} entries, raw {} bytes, estimated {} bytes (BTreeMap 1.5x)",
-            n, raw, est
-        );
-
         // Delegate remaining collections to inner MemoryStorage
         let (s2, total2) = self.inner.diagnostic_dump_non_packet_cache();
         s.push_str(&s2);
@@ -1568,15 +1516,8 @@ impl leviculum_core::traits::Storage for Storage {
         ratchet: [u8; leviculum_core::constants::RATCHET_SIZE],
         received_at_ms: u64,
     ) {
-        // Heard now, so whatever age the file had no longer applies.
-        self.ratchet_age_at_open_ms.remove(&dest_hash);
-        if let Some(displaced) =
-            self.inner
-                .remember_known_ratchet_displacing(dest_hash, ratchet, received_at_ms)
-        {
-            self.ratchet_age_at_open_ms.remove(&displaced);
-            self.ratchet_store.delete_known_ratchet(&displaced);
-        }
+        self.inner
+            .remember_known_ratchet(dest_hash, ratchet, received_at_ms);
 
         // Write-through to disk via ratchet store
         let received_secs = mono_to_wallclock_secs(received_at_ms, self.mono_offset_ms);
@@ -1589,28 +1530,22 @@ impl leviculum_core::traits::Storage for Storage {
         }
     }
     fn expire_known_ratchets(&mut self, now_ms: u64, expiry_ms: u64) -> usize {
-        // A ratchet's age counts what it had already lived before this
-        // process opened the store.
+        // Collect hashes that will be expired (before memory expiry removes them)
         let expired_hashes: Vec<[u8; TRUNCATED_HASHBYTES]> = self
             .inner
             .known_ratchet_iter()
-            .filter(|(hash, (_, received_at))| {
-                let before_open = self.ratchet_age_at_open_ms.get(*hash).copied().unwrap_or(0);
-                now_ms
-                    .saturating_sub(*received_at)
-                    .saturating_add(before_open)
-                    >= expiry_ms
-            })
+            .filter(|(_, (_, received_at))| now_ms.saturating_sub(*received_at) >= expiry_ms)
             .map(|(hash, _)| *hash)
             .collect();
 
+        let count = self.inner.expire_known_ratchets(now_ms, expiry_ms);
+
+        // Delete corresponding files from disk
         for hash in &expired_hashes {
-            self.inner.forget_known_ratchet(hash);
-            self.ratchet_age_at_open_ms.remove(hash);
             self.ratchet_store.delete_known_ratchet(hash);
         }
 
-        expired_hashes.len()
+        count
     }
 
     // Local Client Destinations
@@ -2832,110 +2767,6 @@ mod tests {
         for n in 4..6u8 {
             assert!(CoreStorage::has_packet_hash(&storage, &[n; 32]), "{n} lost");
         }
-    }
-
-    fn wall_now_secs() -> f64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64()
-    }
-
-    fn ratchet_caps(destination_cap: usize) -> TableCaps {
-        TableCaps {
-            destination_cap,
-            ..TableCaps::desktop()
-        }
-    }
-
-    fn save_ratchet_file(dir: &Path, hash: [u8; TRUNCATED_HASHBYTES], received_at_secs: f64) {
-        FileRatchetStore::new(dir)
-            .save_known_ratchet(
-                &hash,
-                &leviculum_core::ratchet_store::KnownRatchetEntry {
-                    ratchet: [0x5A; 32],
-                    received_at_secs,
-                },
-            )
-            .unwrap();
-    }
-
-    /// Order 2005 item 5a: a ratchet displaced by size takes its file along.
-    #[test]
-    fn a_ratchet_displaced_by_size_loses_its_file() {
-        let td = tempfile::tempdir().unwrap();
-        let mut storage = Storage::new_with_caps(td.path(), ratchet_caps(2)).unwrap();
-        for n in 1..=3u8 {
-            CoreStorage::remember_known_ratchet(
-                &mut storage,
-                [n; TRUNCATED_HASHBYTES],
-                [n; 32],
-                u64::from(n) * 1_000,
-            );
-        }
-        let file = |n: u8| {
-            td.path()
-                .join(RATCHETS_DIR)
-                .join(hex_encode(&[n; TRUNCATED_HASHBYTES]))
-        };
-        assert_eq!(
-            CoreStorage::get_known_ratchet(&storage, &[1; TRUNCATED_HASHBYTES]),
-            None
-        );
-        assert!(!file(1).exists(), "the displaced ratchet kept its file");
-        assert!(file(2).exists() && file(3).exists());
-    }
-
-    /// Order 2005 item 5b: a directory larger than the cap reloads its
-    /// newest entries, and the rest leave the disk with them.
-    #[test]
-    fn a_ratchet_directory_over_the_cap_reloads_its_newest() {
-        let td = tempfile::tempdir().unwrap();
-        let now = wall_now_secs();
-        let hash = |n: u8| [n.wrapping_mul(37); TRUNCATED_HASHBYTES];
-        for n in 0..64u8 {
-            save_ratchet_file(td.path(), hash(n), now - f64::from(64 - n) * 3_600.0);
-        }
-        let storage = Storage::new_with_caps(td.path(), ratchet_caps(8)).unwrap();
-        for n in 56..64u8 {
-            assert!(
-                CoreStorage::get_known_ratchet(&storage, &hash(n)).is_some(),
-                "newest entry {n} lost"
-            );
-        }
-        let files = std::fs::read_dir(td.path().join(RATCHETS_DIR))
-            .unwrap()
-            .count();
-        assert_eq!(files, 8, "the entries that did not fit keep no file");
-    }
-
-    /// Order 2005 item 5c: a ratchet's age survives a restart, so one 29
-    /// days old expires a day or two later and not 30 days after the start.
-    #[test]
-    fn a_ratchets_age_survives_a_restart() {
-        const DAY_MS: u64 = 86_400_000;
-        const EXPIRY_MS: u64 = 30 * DAY_MS;
-        let td = tempfile::tempdir().unwrap();
-        let now = wall_now_secs();
-        let old = [0x41; TRUNCATED_HASHBYTES];
-        let young = [0x42; TRUNCATED_HASHBYTES];
-        save_ratchet_file(td.path(), old, now - 29.0 * 86_400.0);
-        save_ratchet_file(td.path(), young, now - 86_400.0);
-
-        let mut storage = Storage::new(td.path()).unwrap();
-        assert_eq!(
-            CoreStorage::expire_known_ratchets(&mut storage, DAY_MS / 2, EXPIRY_MS),
-            0,
-            "29.5 days old is not expired yet"
-        );
-        assert_eq!(
-            CoreStorage::expire_known_ratchets(&mut storage, 2 * DAY_MS, EXPIRY_MS),
-            1,
-            "31 days old is expired"
-        );
-        assert_eq!(CoreStorage::get_known_ratchet(&storage, &old), None);
-        assert!(CoreStorage::get_known_ratchet(&storage, &young).is_some());
-        assert!(!td.path().join(RATCHETS_DIR).join(hex_encode(&old)).exists());
     }
 
     #[test]
