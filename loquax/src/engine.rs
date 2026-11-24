@@ -4969,7 +4969,9 @@ mod tests {
             sources: vec![source],
         });
         let _ = engine.on_tick(&mut core, start + 1);
-        assert!(drain(&mut engine).contains(&OutboxEvent::KeptReadable { source }));
+        assert!(drain(&mut engine)
+            .iter()
+            .any(|event| *event == OutboxEvent::KeptReadable { source }));
         engine.submit(Command::Verify {
             message_id: [0x59; 32],
             source,
@@ -4994,7 +4996,9 @@ mod tests {
             .iter()
             .any(|event| matches!(event, OutboxEvent::Verified { message_id, .. } if *message_id == [0x59; 32])));
         assert!(
-            events.contains(&OutboxEvent::KeptReadable { source }),
+            events
+                .iter()
+                .any(|event| *event == OutboxEvent::KeptReadable { source }),
             "the next page is asked for: {events:?}"
         );
     }
