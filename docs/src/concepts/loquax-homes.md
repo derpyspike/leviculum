@@ -111,7 +111,7 @@ its `hardware/` corpus. Every red cell is a registered known red against
 Measured on 2026-11-02: nothing lost and every message proven, but no
 home holds what reached another. In the own-ratchets arm each mailbox
 restart is followed within 50 ms by one `LXMF_RX_UNDECRYPTABLE` at the
-home that just announced (the event, `loquax/src/engine.rs:1641`): the
+home that just announced (the event, `loquax/src/engine.rs:1595`): the
 sender sealed to the other home's ratchet before the new announce reached
 it. The stock router's retry heals a single packet; a propagated message
 has no such retry, which is where the loss lives.

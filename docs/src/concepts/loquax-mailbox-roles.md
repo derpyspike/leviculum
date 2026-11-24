@@ -31,7 +31,7 @@ What enforces it today:
   takes `enable_transport(false)` before the shared instance, the TCP leaf
   and the own-node mode are chosen.
 - The Mailbox is a propagation client and nothing more:
-  `enable_propagation_client` (`loquax/src/engine.rs:2015`). Loquax does not
+  `enable_propagation_client` (`loquax/src/engine.rs:1899`). Loquax does not
   link the propagation node's crate, `leviculum-lxmf-node`, except as a
   dev-dependency for its tests (`loquax/Cargo.toml`, under
   `[dev-dependencies]`); the propagation node on a home host is `lnpnd`,
