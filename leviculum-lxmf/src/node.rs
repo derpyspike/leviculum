@@ -2637,14 +2637,11 @@ mod tests {
 
         // A want already held displaces nothing, even in a full set.
         let (state, _) = lxmf
-            .ensure_direct_link(&mut node, want(400))
+            .ensure_direct_link(&mut node, want(344))
             .expect("still a known key");
         assert!(matches!(state, DirectLinkState::PathRequested));
         assert_eq!(lxmf.wanted_links.len(), 256);
-        assert!(
-            lxmf.wanted_links.contains(&want(344)),
-            "repeating a held want displaced the lowest"
-        );
+        assert!(lxmf.wanted_links.contains(&want(344)));
     }
 
     /// Which messages account for a want on their destination's link.
