@@ -3697,7 +3697,6 @@ dependencies = [
  "hex",
  "hmac",
  "if-addrs",
- "indexmap",
  "leviculum-alloc",
  "leviculum-announce-policy",
  "leviculum-ble-tx",
