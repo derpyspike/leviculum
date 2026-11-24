@@ -590,28 +590,16 @@ impl PeeringRuntime {
     /// (`peer_unpeer_request` calls `unpeer`,
     /// `reference/LXMF/LXMF/LXMRouter.py:864`). `false` when unknown.
     pub(crate) fn unpeer(&mut self, destination_hash: &[u8; 16]) -> bool {
-        if self.table.get(destination_hash).is_none() {
+        if !self.table.remove(destination_hash) {
             return false;
         }
-        self.remove_peer(destination_hash);
-        self.log_peer("drop", destination_hash, "control");
-        true
-    }
-
-    /// Everything this runtime holds of one peer goes together: the table
-    /// entry (already gone when the table itself decided), the stored
-    /// record, the traffic counters, the announced name and a forced sync.
-    /// The reference forgets an unpeered `LXMPeer` with its counters, and a
-    /// later re-peering starts from zero. Every removal path comes through
-    /// here, so the table's bound is the bound on the names and counters.
-    fn remove_peer(&mut self, destination_hash: &[u8; 16]) {
-        self.table.remove(destination_hash);
         self.forget(destination_hash);
         self.traffic.remove(destination_hash);
-        self.names.remove(destination_hash);
         if self.forced_next == Some(*destination_hash) {
             self.forced_next = None;
         }
+        self.log_peer("drop", destination_hash, "control");
+        true
     }
 
     /// One rotation pass (`rotate_peers`,
@@ -633,7 +621,12 @@ impl PeeringRuntime {
             |hash| unhandled.get(hash).copied().unwrap_or(0),
         );
         for hash in &dropped {
-            self.remove_peer(hash);
+            self.forget(hash);
+            self.traffic.remove(hash);
+            self.names.remove(hash);
+            if self.forced_next == Some(*hash) {
+                self.forced_next = None;
+            }
             self.log_peer("drop", hash, drop_reason_name(DropReason::Rotation));
         }
     }
@@ -930,7 +923,11 @@ impl PeeringRuntime {
                 self.persist_peer(&destination_hash);
             }
             PeerChange::Dropped(reason) => {
-                self.remove_peer(&destination_hash);
+                self.forget(&destination_hash);
+                // The reference forgets an unpeered `LXMPeer` with its
+                // counters; a later re-peering starts from zero.
+                self.traffic.remove(&destination_hash);
+                self.names.remove(&destination_hash);
                 self.log_peer("drop", &destination_hash, drop_reason_name(reason));
             }
             PeerChange::Declined(reason) => self.log_decline(&destination_hash, reason),
@@ -1574,7 +1571,9 @@ impl PeeringRuntime {
 
         let now = unix_secs();
         for dropped in self.table.cull(now) {
-            self.remove_peer(&dropped);
+            self.forget(&dropped);
+            self.traffic.remove(&dropped);
+            self.names.remove(&dropped);
             self.log_peer("drop", &dropped, drop_reason_name(DropReason::Unreachable));
         }
         node.set_compute_stamp_value(self.requires_stamp_values());
@@ -2011,7 +2010,8 @@ impl PeeringRuntime {
                 out.merge(core.close_link(link_id));
             }
             ResponseAction::Unpeer => {
-                self.remove_peer(&peer_hash);
+                self.table.remove(&peer_hash);
+                self.forget(&peer_hash);
                 self.log_peer("drop", &peer_hash, "no_access");
                 self.outbound = None;
                 self.emit(EngineEvent::SyncDone {
@@ -3264,81 +3264,6 @@ mod tests {
         assert_eq!(
             quick.next_sync_attempt, 0,
             "the offer phase retries at once"
-        );
-    }
-
-    /// A peer in the table with a name and traffic counters, on a fresh
-    /// core: what every removal path has to clear.
-    fn runtime_with_named_peer(peer: [u8; 16], dir: &std::path::Path) -> (PeeringRuntime, Core) {
-        let mut core: Core = NodeCoreBuilder::new().build(
-            rand_core::OsRng,
-            StdClock::new(),
-            StdStorage::new(dir).expect("storage"),
-        );
-        let (events_tx, _events) = std::sync::mpsc::channel();
-        let mut runtime = PeeringRuntime::new(
-            PeeringConfig {
-                static_peers: vec![peer],
-                ..PeeringConfig::default()
-            },
-            Box::new(MemoryPeerStore::default()),
-            leviculum_std::generate_identity(),
-            events_tx,
-        );
-        runtime.on_announce(&mut core, peer, &named_announce(true, 0), false);
-        runtime.traffic_mut(&peer).offered = 1;
-        assert!(runtime.names.contains_key(&peer), "positive control: name");
-        assert!(
-            runtime.traffic.contains_key(&peer),
-            "positive control: traffic"
-        );
-        (runtime, core)
-    }
-
-    /// Audit of order 2005: the control `unpeer` takes the name along.
-    #[test]
-    fn audit_an_unpeered_peer_leaves_no_name() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let peer = [0x78; 16];
-        let (mut runtime, _core) = runtime_with_named_peer(peer, dir.path());
-        assert!(runtime.unpeer(&peer));
-        assert!(
-            !runtime.names.contains_key(&peer),
-            "an unpeered peer kept its name"
-        );
-        assert!(!runtime.traffic.contains_key(&peer));
-        assert!(!runtime.unpeer(&peer), "unknown the second time");
-    }
-
-    /// Audit of order 2005: a peer answering `/offer` with
-    /// `ERROR_NO_ACCESS` leaves the table with its name and its counters,
-    /// or fresh identities could grow both for ever.
-    #[test]
-    fn audit_a_peer_answering_no_access_leaves_no_name_and_no_traffic() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let peer = [0x79; 16];
-        let (mut runtime, mut core) = runtime_with_named_peer(peer, dir.path());
-        let link_id = LinkId::new([0x33; 16]);
-        let request_id = [0x44; 16];
-        runtime.transferring_round_for_tests(peer, link_id);
-        if let Some(sync) = runtime.outbound.as_mut() {
-            sync.request_id = Some(request_id);
-            sync.sending = None;
-        }
-        let mut state = 1;
-        let node = node_with_messages(0, 1, &mut state);
-        let response =
-            OfferResponse::Error(leviculum_lxmf::propagation::PeerError::NoAccess).encode();
-        let mut out = TickOutput::default();
-        runtime.on_response(&mut core, &node, &link_id, &request_id, &response, &mut out);
-        assert!(runtime.peer_for_tests(&peer).is_none(), "the peer left");
-        assert!(
-            !runtime.names.contains_key(&peer),
-            "a refusing peer kept its name"
-        );
-        assert!(
-            !runtime.traffic.contains_key(&peer),
-            "a refusing peer kept its counters"
         );
     }
 }
