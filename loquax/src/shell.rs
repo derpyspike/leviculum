@@ -1797,16 +1797,6 @@ pub(crate) async fn start(
     // the `SEND` step of every leg, the `PATH` answers and the `RPC` calls,
     // so a send that waits can be read back afterwards (leviculum 1002).
     // `RUST_LOG` replaces the filter whole.
-    // The window keeps the last log lines and the MAPLOAD lines in
-    // memory for the flight recorder (1990), through a tee on the same
-    // file subscriber; the terminal has no recorder yet.
-    #[cfg(feature = "gui")]
-    leviculum_std::event_log::install_global_subscriber_to_file_teed(
-        LOG_FILTER,
-        &home.join(options.log_file),
-        crate::gui::flight::log_bytes,
-    );
-    #[cfg(not(feature = "gui"))]
     leviculum_std::event_log::install_global_subscriber_to_file(
         LOG_FILTER,
         &home.join(options.log_file),

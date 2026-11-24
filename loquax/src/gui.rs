@@ -45,9 +45,6 @@ mod counts;
 #[cfg(test)]
 #[path = "../tests/support/first_tile.rs"]
 mod first_tile;
-/// Stage 0b (1990): the flight recorder — the map pane's last minute as
-/// a way, dumped on a trigger, replayed with `just ux-walk --play`.
-pub(crate) mod flight;
 #[cfg(test)]
 mod idle;
 /// The load walk (1811): sessions that load the map as a user does, and
@@ -395,12 +392,7 @@ pub async fn run(options: ShellOptions) -> ExitCode {
     let driver = tokio::spawn(drive(shell, leave_rx, seen_tx, asks_rx));
     // iced runs its own loop on this thread until the window closes; the
     // runtime's other threads drive the shell meanwhile.
-    // The flight recorder's dumps go beside the identity (1990).
-    let flight_dir = loquax::identity::home_dir()
-        .ok()
-        .map(|home| home.join("flight"));
-    let shown =
-        tokio::task::block_in_place(|| window(Some((frames, seen_rx, asks_tx, flight_dir)), false));
+    let shown = tokio::task::block_in_place(|| window(Some((frames, seen_rx, asks_tx)), false));
     let _ = leave_tx.send(());
     let shell = match driver.await {
         Ok(shell) => shell,
@@ -600,14 +592,7 @@ pub fn measure_frames() {
 /// Open the window and run it until it is closed, or, as the packaging
 /// probe, until its first frame is drawn. Without the shell's half the
 /// window is the empty one [`App::boot`] makes.
-type Taken = (
-    Frames,
-    UnboundedReceiver<Seen>,
-    Asks,
-    Option<std::path::PathBuf>,
-);
-
-fn window(taken: Option<Taken>, probe: bool) -> iced::Result {
+fn window(taken: Option<(Frames, UnboundedReceiver<Seen>, Asks)>, probe: bool) -> iced::Result {
     // iced asks its boot function for the first state; it is asked once,
     // and what it needs is handed over through this slot.
     let slot = Mutex::new(taken);
@@ -776,8 +761,6 @@ pub enum Message {
     ComposePointer(iced::Point),
     /// What the PRIMARY selection held, for the compose field.
     PrimaryText(Option<String>),
-    /// The flight recorder wrote a dump (1990): where, or why not.
-    FlightSaved(Result<String, String>),
 }
 
 impl Message {
@@ -916,16 +899,6 @@ enum Job {
 /// window's font and left for its canvas.
 pub fn draw(frames: &Mutex<Frames>, order: Order) -> Arc<Shown> {
     let start = Instant::now();
-    // The whole-loop control's stall (1990): a sleep in the draw under a
-    // test switch (`LOQUAX_DRAW_STALL_MS`, or set per thread), so a
-    // stall that tripped a dump replays as the same stall.
-    #[cfg(test)]
-    {
-        let ms = flight::draw_stall_ms();
-        if ms > 0 {
-            std::thread::sleep(Duration::from_millis(ms));
-        }
-    }
     let mut frames = frames.lock().unwrap_or_else(PoisonError::into_inner);
     frames.set_motion(order.motion);
     frames.set_awaiting(!order.loads.areas.is_empty());
@@ -1222,11 +1195,6 @@ struct App {
     /// The packaging probe's frames so far ([`probe`]); `None` in a window
     /// a person uses.
     probe: Option<u32>,
-    /// The flight recorder's ring while the map pane is shown (1990),
-    /// and where its dumps go (`<state dir>/flight`; `None` leaves the
-    /// ring running and the dumps off, as in the packaging probe).
-    flight: Option<flight::Flight>,
-    flight_dir: Option<std::path::PathBuf>,
     /// The reader left the Browse tab (1369) and the model has not said
     /// so yet: a [`Seen`] from before still holds the browser.
     browse_left: bool,
@@ -1238,18 +1206,12 @@ struct App {
 }
 
 impl App {
-    fn boot(taken: Option<Taken>) -> (Self, Task<Message>) {
-        let (frames, seen, asks, flight_dir) = match taken {
-            Some((frames, seen, asks, dir)) => (frames, Some(seen), Some(asks), dir),
-            None => (
-                Frames::new(loquax::picture::Maps::default()),
-                None,
-                None,
-                None,
-            ),
+    fn boot(taken: Option<(Frames, UnboundedReceiver<Seen>, Asks)>) -> (Self, Task<Message>) {
+        let (frames, seen, asks) = match taken {
+            Some((frames, seen, asks)) => (frames, Some(seen), Some(asks)),
+            None => (Frames::new(loquax::picture::Maps::default()), None, None),
         };
         let mut app = Self::new(frames, asks);
-        app.flight_dir = flight_dir;
         app.lang = locale();
         let scale = window::oldest()
             .and_then(window::scale_factor)
@@ -1358,8 +1320,6 @@ impl App {
             rec_origin: None,
             rec_over_lock: false,
             probe: None,
-            flight: None,
-            flight_dir: None,
             browse_left: false,
             rooms_left: false,
             explore_left: false,
@@ -1394,142 +1354,6 @@ impl App {
             .map_flag
             .or(Some(leviculum_ui::theme::ThemeFlag::Auto));
         self.seen.style.in_theme(map_theme(flag, Some(screen)))
-    }
-
-    /// The way header a ring started now would carry (1990).
-    fn flight_head(&self) -> flight::Head {
-        flight::Head {
-            size: self.view.size(),
-            scale: self.scale,
-            dark: self.dark(),
-            autoload: self.seen.autoload,
-            centre: self.view.centre,
-            zoom_milli: self.view.zoom_milli(),
-        }
-    }
-
-    /// The ring runs while the map pane is shown (1990): started when
-    /// the pane stands, dropped when the screen leaves it, and started
-    /// over when something the way format cannot say changed — the
-    /// scale, the theme or the autoload switch. A resize is a record,
-    /// not a restart.
-    fn flight_sync(&mut self) {
-        if self.screen != Screen::Map || self.pixels().is_none() {
-            self.flight = None;
-            return;
-        }
-        let head = self.flight_head();
-        let now = self.now_ms();
-        match &mut self.flight {
-            None => self.flight = Some(flight::Flight::start(head, now)),
-            Some(f) => {
-                let h = *f.head();
-                if h.scale != head.scale || h.dark != head.dark || h.autoload != head.autoload {
-                    f.restart(head, now);
-                }
-            }
-        }
-    }
-
-    /// An input into the ring, as its way record line says it.
-    fn flight_input(&mut self, line: String) {
-        let now = self.now_ms();
-        if let Some(f) = &mut self.flight {
-            f.input(now, line);
-        }
-    }
-
-    /// The view moved by a path that is no way record (a pin selected,
-    /// a background fit, the time zone view): the ring starts over on
-    /// the new view, so what it holds stays a complete way.
-    fn flight_jump(&mut self) {
-        if self.flight.is_none() {
-            return;
-        }
-        let head = self.flight_head();
-        let now = self.now_ms();
-        if let Some(f) = &mut self.flight {
-            f.restart(head, now);
-        }
-    }
-
-    /// The screen's content is current without a new frame: the input
-    /// waiting in the ring was served (the margin pan, the unchanged
-    /// view), so it must not count towards the input-wait trigger.
-    fn flight_served(&mut self) {
-        if let Some(f) = &mut self.flight {
-            f.served();
-        }
-    }
-
-    /// The dump for `reason`, gathered now: the ring as a way with the
-    /// loader's lines, the store's listing, the log tail and the three
-    /// pictures (the frame at the trigger, one second before, the last
-    /// rest frame).
-    fn flight_take(&mut self, reason: &'static str) -> Option<flight::Dump> {
-        let now = self.now_ms();
-        let origin = self.origin;
-        let (way, mut pics) = {
-            let f = self.flight.as_ref()?;
-            let loads = flight::loads_since(origin);
-            let mut pics = Vec::new();
-            if let Some(p) = f.second_before(now) {
-                pics.push(("before.png", p.clone()));
-            }
-            if let Some(p) = f.rest_pic() {
-                pics.push(("rest.png", p.clone()));
-            }
-            (f.way_text(&loads), pics)
-        };
-        if let Some(shown) = &self.shown {
-            if let Handle::Rgba { pixels, .. } = &shown.handle {
-                let (w, h) = shown.view.size();
-                let (rgba, sw, sh) = flight::shrink(pixels, w, h);
-                pics.insert(
-                    0,
-                    (
-                        "trigger.png",
-                        flight::Pic {
-                            t: now,
-                            w: sw,
-                            h: sh,
-                            rgba,
-                        },
-                    ),
-                );
-            }
-        }
-        Some(flight::Dump {
-            reason,
-            way,
-            store: flight::store_tsv(&self.maps()),
-            log: flight::log_tail(),
-            pics,
-        })
-    }
-
-    /// A due trigger's dump, written off the window's thread; the
-    /// answer comes back as [`Message::FlightSaved`].
-    fn flight_task(&mut self) -> Option<Task<Message>> {
-        let reason = self.flight.as_mut()?.due()?;
-        let dir = self.flight_dir.clone()?;
-        let dump = self.flight_take(reason)?;
-        Some(Task::perform(
-            async move {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let secs = i64::try_from(now.as_secs()).unwrap_or(0);
-                let written = flight::write(&dump, &dir, secs, now.subsec_millis());
-                if let Ok(path) = &written {
-                    loquax::events::flight_saved(dump.reason, &path.to_string_lossy());
-                }
-                written
-                    .map(|p| p.display().to_string())
-                    .map_err(|e| e.to_string())
-            },
-            Message::FlightSaved,
-        ))
     }
 
     /// Hand `event` to the model.
@@ -2222,32 +2046,6 @@ impl App {
     /// eighths of the view, fit every pin, step through the pins, open the
     /// pin's conversation, or close the map.
     fn map_cmd(&mut self, cmd: MapCmd) {
-        // "That was bad" (1990): the flight recorder's key, no map
-        // command — the dump of the last minute is due.
-        if matches!(cmd, MapCmd::FlightSave) {
-            self.flight_sync();
-            let now = self.now_ms();
-            if let Some(f) = &mut self.flight {
-                f.trip("key", now);
-            }
-            return;
-        }
-        // The ring's record (1990): the way format's seven keys; a
-        // command it cannot say restarts the ring below.
-        self.flight_sync();
-        let said = match cmd {
-            MapCmd::ZoomIn => Some("zoom-in"),
-            MapCmd::ZoomOut => Some("zoom-out"),
-            MapCmd::Pan(-1, 0) => Some("left"),
-            MapCmd::Pan(1, 0) => Some("right"),
-            MapCmd::Pan(0, -1) => Some("up"),
-            MapCmd::Pan(0, 1) => Some("down"),
-            MapCmd::Fit => Some("fit"),
-            _ => None,
-        };
-        if let Some(name) = said {
-            self.flight_input(format!("key {name}"));
-        }
         self.settle();
         // Every map key is the user's: the view is theirs from here.
         self.touched = true;
@@ -2308,11 +2106,6 @@ impl App {
             }
             // The time zone view is the update's, which sets its timer.
             MapCmd::Drawing(_) | MapCmd::GlyphTest | MapCmd::TimeZones => {}
-            // Handled before the match; here only for exhaustiveness.
-            MapCmd::FlightSave => {}
-        }
-        if said.is_none() {
-            self.flight_jump();
         }
     }
 
@@ -2399,15 +2192,11 @@ impl App {
             return copy.unwrap_or_else(Task::none);
         }
         let start = Instant::now();
-        let mut task = self.update_inner(message);
+        let task = self.update_inner(message);
         self.browse_sync();
         self.rooms_sync();
         self.explore_sync();
         self.viewport_sync();
-        // A due flight trigger's dump (1990), written off this thread.
-        if let Some(dump) = self.flight_task() {
-            task = Task::batch([task, dump]);
-        }
         leviculum_ui_iced::fps::update(start, start.elapsed());
         match copy {
             Some(copy) => Task::batch([copy, task]),
@@ -2697,9 +2486,6 @@ impl App {
             Message::TimeZones => {
                 self.map_menu = false;
                 self.time_zones = !self.time_zones;
-                // The zone view changes every frame drawn, which no way
-                // record says (1990): the ring starts over.
-                self.flight_jump();
                 self.zone_clock = self.zone_clock.wrapping_add(1);
                 let paint = self.paint();
                 return match self.time_zones {
@@ -2740,15 +2526,6 @@ impl App {
             Message::CopyText(words) => {
                 self.seen.notice = Some(StrId::MailboxCopied.text(self.lang).to_string());
                 return iced::clipboard::write(words);
-            }
-            // The flight recorder's toast (1990): the dump's path, or
-            // what went wrong.
-            Message::FlightSaved(result) => {
-                self.seen.notice = Some(match result {
-                    Ok(path) => format!("Flight saved: {path}"),
-                    Err(why) => format!("Flight dump failed: {why}"),
-                });
-                return Task::none();
             }
             Message::Settings => {
                 self.screen = Screen::Settings;
@@ -2801,22 +2578,10 @@ impl App {
                 }
                 if self.first_pins() {
                     self.fit();
-                    // A background fit is no way record (1990).
-                    self.flight_jump();
                 }
-                // The autoload switch or the map's theme moved: the way
-                // format cannot say that, so the ring starts over.
-                self.flight_sync();
             }
             Message::MapSize(size) => {
                 self.settle();
-                // The ring's `resize` record (1990), before the size
-                // takes effect; the start's size is the ring's header.
-                let px = |v: f32| (v * self.scale).round().max(1.0) as u32;
-                let physical = (px(size.width), px(size.height));
-                if self.flight.is_some() && self.pixels().is_some_and(|was| was != physical) {
-                    self.flight_input(format!("resize {}x{}", physical.0, physical.1));
-                }
                 // The start's fit, once the canvas has a size; after it a
                 // resize only holds the view to the canvas (a larger one
                 // raises the globe's floor), and the first pins still fit
@@ -2826,18 +2591,12 @@ impl App {
                 self.hold();
                 if start || self.first_pins() {
                     self.fit();
-                    // A background fit is no way record: the ring (if
-                    // any) starts over on the fitted view.
-                    self.flight_jump();
                 }
-                self.flight_sync();
             }
             Message::Scale(scale) | Message::Window(window::Event::Rescaled(scale)) => {
                 self.settle();
                 self.scale = scale.max(0.25);
                 self.hold();
-                // A new scale is no way record: the ring starts over.
-                self.flight_sync();
             }
             Message::Window(window::Event::Resized(size)) => {
                 self.window = size;
@@ -2868,31 +2627,11 @@ impl App {
                 if let Some(pin) = self.seen.pins.iter().find(|p| p.peer == peer) {
                     self.view.centre = pin.at;
                     self.hold();
-                    // A selected pin moves the view by a path that is no
-                    // way record (1990): the ring starts over on it.
-                    self.flight_jump();
                 }
             }
             Message::Painted(shown) => {
                 self.busy = false;
                 self.trace.painted(&shown);
-                // The ring's frame note (1990): the view the frame shows
-                // and its measured draw time; its pixels at the picture
-                // cadence, and as the last rest frame when nothing moves
-                // and nothing is owed.
-                self.flight_sync();
-                if let Some(f) = &mut self.flight {
-                    let now = u64::try_from(since(self.origin).as_millis()).unwrap_or(u64::MAX);
-                    let view = shown.order.view;
-                    f.frame(now, view.centre, view.zoom_milli(), view.size(), shown.ms);
-                    let at_rest = !shown.order.moving && shown.missing == 0 && !shown.fading;
-                    if f.pic_due(now, at_rest) {
-                        if let Handle::Rgba { pixels, .. } = &shown.handle {
-                            let (w, h) = shown.view.size();
-                            f.picture(now, pixels, w, h, at_rest);
-                        }
-                    }
-                }
                 self.shown = Some(shown);
                 self.prefetching = true;
             }
@@ -2965,11 +2704,6 @@ impl App {
         if !current && order.moving && soon {
             self.owed = true;
             return None;
-        }
-        // The frame on screen serves the view (1990): an input waiting
-        // in the ring was answered without a draw.
-        if current {
-            self.flight_served();
         }
         let job = match current {
             false => {
@@ -3299,26 +3033,6 @@ impl App {
             return;
         }
         self.trace.event(&pointer);
-        // The ring's record (1990), before the input takes effect, as
-        // the way format orders them. A move that arrives while a frame
-        // is outstanding feeds the frame-gap trigger; one the screen
-        // already covers does not.
-        self.flight_sync();
-        if self.flight.is_some() {
-            let line = match pointer {
-                Pointer::Down(p) => format!("press {} {}", p.x, p.y),
-                Pointer::Move(p) => format!("move {} {}", p.x, p.y),
-                Pointer::Up => "release".into(),
-                Pointer::Wheel(p, by) => format!("wheel {by} {} {}", p.x, p.y),
-            };
-            self.flight_input(line);
-            if matches!(pointer, Pointer::Move(_)) && (self.busy || self.owed) {
-                let now = self.now_ms();
-                if let Some(f) = &mut self.flight {
-                    f.move_gap(now);
-                }
-            }
-        }
         let scale = self.scale;
         let at = |p: Point| ((p.x * scale).round() as i32, (p.y * scale).round() as i32);
         match pointer {

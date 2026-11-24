@@ -683,7 +683,6 @@ impl Intent {
             Intent::Map(MapCmd::GlyphTest) => StrId::GlyphTest,
             Intent::Map(MapCmd::TrackWindow(_)) => StrId::TrackWindow,
             Intent::Map(MapCmd::TimeZones) => StrId::TimeZones,
-            Intent::Map(MapCmd::FlightSave) => StrId::FlightSave,
             Intent::SelectPin(_) => StrId::SelectPin,
             Intent::LoadMapArea => StrId::LoadMapArea,
             Intent::MapDrawing => StrId::MapDrawing,

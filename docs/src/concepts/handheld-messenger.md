@@ -316,8 +316,8 @@ stays the separate renderer it is.
 ### The input model
 
 One table. The M9's keyboard feeds the same resolver the terminal uses:
-a key becomes a `keys::Action` (`resolve`, `loquax/src/keys.rs:1082`)
-through the shared rows (`ROWS`, `loquax/src/keys.rs:232`, over
+a key becomes a `keys::Action` (`resolve`, `loquax/src/keys.rs:1070`)
+through the shared rows (`ROWS`, `loquax/src/keys.rs:228`, over
 `leviculum_ui::keymap`'s scroll rows), and the action becomes a scene
 intent (`Intent::from_action`, `loquax/src/ui/intent.rs:519`). Nothing
 M9-specific enters the model; what the platform layer owns is the I2C
@@ -916,8 +916,8 @@ host half. Nothing was flashed: the board half is the rig's.
 verbs, the yes/no question, "New group" with its friends, ticks and
 name, the invitation card with its Join. A phone taps a node and runs
 its `Action`. The terminal reaches these verbs through its palette only:
-the rows from `new group` (`loquax/src/keys.rs:953`) to `start again`
-(`loquax/src/keys.rs:985`) have no chord. The M9 has no palette. So its
+the rows from `new group` (`loquax/src/keys.rs:941`) to `start again`
+(`loquax/src/keys.rs:973`) have no chord. The M9 has no palette. So its
 group keys run the node's `Action` the way a tap does (`hit`,
 `loquax-m9/src/group.rs:137`), and nothing new enters the model. The
 cursor over the sheet's and the picker's rows is the M9's own, as a
@@ -1384,7 +1384,7 @@ the tab), so a `ROOMS_ROWS` table beside `LIST_ROWS` and `CHAT_ROWS` in
 erase and the character keys onto those events through `keys::event`,
 with a test that resolves each row as the list's and the chat's tests do,
 and one row in the list pane for the terminal's `R`
-(`loquax/src/keys.rs:658`) to bring the tab. Two things beyond the
+(`loquax/src/keys.rs:654`) to bring the tab. Two things beyond the
 screen decide whether it is worth building there: the hub link is `std`
 on tokio (`loquax/src/rooms_link.rs`, behind `std`), so the board drives
 `leviculum_rrc::Session` (`no_std` already) over a link of its own once

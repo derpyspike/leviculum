@@ -558,7 +558,6 @@
     <string name="scene_step_pin">Next pin</string>
     <string name="scene_select_pin">Select pin</string>
     <string name="scene_map_drawing">Map drawing</string>
-    <string name="scene_flight_save">Save the last minute (flight recorder)</string>
     <string name="scene_glyph_test">Glyph test</string>
     <string name="scene_track_window">Time window</string>
     <string name="scene_tracks_now">Current movement</string>

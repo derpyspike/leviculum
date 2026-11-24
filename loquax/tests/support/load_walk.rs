@@ -441,12 +441,37 @@ impl Strip {
     }
 }
 
+/// A strip frame's largest width, pixels: a 1800 px pane lands at 257.
+pub const STRIP_WIDTH: u32 = 280;
 /// The strip stops writing past this many bytes a way. Measured on the
 /// patchwork way (1800x1320 pane, 7.6 s of session): 92,884 bytes, 0.73 MB
 /// a minute. Extrapolated, not measured: at that rate the cap holds over
 /// an hour, and a motion-heavy way at 60 presented frames a second would
 /// cost about 8 MB a minute.
 pub const STRIP_CAP_BYTES: u64 = 64 << 20;
+
+/// `rgba` of `w` x `h` averaged down to at most [`STRIP_WIDTH`] across.
+fn shrink(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let k = w.div_ceil(STRIP_WIDTH).max(1);
+    let (sw, sh) = ((w / k).max(1), (h / k).max(1));
+    let mut out = Vec::with_capacity((sw * sh * 4) as usize);
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let mut sum = [0u64; 4];
+            for y in sy * k..(sy + 1) * k {
+                for x in sx * k..(sx + 1) * k {
+                    let i = ((y * w + x) * 4) as usize;
+                    for (c, s) in sum.iter_mut().enumerate() {
+                        *s += u64::from(rgba[i + c]);
+                    }
+                }
+            }
+            let n = u64::from(k * k);
+            out.extend(sum.iter().map(|s| (s / n) as u8));
+        }
+    }
+    (out, sw, sh)
+}
 
 pub struct Walk {
     pub serve: Serve,
@@ -816,10 +841,6 @@ impl Walk {
             .hold_rung(Some(0));
         let base = Instant::now();
         self.app.origin = base;
-        // The flight ring (1990) may have started on the host clock
-        // during the build; it starts over on the virtual one at the
-        // first hook.
-        self.app.flight = None;
         super::walk_clock::set(base, 0);
         self.virt = Some(Virtual {
             base,
@@ -1362,8 +1383,7 @@ impl Walk {
         if strip.capped {
             return;
         }
-        // One shrinker for the strip and the flight recorder (1990).
-        let (small, sw, sh) = super::flight::shrink(crop, w, h);
+        let (small, sw, sh) = shrink(crop, w, h);
         let mut png = Vec::new();
         let mut e = png::Encoder::new(&mut png, sw, sh);
         e.set_color(png::ColorType::Rgba);
@@ -2006,10 +2026,6 @@ pub enum StoreRecipe {
     /// `n` wide overlapping cuts over [`BIG_BOX`] of the tiered archive
     /// ([`ladder_tiers`]), as the settle ladder stands on.
     Ladder(usize),
-    /// The lived store outside the recipes (order 1990): a flight
-    /// recorder's dump says `store outside`, and the play takes the
-    /// dumped map directory with `--store`.
-    Outside,
     /// An empty maps directory over the grower's archive
     /// ([`grow_tiers`]): the ground a seeded wander starts from.
     GrowGround,
@@ -2050,9 +2066,6 @@ pub fn store_recipe(name: &str) -> Result<StoreRecipe, String> {
             true => Ok(StoreRecipe::Lived(lived.to_string())),
             false => Err(format!("no store recipe named {name}")),
         };
-    }
-    if name == "outside" {
-        return Ok(StoreRecipe::Outside);
     }
     if let Some(n) = name.strip_prefix("patchwork-") {
         return match n.parse() {
@@ -2100,11 +2113,6 @@ pub fn walk_for_way(
     inject: Inject,
 ) -> Result<Walk, String> {
     let recipe = store_recipe(&head.store)?;
-    if matches!(recipe, StoreRecipe::Outside) && store_dir.is_none() {
-        return Err(format!(
-            "the way {name} stands on the outside store; play it with --store <the dump's map directory>"
-        ));
-    }
     // A named lived or grown store is played as `--store` plays one: over
     // a private copy.
     let named_dir = match &recipe {
@@ -2116,10 +2124,7 @@ pub fn walk_for_way(
     };
     let store_dir = store_dir.or(named_dir.as_deref());
     let archive = match recipe {
-        StoreRecipe::Fresh
-        | StoreRecipe::Patchwork(_)
-        | StoreRecipe::Outside
-        | StoreRecipe::Lived(_) => wide_archive(),
+        StoreRecipe::Fresh | StoreRecipe::Patchwork(_) | StoreRecipe::Lived(_) => wide_archive(),
         StoreRecipe::Ladder(_) => tiered(&ladder_tiers()),
         StoreRecipe::GrowGround | StoreRecipe::Grown(..) => tiered(&grow_tiers()),
     };
@@ -2161,7 +2166,6 @@ pub fn walk_for_way(
         let dir = walk.maps.dir().expect("the maps directory").to_path_buf();
         match recipe {
             StoreRecipe::Fresh
-            | StoreRecipe::Outside
             | StoreRecipe::GrowGround
             | StoreRecipe::Grown(..)
             | StoreRecipe::Lived(_) => {}

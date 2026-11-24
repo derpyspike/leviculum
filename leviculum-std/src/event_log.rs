@@ -894,12 +894,6 @@ pub const EVENT_CATALOG: &[EventSchema] = &[
             "prefetch_tiles",
         ],
     },
-    // The flight recorder wrote a dump (`loquax/src/events.rs`, order
-    // 1990): why it tripped and where the dump lies.
-    EventSchema {
-        name: "FLIGHT_SAVED",
-        required_keys: &["reason", "dir"],
-    },
     EventSchema {
         name: "LNMSG_ATTACHED",
         required_keys: &["instance", "address"],
@@ -2512,84 +2506,6 @@ pub fn install_global_subscriber_to_file(default_filter: &str, path: &std::path:
         let _ = Registry::default().with(fmt_layer).with(layer()).try_init();
     } else {
         let _ = Registry::default().with(fmt_layer).try_init();
-    }
-}
-
-/// [`install_global_subscriber_to_file`], with every chunk the fmt
-/// layer writes also handed to `tee` (order 1990: loquax's window keeps
-/// the last log lines and the loader's `MAPLOAD` lines in memory for
-/// the flight recorder's dumps). The fmt layer writes a formatted event
-/// as one chunk, but the contract here is bytes: the hook splits lines
-/// itself. When the file cannot be opened this falls back to
-/// [`install_global_subscriber`] (stderr) like the untee'd installer,
-/// and the tee sees nothing — a diagnostic ring is not worth a second
-/// failure path.
-pub fn install_global_subscriber_to_file_teed(
-    default_filter: &str,
-    path: &std::path::Path,
-    tee: fn(&[u8]),
-) {
-    let file = match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => file,
-        Err(error) => {
-            eprintln!(
-                "event_log: could not open log file {} ({error}); logging to stderr",
-                path.display()
-            );
-            install_global_subscriber(default_filter);
-            return;
-        }
-    };
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
-    let writer = Tee {
-        file: Mutex::new(file),
-        tee,
-    };
-    let fmt_layer = fmt::layer()
-        .compact()
-        .with_ansi(false)
-        .with_writer(writer)
-        .with_filter(env_filter);
-    if std::env::var(LOG_FILE_ENV_VAR).is_ok() {
-        let _ = Registry::default().with(fmt_layer).with(layer()).try_init();
-    } else {
-        let _ = Registry::default().with(fmt_layer).try_init();
-    }
-}
-
-/// The teed log file ([`install_global_subscriber_to_file_teed`]): what
-/// the fmt layer writes goes to the file and, byte for byte, to the
-/// hook.
-struct Tee {
-    file: Mutex<File>,
-    tee: fn(&[u8]),
-}
-
-struct TeeGuard<'a> {
-    file: MutexGuard<'a, File>,
-    tee: fn(&[u8]),
-}
-
-impl Write for TeeGuard<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        (self.tee)(buf);
-        self.file.write_all(buf).map(|()| buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
-
-impl<'a> fmt::MakeWriter<'a> for Tee {
-    type Writer = TeeGuard<'a>;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        TeeGuard {
-            file: self.file.lock().unwrap_or_else(PoisonError::into_inner),
-            tee: self.tee,
-        }
     }
 }
 
