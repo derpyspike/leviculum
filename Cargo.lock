@@ -4119,6 +4119,7 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "tracing",

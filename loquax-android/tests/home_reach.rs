@@ -23,6 +23,11 @@ mod python_peer;
 #[path = "../../loquax/tests/support/reach.rs"]
 mod reach;
 
+#[path = "../../loquax/tests/support/held_port.rs"]
+mod held_port;
+
+use held_port::HeldPort;
+
 use reach::{
     active, entry, fast, four_steps, four_steps_again, logs, wait_until, Mailbox, Phone, Relay,
 };
@@ -153,14 +158,15 @@ async fn home_reach_beyond_the_first_relay() {
 #[tokio::test(flavor = "multi_thread")]
 async fn home_reach_a_late_entry_hears_the_delivery_announce() {
     logs();
-    let peer = TcpListener::bind("127.0.0.1:0").expect("a peer port");
-    let peer_addr = peer.local_addr().expect("peer");
-    drop(peer);
-    let mailbox = Mailbox::start(vec![entry(peer_addr)]).await;
+    // Held, not listening: the mailbox's dial is refused until the relay
+    // comes up, and nobody else on the host can take the port meanwhile
+    // (2055: a dropped listener's port was gone by the rebind).
+    let peer = HeldPort::new();
+    let mailbox = Mailbox::start(vec![entry(peer.addr())]).await;
     // Long past the registration's announce, and inside the first grace.
     tokio::time::sleep(Duration::from_millis(1_000)).await;
     let relay = Relay::on(
-        TcpListener::bind(peer_addr).expect("the peer port, now answering"),
+        peer.listen(),
         TcpListener::bind("127.0.0.1:0").expect("an access point port"),
         &[],
     )
@@ -238,13 +244,16 @@ async fn home_reach_a_python_entry_holds_none_of_the_mailboxs_announces() {
 #[tokio::test(flavor = "multi_thread")]
 async fn home_reach_fails_over_and_returns() {
     logs();
-    let one = Relay::start(&[]).await;
+    // Rendezvous one comes back on its own ports: held across its stop
+    // (2055).
+    let (one_peer_port, one_ap_port) = (HeldPort::new(), HeldPort::new());
+    let one = Relay::on(one_peer_port.listen(), one_ap_port.listen(), &[]).await;
     let two = Relay::start(&[]).await;
     let mailbox = Mailbox::start(vec![entry(one.peer), entry(two.peer)]).await;
     let phone = Phone::start(vec![entry(one.ap), entry(two.ap)], &mailbox, true).await;
     let node = phone.attached.node();
     let home = mailbox.home();
-    let (one_peer, one_ap) = (one.peer, one.ap);
+    let one_ap = one.ap;
     wait_until("the phone on rendezvous one", 10, || {
         active(&phone.attached) == Some(entry(one_ap))
     })
@@ -276,12 +285,7 @@ async fn home_reach_fails_over_and_returns() {
     std::fs::remove_file(phone.dir.path().join(client::CURSOR_FILE)).ok();
     four_steps_again(&phone, &mailbox).await;
 
-    let one = Relay::on(
-        TcpListener::bind(one_peer).expect("rendezvous one's peer port again"),
-        TcpListener::bind(one_ap).expect("rendezvous one's access point port again"),
-        &[],
-    )
-    .await;
+    let one = Relay::on(one_peer_port.listen(), one_ap_port.listen(), &[]).await;
     // The return try after `return_first_ms`, then the dial.
     wait_until("the phone back on rendezvous one", 15, || {
         active(&phone.attached) == Some(entry(one_ap))
@@ -316,6 +320,8 @@ type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 /// A rendezvous that answers TCP and nothing else.
 struct Fake {
     name: &'static str,
+    /// Its port, held between `down` and `up` (2055).
+    port: HeldPort,
     addr: SocketAddr,
     seen: Seen,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -323,9 +329,11 @@ struct Fake {
 
 impl Fake {
     async fn start(name: &'static str, seen: &Seen) -> Self {
+        let port = HeldPort::new();
         let mut fake = Self {
             name,
-            addr: "127.0.0.1:0".parse().expect("an address"),
+            addr: port.addr(),
+            port,
             seen: std::sync::Arc::clone(seen),
             task: None,
         };
@@ -335,10 +343,9 @@ impl Fake {
 
     /// Listen again, on the port it had.
     async fn up(&mut self) {
-        let listener = tokio::net::TcpListener::bind(self.addr)
-            .await
-            .expect("the fake's port");
-        self.addr = listener.local_addr().expect("the fake's address");
+        let listener = self.port.listen();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let listener = tokio::net::TcpListener::from_std(listener).expect("the fake's port");
         let (name, seen) = (self.name, std::sync::Arc::clone(&self.seen));
         self.task = Some(tokio::spawn(async move {
             let mut held = tokio::task::JoinSet::new();

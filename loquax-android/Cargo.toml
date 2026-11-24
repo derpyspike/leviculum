@@ -72,6 +72,9 @@ rmp-serde.workspace = true
 jni = { version = "0.22.4", default-features = false }
 
 [dev-dependencies]
+# A test's peer port held between two listeners (2055,
+# loquax/tests/support/held_port.rs); in the lock through leviculum-std.
+socket2.workspace = true
 # The end-to-end test runs its transport node and home node on tokio's
 # test runtime.
 tokio = { workspace = true, features = ["full"] }

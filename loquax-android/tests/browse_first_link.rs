@@ -26,6 +26,11 @@ use loquax::browse_fetch::{self, Ask, Told};
 #[path = "../../loquax/tests/support/reach.rs"]
 mod reach;
 
+#[path = "../../loquax/tests/support/held_port.rs"]
+mod held_port;
+
+use held_port::HeldPort;
+
 use reach::{active, entry, logs, wait_until, Mailbox, Phone, Relay};
 
 /// A msgpack bin, as RNS packs a page's bytes.
@@ -125,7 +130,9 @@ async fn fetch_once(fetching: &mut browse_fetch::Fetching, dest: [u8; 16]) -> (D
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_fetch_outlasts_a_relay_mending_its_path() {
     logs();
-    let b = Relay::start(&[]).await;
+    // B comes back on its own ports: held across its stop (2055).
+    let (b_peer, b_ap) = (HeldPort::new(), HeldPort::new());
+    let b = Relay::on(b_peer.listen(), b_ap.listen(), &[]).await;
     let d = Relay::start(&[b.peer]).await;
     let e = Relay::start(&[d.peer]).await;
     let c = Relay::start(&[e.peer]).await;
@@ -144,13 +151,8 @@ async fn the_first_fetch_outlasts_a_relay_mending_its_path() {
     .await;
     // B comes back as another node on the same ports: A's path still names
     // the old one as its next hop.
-    let (peer, ap) = b.stop().await;
-    let b = Relay::on(
-        std::net::TcpListener::bind(peer).expect("the peer port again"),
-        std::net::TcpListener::bind(ap).expect("the access point port again"),
-        &[],
-    )
-    .await;
+    b.stop().await;
+    let b = Relay::on(b_peer.listen(), b_ap.listen(), &[]).await;
     wait_until("A dials B again", 15, || b.node.has_path(&dest_hash)).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(

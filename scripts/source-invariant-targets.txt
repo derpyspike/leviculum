@@ -306,6 +306,7 @@ skip  loquax-android   facade                     # the facade against an in-pro
 skip  loquax-android   first_start                # starts sessions with the phone's own mailbox daemon over loopback TCP (1798); subject is the code
 skip  loquax-android   fling                      # starts javac and java on Fling.java and its host test; subject is the code
 skip  loquax-android   glyph                      # Glyph.java against the core's mark shapes, and the shapes rasterised; subject is the code
+skip  loquax-android   held_port                  # the test helper that holds a loopback port between two listeners (2055), on real sockets; subject is the code
 skip  loquax-android   home_reach                 # phone and mailbox through in-process relays over loopback TCP sockets (1196); subject is the code
 skip  loquax-android   java_requests              # decodes every request the app's Java builds, in Java's bytes, with the facade schema; subject is the code
 skip  loquax-android   m9_scene_census            # counts the M9 screens' scene heap with a global allocator (1343); subject is the code

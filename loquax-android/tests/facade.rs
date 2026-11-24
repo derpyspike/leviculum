@@ -26,6 +26,11 @@ mod lnpnd_node;
 mod support {
     pub mod java;
 }
+
+#[path = "../../loquax/tests/support/held_port.rs"]
+mod held_port;
+
+use held_port::HeldPort;
 use support::java::{java_map, Java};
 
 /// The exported facade keeps one session per process, and the tests of a
@@ -2133,8 +2138,10 @@ fn the_phone_owes_nothing(
 async fn a_cleared_petname_across_a_restart(taken: bool) {
     let instance = instance();
     let rns = tempfile::tempdir().expect("transport config dir");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let port = listener.local_addr().expect("its address").port();
+    // Held across the home node's restart below (2055).
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
     let home = tempfile::tempdir().expect("home node dir");
     let code = admit(home.path());
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
@@ -2213,8 +2220,7 @@ async fn a_cleared_petname_across_a_restart(taken: bool) {
         std::fs::write(&cursor, format!("{}\n", mum - 1)).expect("the cursor set back");
     }
 
-    let listener =
-        std::net::TcpListener::bind(format!("127.0.0.1:{port}")).expect("the same port again");
+    let listener = held.listen();
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
     let again = Start {
         dir,
@@ -2326,8 +2332,10 @@ fn home_keeps_pin(session: &Session, home: &Path, peer: [u8; 16], pinned: bool) 
 async fn an_unpinned_peer_across_a_restart(taken: bool) {
     let instance = instance();
     let rns = tempfile::tempdir().expect("transport config dir");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let port = listener.local_addr().expect("its address").port();
+    // Held across the home node's restart below (2055).
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
     let home = tempfile::tempdir().expect("home node dir");
     let code = admit(home.path());
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
@@ -2406,8 +2414,7 @@ async fn an_unpinned_peer_across_a_restart(taken: bool) {
         std::fs::write(&cursor, format!("{}\n", pinned - 1)).expect("the cursor set back");
     }
 
-    let listener =
-        std::net::TcpListener::bind(format!("127.0.0.1:{port}")).expect("the same port again");
+    let listener = held.listen();
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
     let again = Start {
         dir,
@@ -2992,8 +2999,10 @@ async fn a_phone_session_rides_out_a_dead_home_node_and_a_dead_engine() {
     let _facade = facade_turn().await;
     let instance = instance();
     let rns = tempfile::tempdir().expect("transport config dir");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let port = listener.local_addr().expect("its address").port();
+    // Held across the home node's restart below (2055).
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
     let home = tempfile::tempdir().expect("home node dir");
     let code = admit(home.path());
     ugly(home.path());
@@ -3040,7 +3049,7 @@ async fn a_phone_session_rides_out_a_dead_home_node_and_a_dead_engine() {
     .await
     .expect("the link goes down");
 
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("the same port again");
+    let listener = held.listen();
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
     let to = peer.clone();
     tokio::task::spawn_blocking(move || {
@@ -3242,8 +3251,10 @@ async fn audit_a_send_kept_by_a_stopped_session_goes_with_the_next_session() {
     let _facade = facade_turn().await;
     let instance = instance();
     let rns = tempfile::tempdir().expect("transport config dir");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let port = listener.local_addr().expect("its address").port();
+    // Held across the home node's restart below (2055).
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
     let home = tempfile::tempdir().expect("home node dir");
     let code = admit(home.path());
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
@@ -3288,7 +3299,7 @@ async fn audit_a_send_kept_by_a_stopped_session_goes_with_the_next_session() {
     .await
     .expect("the session with the home away");
 
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("the same port again");
+    let listener = held.listen();
     let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
     let kept_dir = phone.path().to_path_buf();
     tokio::task::spawn_blocking(move || {
