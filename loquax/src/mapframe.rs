@@ -2896,7 +2896,10 @@ mod tests {
 
     /// Audit of 2050: a jump between two flat views, the street at z16 to
     /// the town at z12, draws the same names on its first frame on any
-    /// host, as the jump onto the curved z5 does above.
+    /// host, as the jump onto the curved z5 does above. It pins behaviour
+    /// that is right since order 2050, so it is green without order 2052's
+    /// change. It comes from the audit test
+    /// `audit_2050_a_flat_jump_draws_the_same_names_on_any_host`.
     #[test]
     fn a_flat_jump_draws_the_same_names_on_any_host() {
         use leviculum_map::ladder::BUDGET_US;
