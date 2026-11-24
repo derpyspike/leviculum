@@ -4630,6 +4630,9 @@ mod tests {
             messages: vec![message],
         }
         .encode();
+        // The throttle stamps its own clock read, somewhere between these
+        // two: its end lies in `before + T ..= after + T`.
+        let before = unix_secs();
         let (_, out) = client
             .send_resource(&link_id, &upload, None, false)
             .expect("advertise");
@@ -4648,7 +4651,7 @@ mod tests {
             )),
             "the placeholder stamp must fail validation, or the test proves nothing"
         );
-        let now = unix_secs();
+        let after = unix_secs();
 
         // The same identity comes back on a fresh link and offers.
         engine.state = State::Ready(ready);
@@ -4681,13 +4684,13 @@ mod tests {
         assert!(
             ready
                 .peering
-                .is_throttled_for_tests(&remote_hash, now + PN_STAMP_THROTTLE_SECS - 1),
+                .is_throttled_for_tests(&remote_hash, before + PN_STAMP_THROTTLE_SECS - 1),
             "the throttle must last PN_STAMP_THROTTLE"
         );
         assert!(
             !ready
                 .peering
-                .is_throttled_for_tests(&remote_hash, now + PN_STAMP_THROTTLE_SECS + 1),
+                .is_throttled_for_tests(&remote_hash, after + PN_STAMP_THROTTLE_SECS),
             "and no longer"
         );
     }
