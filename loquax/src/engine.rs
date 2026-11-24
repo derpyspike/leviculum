@@ -270,9 +270,6 @@ struct Resolve {
     /// `PATH found` log line.
     first_path_request_ms: Option<u64>,
     path_requests: u32,
-    /// How many running sends are waiting on this answer. The last one to
-    /// end without it ends the resolve ([`Command::EndResolve`]).
-    askers: u32,
     /// Set once the answer has gone out, so a repeated ask is not answered
     /// twice.
     answered: bool,
@@ -870,7 +867,6 @@ impl Engine {
         while let Some(command) = self.commands.pop_front() {
             match command {
                 Command::Resolve { destination } => self.ask_resolve(destination),
-                Command::EndResolve { destination } => self.end_resolve(&destination),
                 Command::Send(request) => self.send(ready, core, *request, out),
                 Command::SelectPn { preferred, mailbox } => {
                     self.select_pn(ready, core, preferred, mailbox, out);
@@ -1193,7 +1189,6 @@ impl Engine {
                         .to_string(),
                 }),
                 Command::Resolve { .. }
-                | Command::EndResolve { .. }
                 | Command::Cancel { .. }
                 | Command::Announce
                 | Command::AnnouncePosition { .. } => {}
@@ -1952,7 +1947,6 @@ impl Engine {
             .find(|resolve| resolve.destination == destination)
         {
             resolve.give_up_ms = None;
-            resolve.askers = resolve.askers.saturating_add(1);
             return;
         }
         self.resolves.push(Resolve {
@@ -1961,26 +1955,8 @@ impl Engine {
             give_up_ms: None,
             first_path_request_ms: None,
             path_requests: 0,
-            askers: 1,
             answered: false,
         });
-    }
-
-    /// One send stopped waiting for `destination`. With nobody left the
-    /// entry goes, so no mesh-wide request follows the end of the send.
-    fn end_resolve(&mut self, destination: &[u8; 16]) {
-        let Some(index) = self
-            .resolves
-            .iter()
-            .position(|resolve| resolve.destination == *destination)
-        else {
-            return;
-        };
-        let resolve = &mut self.resolves[index];
-        resolve.askers = resolve.askers.saturating_sub(1);
-        if resolve.askers == 0 {
-            self.resolves.remove(index);
-        }
     }
 
     /// Answer every resolve that can be answered now.
@@ -4729,79 +4705,6 @@ mod tests {
             settled, messages,
             "a message stayed unverified with its key known"
         );
-    }
-
-    /// How many path requests for `destination` one tick's output carries.
-    fn path_requests_in(out: &TickOutput, destination: &[u8; 16]) -> usize {
-        out.actions
-            .iter()
-            .filter(|action| match action {
-                leviculum_core::Action::SendPacket { data, .. }
-                | leviculum_core::Action::Broadcast { data, .. } => {
-                    data.windows(16).any(|window| window == destination)
-                }
-            })
-            .count()
-    }
-
-    /// Audit of order 2005: when the last send asking for an address has
-    /// ended, no further path request goes out for it.
-    #[test]
-    fn no_path_request_follows_the_end_of_a_send() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut core = core(dir.path());
-        let mut engine = engine();
-        let destination = [0x26; 16];
-        engine.submit(Command::Resolve { destination });
-        let start = core.now_ms();
-        let first = engine.on_tick(&mut core, start);
-        assert_eq!(
-            path_requests_in(&first, &destination),
-            1,
-            "positive control"
-        );
-        engine.submit(Command::EndResolve { destination });
-        let mut after = 0;
-        for second in 1..=(RESOLVE_GIVE_UP_MS / 1_000) {
-            let out = engine.on_tick(&mut core, start + second * 1_000);
-            after += path_requests_in(&out, &destination);
-        }
-        assert_eq!(after, 0, "path requests after the send ended");
-        assert!(engine.resolves.is_empty());
-        assert!(
-            !drain(&mut engine)
-                .iter()
-                .any(|event| matches!(event, OutboxEvent::Unresolved { .. })),
-            "nobody is left to tell"
-        );
-    }
-
-    /// Two sends to one address: the first to end leaves the other's
-    /// requests running, and the second's end stops them.
-    #[test]
-    fn a_resolve_ends_with_its_last_asker() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut core = core(dir.path());
-        let mut engine = engine();
-        let destination = [0x27; 16];
-        engine.submit(Command::Resolve { destination });
-        engine.submit(Command::Resolve { destination });
-        let start = core.now_ms();
-        let _ = engine.on_tick(&mut core, start);
-        engine.submit(Command::EndResolve { destination });
-        let mut after_first = 0;
-        for second in 1..=60u64 {
-            let out = engine.on_tick(&mut core, start + second * 1_000);
-            after_first += path_requests_in(&out, &destination);
-        }
-        assert!(after_first > 0, "the other send is still waiting");
-        engine.submit(Command::EndResolve { destination });
-        let _ = engine.on_tick(&mut core, start + 61_000);
-        assert!(engine.resolves.is_empty());
-        // An end with no resolve standing changes nothing.
-        engine.submit(Command::EndResolve { destination });
-        let _ = engine.on_tick(&mut core, start + 62_000);
-        assert!(engine.resolves.is_empty());
     }
 
     /// Audit of order 2005, second auditor: one real message followed by

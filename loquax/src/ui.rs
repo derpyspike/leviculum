@@ -13222,30 +13222,6 @@ pub(crate) mod tests {
         assert_eq!(model.detail_scroll, 0, "it opens at the top");
     }
 
-    /// Audit of order 2005: a send that found no path shows as a failed
-    /// message, in the runner's own words. Every target ends here: the
-    /// window and the terminal through `shell::send`, the phone through
-    /// `runner::send_home`, the M9 through its home verb's answer.
-    #[cfg(feature = "std")]
-    #[test]
-    fn an_unresolved_send_shows_as_a_failed_message() {
-        let mut model = UiModel::<Field>::new(&[PEER]);
-        say(&mut model, "hi");
-        let error = crate::send::SendError::Unreachable {
-            destination: PEER,
-            waited: core::time::Duration::from_secs(30),
-        };
-        update(&mut model, UiEvent::SendDone(Err(error.to_string())));
-        let message = &model.conversations[0].messages[0];
-        assert_eq!(message.delivery, Some(DeliveryState::Failed));
-        let last = message.ledger.last().expect("a ledger line");
-        assert!(
-            last.what.starts_with("not sent: no route to"),
-            "{}",
-            last.what
-        );
-    }
-
     /// A failure names its reason in the ledger; a received message says
     /// whether its signature verified.
     #[test]

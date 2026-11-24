@@ -383,14 +383,7 @@ async fn run_send_steps<O: Outbox>(
                     events::enqueued(&id, &destination, body_len, via.as_str());
                     phase = Phase::HandedOn;
                 }
-                OutboxEvent::Refused { detail } => {
-                    // The fan-out copies every event to every run, so this
-                    // can end a run still waiting on its resolve.
-                    if phase == Phase::Resolved {
-                        let _ = outbox.submit(Command::EndResolve { destination });
-                    }
-                    return Err(SendError::Refused(detail));
-                }
+                OutboxEvent::Refused { detail } => return Err(SendError::Refused(detail)),
                 OutboxEvent::State {
                     message_id: id,
                     state,
@@ -469,9 +462,6 @@ async fn run_send_steps<O: Outbox>(
         if clock::since(clock, start) >= options.budget {
             if phase == Phase::Resolved {
                 events::path_not_found(&destination, clock::since(clock, start));
-                // Nobody is waiting for this answer any more; an engine
-                // already gone has nothing left to stop.
-                let _ = outbox.submit(Command::EndResolve { destination });
             }
             leg(if on_link { "no_proof" } else { "failed" });
             return Err(match (phase, message_id) {
@@ -916,27 +906,6 @@ mod tests {
         assert_eq!(queued.state, MessageState::Delivered);
     }
 
-    /// A refusal ends a run that is still waiting on its resolve, and the
-    /// engine hears that this run no longer asks.
-    #[tokio::test(start_paused = true)]
-    async fn a_refused_run_stops_asking_for_its_path() {
-        let mut outbox = FakeOutbox::new(vec![
-            OutboxEvent::Ready { address: [1; 16] },
-            OutboxEvent::Refused {
-                detail: "no".to_string(),
-            },
-        ]);
-        let error = run_send(&mut outbox, request(), &options(), &Tokio::new())
-            .await
-            .expect_err("a refusal ends the run");
-        assert!(matches!(error, SendError::Refused(_)), "{error:?}");
-        let commands = outbox.commands.borrow();
-        assert!(
-            matches!(commands[1], Command::EndResolve { destination } if destination == DST),
-            "{commands:?}"
-        );
-    }
-
     /// The negative case the brief names: a destination that does not exist
     /// must not produce a success, and must not queue anything.
     #[tokio::test(start_paused = true)]
@@ -951,16 +920,10 @@ mod tests {
             matches!(error, SendError::Unreachable { destination, .. } if destination == DST),
             "{error:?}"
         );
-        let commands = outbox.commands.borrow();
         assert_eq!(
-            commands.len(),
-            2,
-            "the message must not be queued when the destination never resolved: {commands:?}"
-        );
-        assert!(matches!(commands[0], Command::Resolve { .. }));
-        assert!(
-            matches!(commands[1], Command::EndResolve { destination } if destination == DST),
-            "the engine is told this send no longer asks: {commands:?}"
+            outbox.commands.borrow().len(),
+            1,
+            "the message must not be queued when the destination never resolved"
         );
     }
 
