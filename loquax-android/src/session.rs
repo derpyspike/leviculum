@@ -2340,7 +2340,7 @@ impl Session {
         let Some(runtime) = runtime else {
             return;
         };
-        let home = {
+        {
             let mut inner = self.lock();
             // A draft typing has not paused on yet is kept all the same
             // (1219).
@@ -2351,8 +2351,7 @@ impl Session {
                 v: VERSION,
                 detail: String::new(),
             });
-            inner.home.clone()
-        };
+        }
         // The pump sees the session gone on its next turn, which this
         // wakes, and ends before the runtime its timers run on goes.
         self.wake.notify_one();
@@ -2387,12 +2386,6 @@ impl Session {
         } else {
             finish();
         }
-        // The queue and the runners died with the runtime, so their
-        // holds end with them (audit of 2003 finding 1): a next session
-        // in this process must be able to hand the kept sends over as
-        // leftovers, instead of skipping them as held until the process
-        // dies.
-        loquax::home::pending::Pending::at(&home).release_all();
     }
 }
 

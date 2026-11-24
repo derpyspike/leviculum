@@ -94,10 +94,7 @@ fn doubted(error: &HomeError) -> bool {
 /// (audit of 1986): handing one over as a leftover answered it a second
 /// time behind its runner's back, and the pulled archive then gave it a
 /// second bubble while its own still said sending. Files from an
-/// earlier run of the process are in no registry and are handed over —
-/// and a session that ends in a living process gives its holds back
-/// ([`Pending::release_all`], audit of 2003 finding 1), so its kept
-/// files count as such an earlier run's for the next session.
+/// earlier run of the process are in no registry and are handed over.
 static HELD: Mutex<Vec<(PathBuf, [u8; 16])>> = Mutex::new(Vec::new());
 
 /// How often a leftover was given a doubted answer ([`doubted`]) across
@@ -215,19 +212,6 @@ impl Pending {
         {
             held.push((self.dir.clone(), client_id));
         }
-    }
-
-    /// Forget every hold on this directory's sends: the session or
-    /// shell that owned the queue ended, and its runners died with it
-    /// (audit of 2003 finding 1). Only [`Self::taken`] released a hold
-    /// before, so a session that stopped in a living Android process
-    /// left its queued and running sends held — and a held file is
-    /// skipped by every pull, so the text stayed on disk undelivered
-    /// until the process died. Called at the end of the session's stop;
-    /// the next session in the process hands the files over as
-    /// leftovers.
-    pub fn release_all(&self) {
-        book(&HELD).retain(|(dir, _)| *dir != self.dir);
     }
 
     /// Whether this process holds the send `client_id` queued or running.
