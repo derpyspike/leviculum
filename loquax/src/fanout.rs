@@ -149,12 +149,6 @@ impl Fanout {
         }
     }
 
-    /// Queue a command for the engine from the screen's side. It goes with
-    /// the taps' commands, so it works while a [`Reader`] holds the outbox.
-    pub fn submit(&self, command: Command) -> Result<(), OutboxGone> {
-        self.commands_tx.send(command).map_err(|_| OutboxGone)
-    }
-
     /// Hand the taps' commands to the engine, then take every event waiting
     /// there: each is copied to every live tap and returned for the screen.
     /// A tap whose runner has finished is dropped here.

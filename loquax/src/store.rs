@@ -652,18 +652,6 @@ enum HubPut<'a> {
 /// the bytes it came as.
 pub type Held = ([u8; 32], [u8; 16], Vec<u8>);
 
-/// How many kept messages the `unverified` table holds. Anyone able to
-/// encrypt to this node can name a made-up sender, so the table has a bound.
-///
-/// **The eviction rule:** past this or [`UNVERIFIED_MAX_BYTES`] the oldest
-/// row of the sender holding the most rows goes, the oldest row overall on a
-/// tie. Only the bytes for a later check go: the message stays in the history,
-/// shown unverified, and the eviction is logged (`VERIFY evicted`).
-pub const UNVERIFIED_MAX_ROWS: usize = 4_096;
-
-/// The most packed bytes the `unverified` table holds.
-pub const UNVERIFIED_MAX_BYTES: i64 = 64 * 1024 * 1024;
-
 /// Why the store could not be used.
 #[derive(Debug)]
 pub enum StoreError {
@@ -1684,104 +1672,8 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4)",
                 params![&self.identity[..], &id[..], &source[..], packed],
             )
-            .map_err(|e| self.failed(e))?;
-        self.trim_unverified()
-    }
-
-    /// Hold the `unverified` table to its bound, by the rule at
-    /// [`UNVERIFIED_MAX_ROWS`].
-    fn trim_unverified(&mut self) -> Result<(), StoreError> {
-        let mut evicted = 0usize;
-        let (rows, bytes) = loop {
-            let (rows, bytes): (i64, i64) = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(packed)), 0) FROM unverified \
-                     WHERE identity = ?1",
-                    params![&self.identity[..]],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(|e| self.failed(e))?;
-            if rows as usize <= UNVERIFIED_MAX_ROWS && bytes <= UNVERIFIED_MAX_BYTES {
-                break (rows, bytes);
-            }
-            // Many at once only when rows are over: an old, larger table
-            // comes down in one pass instead of one query per row.
-            let over = (rows as usize).saturating_sub(UNVERIFIED_MAX_ROWS).max(1);
-            let gone = self
-                .conn
-                .execute(
-                    "DELETE FROM unverified WHERE rowid IN (SELECT rowid FROM unverified \
-                     WHERE identity = ?1 AND source = (SELECT source FROM unverified \
-                     WHERE identity = ?1 GROUP BY source \
-                     ORDER BY COUNT(*) DESC, MIN(rowid) ASC LIMIT 1) \
-                     ORDER BY rowid LIMIT ?2)",
-                    params![&self.identity[..], over as i64],
-                )
-                .map_err(|e| self.failed(e))?;
-            evicted += gone;
-        };
-        if evicted > 0 {
-            crate::events::verify_evicted(evicted, rows as usize, bytes);
-        }
-        Ok(())
-    }
-
-    /// The senders of the kept messages still waiting on a key, after
-    /// holding the table to its bound. What a start reads instead of the
-    /// messages: their bytes come a page at a time ([`Store::unverified_from`]).
-    pub fn unverified_sources(&mut self) -> Result<Vec<[u8; 16]>, StoreError> {
-        self.trim_unverified()?;
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT DISTINCT u.source FROM unverified u WHERE u.identity = ?1 \
-                 AND EXISTS (SELECT 1 FROM messages m WHERE m.identity = u.identity \
-                 AND m.id = u.id AND m.direction = 0 AND m.verification = 0)",
-            )
-            .map_err(|e| self.failed(e))?;
-        let rows = statement
-            .query_map(params![&self.identity[..]], |row| row.get::<_, Vec<u8>>(0))
-            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-            .map(|rows| self.read(rows))
-            .map_err(|e| self.failed(e))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|source| <[u8; 16]>::try_from(source.as_slice()).ok())
-            .collect())
-    }
-
-    /// Up to `limit` kept messages of `source` still waiting on its key,
-    /// oldest first.
-    pub fn unverified_from(
-        &self,
-        source: &[u8; 16],
-        limit: usize,
-    ) -> Result<Vec<Held>, StoreError> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT u.id, u.packed FROM unverified u \
-                 WHERE u.identity = ?1 AND u.source = ?2 \
-                 AND EXISTS (SELECT 1 FROM messages m WHERE m.identity = u.identity \
-                 AND m.id = u.id AND m.direction = 0 AND m.verification = 0) \
-                 ORDER BY u.rowid LIMIT ?3",
-            )
-            .map_err(|e| self.failed(e))?;
-        let rows = statement
-            .query_map(
-                params![&self.identity[..], &source[..], limit as i64],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-            .map(|rows| self.read(rows))
-            .map_err(|e| self.failed(e))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id, packed)| {
-                Some((<[u8; 32]>::try_from(id.as_slice()).ok()?, *source, packed))
-            })
-            .collect())
+            .map(|_| ())
+            .map_err(|e| self.failed(e))
     }
 
     /// Every kept message still waiting on its sender's key. One whose
@@ -4583,7 +4475,7 @@ fn leg_of(code: i64) -> Option<Leg> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     const US: [u8; 16] = [0x01; 16];
@@ -7068,173 +6960,6 @@ pub(crate) mod tests {
                 pages.iter().any(|p| p.dest_hash == [0x7c; 16]),
                 "Ok from the store must mean the page is there"
             );
-        }
-    }
-
-    impl Store {
-        /// A received unverified message from `peer` and its kept bytes.
-        pub(crate) fn keep_test_message(&mut self, peer: [u8; 16], key: u64, packed: &[u8]) {
-            let mut received = message(key, false, "who?");
-            received.signature = Signature::Unverified;
-            put(self, peer, received);
-            self.keep_unverified(&id_of(key), &peer, packed)
-                .expect("keep");
-        }
-    }
-
-    /// The id [`Store::keep_test_message`] gives `key`.
-    pub(crate) fn test_message_id(key: u64) -> [u8; 32] {
-        id_of(key)
-    }
-
-    fn made_up_source(n: u32) -> [u8; 16] {
-        let mut source = [0xEE; 16];
-        source[..4].copy_from_slice(&n.to_be_bytes());
-        source
-    }
-
-    /// Audit of order 2005: 10,000 made-up senders leave a bounded table
-    /// across a restart, every message still in the history, and the start
-    /// reads senders rather than every kept message.
-    #[test]
-    fn ten_thousand_made_up_sources_leave_a_bounded_table_and_every_message() {
-        let home = tempfile::tempdir().expect("home");
-        let mut store = Store::open_in(home.path(), US).expect("fresh");
-        // Ten thousand commits: what is measured is the bound, not the disk.
-        store
-            .conn
-            .execute_batch("PRAGMA synchronous = OFF")
-            .expect("pragma");
-        for n in 0..10_000u32 {
-            store.keep_test_message(made_up_source(n), u64::from(n) + 1, &[7; 64]);
-        }
-        drop(store);
-        let mut store = Store::open_in(home.path(), US).expect("reopen");
-        let sources = store.unverified_sources().expect("sources");
-        assert_eq!(sources.len(), UNVERIFIED_MAX_ROWS);
-        assert!(
-            sources.contains(&made_up_source(9_999)),
-            "the newest row stays"
-        );
-        assert!(
-            !sources.contains(&made_up_source(0)),
-            "the oldest row is the one evicted on a tie"
-        );
-        let kept: i64 = store
-            .conn
-            .query_row("SELECT COUNT(*) FROM unverified", [], |row| row.get(0))
-            .expect("count");
-        assert_eq!(kept as usize, UNVERIFIED_MAX_ROWS);
-        let messages: i64 = store
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE verification = 0",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count");
-        assert_eq!(messages, 10_000, "an evicted row's message is not lost");
-    }
-
-    /// The eviction rule: the sender holding the most rows pays first, so
-    /// one loud sender cannot push out a quiet one.
-    #[test]
-    fn the_sender_with_the_most_kept_rows_is_evicted_first() {
-        let home = tempfile::tempdir().expect("home");
-        let mut store = Store::open_in(home.path(), US).expect("fresh");
-        store
-            .conn
-            .execute_batch("PRAGMA synchronous = OFF")
-            .expect("pragma");
-        store.keep_test_message(ALICE, 1, &[1; 8]);
-        for n in 0..UNVERIFIED_MAX_ROWS as u64 {
-            store.keep_test_message(BOB, n + 2, &[2; 8]);
-        }
-        assert_eq!(
-            store.unverified_from(&ALICE, 8).expect("alice").len(),
-            1,
-            "the quiet sender keeps its one row"
-        );
-        assert_eq!(
-            store
-                .unverified_from(&BOB, UNVERIFIED_MAX_ROWS)
-                .expect("bob")
-                .len(),
-            UNVERIFIED_MAX_ROWS - 1
-        );
-    }
-
-    /// The byte bound holds as well as the row bound.
-    #[test]
-    fn the_kept_bytes_stay_under_their_bound() {
-        let home = tempfile::tempdir().expect("home");
-        let mut store = Store::open_in(home.path(), US).expect("fresh");
-        let big = vec![3u8; 1024 * 1024];
-        for n in 0..(UNVERIFIED_MAX_BYTES / (1024 * 1024)) as u64 + 4 {
-            store.keep_test_message(made_up_source(n as u32), n + 1, &big);
-        }
-        let bytes: i64 = store
-            .conn
-            .query_row("SELECT SUM(LENGTH(packed)) FROM unverified", [], |row| {
-                row.get(0)
-            })
-            .expect("sum");
-        assert!(bytes <= UNVERIFIED_MAX_BYTES, "{bytes}");
-    }
-
-    /// Audit of order 2005: a restart with 1,000 made-up senders settles the
-    /// one sender whose key is known, wherever its row lies in the order.
-    #[test]
-    fn a_restart_settles_a_known_sender_at_every_position_of_the_row_order() {
-        use crate::engine::Engine;
-        use crate::home::runner::kept_page;
-        use crate::outbox::{Command, OutboxEvent};
-        use leviculum_core::node::NodeCoreBuilder;
-        use leviculum_core::{Identity, Storage as _};
-        use leviculum_std::driver::{StdClock, StdStorage};
-
-        let home = tempfile::tempdir().expect("home");
-        let mut store = Store::open_in(home.path(), US).expect("fresh");
-        for n in 0..=1_000u32 {
-            store.keep_test_message(made_up_source(n), u64::from(n) + 1, &[7; 8]);
-        }
-        let sources = store.unverified_sources().expect("sources");
-        assert_eq!(sources.len(), 1_001);
-        let key = leviculum_std::generate_identity();
-        let dir = tempfile::tempdir().expect("core dir");
-        for position in 0..=1_000usize {
-            let known = sources[position];
-            let mut core = NodeCoreBuilder::new().enable_transport(false).build(
-                rand_core::OsRng,
-                StdClock::new(),
-                StdStorage::new(dir.path()).expect("storage"),
-            );
-            let public = Identity::from_public_key_bytes(&key.public_key_bytes()).expect("public");
-            core.storage_mut().set_identity(known, public);
-            let mut engine = Engine::new(leviculum_std::generate_identity(), b"t".to_vec());
-            engine.submit(Command::KeptSources {
-                sources: sources.clone(),
-            });
-            let now = core.now_ms();
-            let _ = engine.on_tick(&mut core, now);
-            let events: Vec<_> = core::iter::from_fn(|| engine.next_event()).collect();
-            let first = events
-                .iter()
-                .find(|event| matches!(event, OutboxEvent::KeptReadable { .. }))
-                .expect("a sender is named");
-            assert_eq!(
-                first,
-                &OutboxEvent::KeptReadable { source: known },
-                "the known sender goes first at position {position}"
-            );
-            for command in kept_page(&store, first) {
-                engine.submit(command);
-            }
-            let _ = engine.on_tick(&mut core, now + 1);
-            let settled = core::iter::from_fn(|| engine.next_event()).any(
-                |event| matches!(event, OutboxEvent::Verified { source, .. } if source == known),
-            );
-            assert!(settled, "position {position} did not settle");
         }
     }
 }

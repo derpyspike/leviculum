@@ -106,11 +106,6 @@ pub enum Command {
         source: [u8; 16],
         packed: Vec<u8>,
     },
-    /// The senders of the messages the store keeps unverified, read at
-    /// start instead of the messages themselves. The engine answers
-    /// [`OutboxEvent::KeptReadable`] for every sender whose key it knows,
-    /// and for as many of the others as it can ask for.
-    KeptSources { sources: Vec<[u8; 16]> },
     /// Take in one message pulled from the home node, packed as it came
     /// (`docs/src/concepts/loquax-home-node.md`): it is reported as
     /// [`OutboxEvent::Received`], its signature checked against its
@@ -383,10 +378,6 @@ pub enum OutboxEvent {
         source: [u8; 16],
         valid: bool,
     },
-    /// The store may keep messages of `source` that are not in the engine's
-    /// bounded lists, and they can be checked now: the store's owner hands
-    /// the next page back as [`Command::Verify`].
-    KeptReadable { source: [u8; 16] },
     /// A peer announced its delivery destination. `name` is the display
     /// name as the reference reads it from the app data
     /// (`LXMF.display_name_from_app_data`; [`crate::names::from_app_data`]),

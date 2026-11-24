@@ -43,7 +43,7 @@
 //! resume path exists, this is where it goes.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -152,29 +152,15 @@ const UNHEARD_MAX_PATH_REQUESTS: u32 = 8;
 /// bounded across senders and not only per sender (12 a minute).
 const UNHEARD_REQUEST_SPACING_MS: u64 = 5_000;
 
-/// How many senders are asked for at once. A new one past this displaces the
-/// sender already given up on longest ago, else the one held longest. A
-/// displaced sender is no longer asked for; its messages move to the spill
-/// list and still settle when its key arrives.
+/// How many senders are held at once. A new one past this displaces the
+/// sender already given up on longest ago, else the one held longest. What
+/// is displaced leaves memory only: the store keeps the message unverified
+/// and the next start offers it again.
 const UNHEARD_MAX_SOURCES: usize = 256;
 
-/// How many messages of one sender wait in its entry. Further ones go to the
-/// spill list.
+/// How many messages of one sender are held for checking. Further ones stay
+/// unverified in the store until the next start.
 const UNHEARD_MAX_MESSAGES: usize = 32;
-
-/// How many messages the spill list holds. Past this, or past
-/// [`UNHEARD_MAX_BYTES`], the oldest leaves memory. The store still keeps it,
-/// and [`OutboxEvent::KeptReadable`] brings it back when its key arrives.
-const UNHEARD_MAX_SPILLED: usize = 1_024;
-
-/// The most packed bytes held for checking, across all senders and the spill
-/// list. A single message can be 1 MB, so the counts alone would allow 8 GB.
-const UNHEARD_MAX_BYTES: usize = 4 * 1024 * 1024;
-
-/// How many settled message ids are remembered, so a page the store hands
-/// back again (its write failed) ends instead of settling for ever. Larger
-/// than one page of [`crate::home::runner::KEPT_PAGE`].
-const SETTLED_REMEMBERED: usize = 256;
 
 /// How long an unanswered resolve keeps asking before it ends with
 /// [`OutboxEvent::Unresolved`] (order 2005). With the backoff of
@@ -309,13 +295,6 @@ impl Unheard {
     }
 }
 
-/// A held message that left its sender's entry, or never fitted it.
-struct Spilled {
-    message_id: [u8; 32],
-    source: [u8; 16],
-    packed: Vec<u8>,
-}
-
 /// A selection waiting for the daemon's announce replays.
 struct PendingSelection {
     routes: Vec<Route>,
@@ -407,19 +386,6 @@ pub struct Engine {
     unheard_seq: u64,
     /// When the next unheard sender may be asked for, across all of them.
     unheard_next_request_ms: u64,
-    /// Held messages outside their sender's entry, oldest first.
-    spilled: VecDeque<Spilled>,
-    /// The ids in `spilled`, for the check that holds a message once.
-    spilled_ids: BTreeSet<[u8; 32]>,
-    /// Packed bytes across `unheard` and `spilled`.
-    held_bytes: usize,
-    /// The store may hold messages these lists do not: one left memory, or
-    /// the start named senders instead of handing over every message.
-    kept_beyond_memory: bool,
-    /// Senders to answer with [`OutboxEvent::KeptReadable`] on this tick.
-    kept_due: BTreeSet<[u8; 16]>,
-    /// The ids settled last, oldest first ([`SETTLED_REMEMBERED`]).
-    settled_recently: VecDeque<[u8; 32]>,
     /// Whether every received message is also handed out packed
     /// ([`OutboxEvent::Packed`]): a home node archives it as it came.
     hands_out_packed: bool,
@@ -468,12 +434,6 @@ impl Engine {
             unheard: BTreeMap::new(),
             unheard_seq: 0,
             unheard_next_request_ms: 0,
-            spilled: VecDeque::new(),
-            spilled_ids: BTreeSet::new(),
-            held_bytes: 0,
-            kept_beyond_memory: false,
-            kept_due: BTreeSet::new(),
-            settled_recently: VecDeque::new(),
             hands_out_packed: false,
             undecryptable: 0,
             says_home: false,
@@ -778,9 +738,6 @@ impl Engine {
                     name,
                     path_response: path_response || self.replayed == Some(destination),
                 });
-                if self.kept_beyond_memory {
-                    self.kept_due.insert(destination);
-                }
             }
             RouterEvent::PropagationSyncComplete(result) => {
                 self.emit(OutboxEvent::SyncDone {
@@ -879,8 +836,7 @@ impl Engine {
                     message_id,
                     source,
                     packed,
-                } => self.take_kept(core, message_id, source, packed),
-                Command::KeptSources { sources } => self.kept_sources(core, sources),
+                } => self.hold(message_id, source, packed),
                 Command::Ingest { packed } => self.ingest(core, ready.address, &packed),
                 Command::Announce => self.announced = false,
                 Command::SendPacked { packed, via } => {
@@ -1094,8 +1050,7 @@ impl Engine {
                     message_id,
                     source,
                     packed,
-                } => self.take_kept(core, message_id, source, packed),
-                Command::KeptSources { sources } => self.kept_sources(core, sources),
+                } => self.hold(message_id, source, packed),
                 Command::Send(_) => self.emit(OutboxEvent::Refused {
                     detail: CLIENT_SENDS.to_string(),
                 }),
@@ -1693,15 +1648,6 @@ impl Engine {
 
     /// Hold one received message until its sender's key is known.
     fn hold(&mut self, message_id: [u8; 32], source: [u8; 16], packed: Vec<u8>) {
-        if self.settled_recently.contains(&message_id)
-            || self.spilled_ids.contains(&message_id)
-            || self
-                .unheard
-                .get(&source)
-                .is_some_and(|held| held.messages.iter().any(|(id, _)| *id == message_id))
-        {
-            return;
-        }
         if !self.unheard.contains_key(&source) && self.unheard.len() >= UNHEARD_MAX_SOURCES {
             let displaced = self
                 .unheard
@@ -1714,11 +1660,7 @@ impl Engine {
                 })
                 .map(|(key, _)| *key);
             if let Some(displaced) = displaced {
-                if let Some(held) = self.unheard.remove(&displaced) {
-                    for (message_id, packed) in held.messages {
-                        self.spill(message_id, displaced, packed);
-                    }
-                }
+                self.unheard.remove(&displaced);
             }
         }
         let held_seq = self.unheard_seq;
@@ -1731,107 +1673,10 @@ impl Engine {
         if unheard.held_seq == held_seq {
             self.unheard_seq += 1;
         }
-        self.held_bytes += packed.len();
-        if unheard.messages.len() < UNHEARD_MAX_MESSAGES {
-            unheard.messages.push((message_id, packed));
-        } else {
-            self.spill(message_id, source, packed);
-        }
-        self.shed_held();
-    }
-
-    /// Put an already counted message on the spill list.
-    fn spill(&mut self, message_id: [u8; 32], source: [u8; 16], packed: Vec<u8>) {
-        self.spilled_ids.insert(message_id);
-        self.spilled.push_back(Spilled {
-            message_id,
-            source,
-            packed,
-        });
-    }
-
-    /// Bring the held messages back under their bounds: the oldest spilled
-    /// first, then the oldest message of the sender held longest. What goes
-    /// here stays in the store, and [`OutboxEvent::KeptReadable`] brings it
-    /// back when its key arrives.
-    fn shed_held(&mut self) {
-        while self.spilled.len() > UNHEARD_MAX_SPILLED || self.held_bytes > UNHEARD_MAX_BYTES {
-            self.kept_beyond_memory = true;
-            if let Some(oldest) = self.spilled.pop_front() {
-                self.spilled_ids.remove(&oldest.message_id);
-                self.held_bytes -= oldest.packed.len();
-                continue;
-            }
-            let longest_held = self
-                .unheard
-                .iter_mut()
-                .filter(|(_, held)| !held.messages.is_empty())
-                .min_by_key(|(_, held)| held.held_seq);
-            let Some((_, held)) = longest_held else {
-                break;
-            };
-            let (_, packed) = held.messages.remove(0);
-            self.held_bytes -= packed.len();
-        }
-    }
-
-    /// One message the store handed over: checked at once when its sender's
-    /// key is known, so a known sender never competes for a bounded list.
-    fn take_kept<R: CryptoRngCore, C: CoreClock, S: Storage>(
-        &mut self,
-        core: &NodeCore<R, C, S>,
-        message_id: [u8; 32],
-        source: [u8; 16],
-        packed: Vec<u8>,
-    ) {
-        if self.settled_recently.contains(&message_id) {
-            return;
-        }
-        match core.storage().get_identity(&source) {
-            Some(identity) => {
-                let valid = reverify(&packed, identity) == Verification::Valid;
-                self.settle(message_id, source, valid);
-            }
-            None => self.hold(message_id, source, packed),
-        }
-    }
-
-    /// The senders of the store's kept messages, at start: every one whose
-    /// key is known is answered, then as many others as can be asked for.
-    fn kept_sources<R: CryptoRngCore, C: CoreClock, S: Storage>(
-        &mut self,
-        core: &NodeCore<R, C, S>,
-        sources: Vec<[u8; 16]>,
-    ) {
-        if sources.is_empty() {
-            return;
-        }
-        self.kept_beyond_memory = true;
-        let (known, unknown): (Vec<_>, Vec<_>) = sources
-            .into_iter()
-            .partition(|source| core.storage().get_identity(source).is_some());
-        for source in known
-            .into_iter()
-            .chain(unknown.into_iter().take(UNHEARD_MAX_SOURCES))
+        if unheard.messages.len() < UNHEARD_MAX_MESSAGES
+            && !unheard.messages.iter().any(|(id, _)| *id == message_id)
         {
-            self.emit(OutboxEvent::KeptReadable { source });
-        }
-    }
-
-    /// One held message's verdict.
-    fn settle(&mut self, message_id: [u8; 32], source: [u8; 16], valid: bool) {
-        if self.settled_recently.len() >= SETTLED_REMEMBERED {
-            self.settled_recently.pop_front();
-        }
-        self.settled_recently.push_back(message_id);
-        crate::events::verify_result(&source, &message_id, valid);
-        self.emit(OutboxEvent::Verified {
-            message_id,
-            source,
-            valid,
-        });
-        if self.kept_beyond_memory {
-            self.kept_due.insert(source);
+            unheard.messages.push((message_id, packed));
         }
     }
 
@@ -1870,45 +1715,30 @@ impl Engine {
         now_ms: u64,
     ) -> Vec<[u8; 16]> {
         let mut due = Vec::new();
+        if self.unheard.is_empty() {
+            return due;
+        }
         let sources: Vec<[u8; 16]> = self.unheard.keys().copied().collect();
         for source in sources {
             if let Some(identity) = core.storage().get_identity(&source) {
-                let verdicts: Vec<([u8; 32], bool, usize)> = self
+                let verdicts: Vec<([u8; 32], bool)> = self
                     .unheard
                     .remove(&source)
                     .map(|unheard| unheard.messages)
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|(id, packed)| {
-                        (
-                            id,
-                            reverify(&packed, identity) == Verification::Valid,
-                            packed.len(),
-                        )
-                    })
+                    .map(|(id, packed)| (id, reverify(&packed, identity) == Verification::Valid))
                     .collect();
-                for (message_id, valid, bytes) in verdicts {
-                    self.held_bytes -= bytes;
-                    self.settle(message_id, source, valid);
+                for (message_id, valid) in verdicts {
+                    crate::events::verify_result(&source, &message_id, valid);
+                    self.emit(OutboxEvent::Verified {
+                        message_id,
+                        source,
+                        valid,
+                    });
                 }
+                continue;
             }
-        }
-        for held in core::mem::take(&mut self.spilled) {
-            match core.storage().get_identity(&held.source) {
-                Some(identity) => {
-                    let valid = reverify(&held.packed, identity) == Verification::Valid;
-                    self.spilled_ids.remove(&held.message_id);
-                    self.held_bytes -= held.packed.len();
-                    self.settle(held.message_id, held.source, valid);
-                }
-                None => self.spilled.push_back(held),
-            }
-        }
-        for source in core::mem::take(&mut self.kept_due) {
-            self.emit(OutboxEvent::KeptReadable { source });
-        }
-        if self.unheard.is_empty() {
-            return due;
         }
         if now_ms < self.unheard_next_request_ms {
             return due;
@@ -2389,15 +2219,6 @@ impl Engine {
                 .values()
                 .map(Unheard::heap_bytes)
                 .sum::<usize>()
-            + vec_deque_bytes(&self.spilled)
-            + self
-                .spilled
-                .iter()
-                .map(|held| held.packed.capacity())
-                .sum::<usize>()
-            + self.spilled_ids.len() * core::mem::size_of::<[u8; 32]>()
-            + self.kept_due.len() * core::mem::size_of::<[u8; 16]>()
-            + vec_deque_bytes(&self.settled_recently)
             + btree_map_bytes(&self.recipients);
         crate::outbox::EngineCensus {
             seq,
@@ -4627,247 +4448,5 @@ mod tests {
         engine.submit(Command::Census { seq: 42 });
         let _ = engine.on_tick(&mut core, now_ms);
         assert_eq!(census_seq(drain(&mut engine)), 42);
-    }
-
-    /// Audit of order 2005: made-up sources displace a real sender from the
-    /// list of those being asked for, and its message still gets its
-    /// verdict in this run when the key arrives.
-    #[test]
-    fn audit_a_sender_displaced_by_made_up_sources_still_settles_when_its_key_arrives() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut core = core(dir.path());
-        let mut engine = engine();
-        let sender = leviculum_std::generate_identity();
-        let source = delivery_address(&sender).expect("address");
-        engine.submit(Command::Verify {
-            message_id: [0x52; 32],
-            source,
-            packed: vec![0; 8],
-        });
-        for n in 0..UNHEARD_MAX_SOURCES as u32 {
-            let mut made_up = [0xEE; 16];
-            made_up[..4].copy_from_slice(&n.to_be_bytes());
-            let mut message_id = [0x53; 32];
-            message_id[..4].copy_from_slice(&n.to_be_bytes());
-            engine.submit(Command::Verify {
-                message_id,
-                source: made_up,
-                packed: vec![0; 8],
-            });
-        }
-        let start = core.now_ms();
-        let _ = engine.on_tick(&mut core, start);
-        let _ = drain(&mut engine);
-        let public =
-            Identity::from_public_key_bytes(&sender.public_key_bytes()).expect("public key");
-        core.storage_mut().set_identity(source, public);
-        let _ = engine.on_tick(&mut core, start + 1_000);
-        assert!(
-            drain(&mut engine).iter().any(|event| matches!(
-                event,
-                OutboxEvent::Verified { message_id, .. } if *message_id == [0x52; 32]
-            )),
-            "made-up sources cost a real sender its verdict"
-        );
-    }
-
-    /// Audit of order 2005: a sender's message past the per-sender cap
-    /// settles with the others.
-    #[test]
-    fn audit_every_message_of_a_sender_settles_when_its_key_arrives() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut core = core(dir.path());
-        let mut engine = engine();
-        let sender = leviculum_std::generate_identity();
-        let source = delivery_address(&sender).expect("address");
-        let messages = UNHEARD_MAX_MESSAGES + 1;
-        for n in 0..messages as u64 {
-            let mut message_id = [0x54; 32];
-            message_id[..8].copy_from_slice(&n.to_be_bytes());
-            engine.submit(Command::Verify {
-                message_id,
-                source,
-                packed: vec![0; 8],
-            });
-        }
-        let start = core.now_ms();
-        let _ = engine.on_tick(&mut core, start);
-        let _ = drain(&mut engine);
-        let public =
-            Identity::from_public_key_bytes(&sender.public_key_bytes()).expect("public key");
-        core.storage_mut().set_identity(source, public);
-        let _ = engine.on_tick(&mut core, start + 1_000);
-        let settled = drain(&mut engine)
-            .iter()
-            .filter(|event| matches!(event, OutboxEvent::Verified { .. }))
-            .count();
-        assert_eq!(
-            settled, messages,
-            "a message stayed unverified with its key known"
-        );
-    }
-
-    /// Audit of order 2005, second auditor: one real message followed by
-    /// `UNHEARD_MAX_SOURCES` forged senders still gets its verdict.
-    #[test]
-    fn audit_a_flood_of_made_up_senders_does_not_strand_a_real_message() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut core = core(dir.path());
-        let mut engine = engine();
-        let sender = leviculum_std::generate_identity();
-        let source = delivery_address(&sender).expect("address");
-        let real_id = [0x51; 32];
-        engine.submit(Command::Verify {
-            message_id: real_id,
-            source,
-            packed: vec![0; 8],
-        });
-        for n in 0..UNHEARD_MAX_SOURCES as u32 {
-            let mut forged = [0xAC; 16];
-            forged[..4].copy_from_slice(&n.to_be_bytes());
-            let mut message_id = [0x52; 32];
-            message_id[..4].copy_from_slice(&n.to_be_bytes());
-            engine.submit(Command::Verify {
-                message_id,
-                source: forged,
-                packed: vec![0; 8],
-            });
-        }
-        let start = core.now_ms();
-        let _ = engine.on_tick(&mut core, start);
-        let _ = drain(&mut engine);
-        let public =
-            Identity::from_public_key_bytes(&sender.public_key_bytes()).expect("public key");
-        core.storage_mut().set_identity(source, public);
-        let _ = engine.on_tick(&mut core, start + 1_000);
-        assert!(
-            drain(&mut engine).iter().any(|event| matches!(
-                event,
-                OutboxEvent::Verified { message_id, .. } if *message_id == real_id
-            )),
-            "the real sender's key arrived and its message got no verdict"
-        );
-    }
-
-    /// What the lists account for, summed from the lists themselves.
-    fn held_total(engine: &Engine) -> usize {
-        engine
-            .unheard
-            .values()
-            .flat_map(|held| held.messages.iter())
-            .map(|(_, packed)| packed.len())
-            .sum::<usize>()
-            + engine
-                .spilled
-                .iter()
-                .map(|held| held.packed.len())
-                .sum::<usize>()
-    }
-
-    /// Audit of order 2005, second auditor: the held bytes have a bound
-    /// across all senders. A message shed past it stays in the store and
-    /// gets its verdict when its sender's announce brings the key.
-    #[cfg(feature = "history")]
-    #[test]
-    fn held_bytes_stay_bounded_and_the_store_brings_a_shed_message_back() {
-        use leviculum_core::transport::InterfaceId;
-        const MEGABYTE: usize = 1024 * 1024;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let home = tempfile::tempdir().expect("home");
-        let mut core = core(dir.path());
-        let mut engine = engine();
-        let mut store = crate::store::Store::open_in(home.path(), [1; 16]).expect("store");
-        let start = core.now_ms();
-        let _ = engine.on_tick(&mut core, start);
-        let _ = drain(&mut engine);
-
-        let sender = leviculum_std::generate_identity();
-        let source = delivery_address(&sender).expect("address");
-        store.keep_test_message(source, 1, &vec![1; MEGABYTE]);
-        let real_id = crate::store::tests::test_message_id(1);
-        engine.submit(Command::Verify {
-            message_id: real_id,
-            source,
-            packed: vec![1; MEGABYTE],
-        });
-        for n in 0..8u32 {
-            let mut forged = [0xAD; 16];
-            forged[..4].copy_from_slice(&n.to_be_bytes());
-            let mut message_id = [0x57; 32];
-            message_id[..4].copy_from_slice(&n.to_be_bytes());
-            engine.submit(Command::Verify {
-                message_id,
-                source: forged,
-                packed: vec![2; MEGABYTE],
-            });
-        }
-        let _ = engine.on_tick(&mut core, start + 1);
-        assert!(
-            engine.held_bytes <= UNHEARD_MAX_BYTES,
-            "{}",
-            engine.held_bytes
-        );
-        assert_eq!(engine.held_bytes, held_total(&engine));
-        assert!(
-            !engine.unheard[&source]
-                .messages
-                .iter()
-                .any(|(id, _)| *id == real_id),
-            "positive control: the oldest message was shed"
-        );
-        let _ = drain(&mut engine);
-
-        let app_data = leviculum_lxmf::announce::delivery(Some(b"real"), None);
-        let bytes = announce_bytes(&sender, "lxmf", &["delivery"], &app_data);
-        let out = core.handle_packet(InterfaceId(0), &bytes);
-        for event in &out.events {
-            let _ = engine.on_event(&mut core, event);
-        }
-        let mut settled = false;
-        for tick in 2..6 {
-            let _ = engine.on_tick(&mut core, start + tick);
-            for event in drain(&mut engine) {
-                settled |= matches!(
-                    &event,
-                    OutboxEvent::Verified { message_id, .. } if *message_id == real_id
-                );
-                crate::home::runner::keep_signature(&mut store, &event);
-                for command in crate::home::runner::kept_page(&store, &event) {
-                    engine.submit(command);
-                }
-            }
-        }
-        assert!(settled, "the shed message got no verdict");
-        assert!(store.unverified().expect("rows").is_empty());
-        assert_eq!(engine.held_bytes, held_total(&engine));
-    }
-
-    /// A store that keeps handing the same page back (its write failed)
-    /// costs one verdict per message and then ends.
-    #[test]
-    fn a_page_the_store_hands_back_again_settles_once() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut core = core(dir.path());
-        let mut engine = engine();
-        let sender = leviculum_std::generate_identity();
-        let source = delivery_address(&sender).expect("address");
-        let public =
-            Identity::from_public_key_bytes(&sender.public_key_bytes()).expect("public key");
-        core.storage_mut().set_identity(source, public);
-        let start = core.now_ms();
-        let mut verdicts = 0;
-        for tick in 0..4 {
-            engine.submit(Command::Verify {
-                message_id: [0x58; 32],
-                source,
-                packed: vec![0; 8],
-            });
-            let _ = engine.on_tick(&mut core, start + tick);
-            verdicts += drain(&mut engine)
-                .iter()
-                .filter(|event| matches!(event, OutboxEvent::Verified { .. }))
-                .count();
-        }
-        assert_eq!(verdicts, 1);
     }
 }

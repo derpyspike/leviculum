@@ -892,11 +892,6 @@ impl Shell {
                 continue;
             }
             runner::keep_signature(&mut self.store, &event);
-            for command in runner::kept_page(&self.store, &event) {
-                if self.fanout.submit(command).is_err() {
-                    break;
-                }
-            }
             self.apply(UiEvent::Engine(event));
             if let Some(destination) = named {
                 runner::keep_name(&mut self.store, &self.model.names, destination);
@@ -1888,7 +1883,7 @@ pub(crate) async fn start(
                 .map_err(|error| crate::failure(error, "locked"))?,
         ),
     };
-    let mut store = Store::open_in(&home, address).map_err(|error| crate::no_store(&error))?;
+    let store = Store::open_in(&home, address).map_err(|error| crate::no_store(&error))?;
     // The start reads the summaries, not the bodies (1490, schema 17):
     // each conversation's page loads when it opens, through the same
     // store reads the scrollback uses.
@@ -1900,7 +1895,7 @@ pub(crate) async fn start(
                 store.names()?,
                 store.last_key()?,
                 store.positions()?,
-                store.unverified_sources()?,
+                store.unverified()?,
                 store.fixes_between(None, i64::MIN, i64::MAX)?,
                 store.pn_asks()?,
                 store.owed_petnames()?,
@@ -2014,12 +2009,21 @@ pub(crate) async fn start(
         owed_petnames,
         owed_peer_states,
     ) = history;
-    // The senders of what an earlier run kept unverified: the engine names
-    // those it can check, and the fold hands their messages over a page at
-    // a time. A gone engine shows at the first pump.
-    let _ = attached.outbox.submit(Command::KeptSources {
-        sources: unverified,
-    });
+    // The messages an earlier run kept unverified: the engine checks each
+    // once its sender's key is known, and asks for it until then.
+    for (message_id, source, packed) in unverified {
+        if attached
+            .outbox
+            .submit(Command::Verify {
+                message_id,
+                source,
+                packed,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
     for (peer, name) in &names {
         model.names.remember(*peer, name);
     }
