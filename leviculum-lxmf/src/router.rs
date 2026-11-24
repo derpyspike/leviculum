@@ -1072,23 +1072,9 @@ impl LxmfRouter {
             }
         } else {
             output.core.merge(self.node.cancel_outbound(node, id));
-            self.release_want_unless_queued(&entry);
         }
         self.apply_deadline(&mut output.core);
         Ok(self.finish_output(output))
-    }
-
-    /// `ended` has left the queue: unless another message still goes to its
-    /// destination over a link, nothing accounts for a link opened there.
-    fn release_want_unless_queued(&mut self, ended: &OutboundEntry) {
-        let destination = ended.message().destination_hash;
-        let still_wanted = self.outbound.values().any(|entry| {
-            entry.message().destination_hash == destination
-                && entry.message().method != DeliveryMethod::Propagated
-        });
-        if !still_wanted {
-            self.node.release_want(&DestinationHash::new(destination));
-        }
     }
 
     /// Attach a generated PoW or ticket stamp to a queued outbound message.
@@ -1967,7 +1953,6 @@ impl LxmfRouter {
                     message_id: id,
                     state: MessageState::Failed,
                 });
-                self.release_want_unless_queued(&entry);
                 continue;
             }
             if let Some(target_cost) = entry

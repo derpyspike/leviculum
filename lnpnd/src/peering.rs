@@ -875,6 +875,18 @@ impl PeeringRuntime {
         let Ok(announce) = PropagationNodeAnnounce::decode(app_data) else {
             return;
         };
+        // The announced display name (`PN_META_NAME` in the metadata map),
+        // kept for the control stats' per-peer `name` field.
+        for (key, raw) in &announce.metadata {
+            if *key == leviculum_lxmf::PN_META_NAME {
+                let mut position = 0;
+                if let Ok(bytes) = leviculum_lxmf::msgpack::read_bin(raw, &mut position) {
+                    if let Ok(name) = String::from_utf8(bytes.to_vec()) {
+                        self.names.insert(destination_hash, name);
+                    }
+                }
+            }
+        }
         // The path-response gate is the peer table's own
         // (`PeerTable::handle_announce`, Codeberg #417): the board's role
         // reads the same rule out of the same place, so neither host can
@@ -884,22 +896,6 @@ impl PeeringRuntime {
         let change =
             self.table
                 .handle_announce(destination_hash, &announce, hops, now, is_path_response);
-        // The announced display name (`PN_META_NAME` in the metadata map),
-        // kept for the control stats' per-peer `name` field, so for a peer in
-        // the table and nobody else: the table's bound is the bound on the
-        // names, and any node on the mesh can announce one.
-        if self.table.get(&destination_hash).is_some() {
-            for (key, raw) in &announce.metadata {
-                if *key == leviculum_lxmf::PN_META_NAME {
-                    let mut position = 0;
-                    if let Ok(bytes) = leviculum_lxmf::msgpack::read_bin(raw, &mut position) {
-                        if let Ok(name) = String::from_utf8(bytes.to_vec()) {
-                            self.names.insert(destination_hash, name);
-                        }
-                    }
-                }
-            }
-        }
         // The identity arrived with the announce; keep its public keys
         // (and hash, for the peering-key material, `LXMPeer.py:258`) with
         // the peer itself (#388 pass 3), so recall does not depend on the
@@ -927,7 +923,6 @@ impl PeeringRuntime {
                 // The reference forgets an unpeered `LXMPeer` with its
                 // counters; a later re-peering starts from zero.
                 self.traffic.remove(&destination_hash);
-                self.names.remove(&destination_hash);
                 self.log_peer("drop", &destination_hash, drop_reason_name(reason));
             }
             PeerChange::Declined(reason) => self.log_decline(&destination_hash, reason),
@@ -2397,62 +2392,6 @@ mod tests {
         );
         assert_eq!(runtime.peer_count(), cursors.len());
         runtime
-    }
-
-    fn named_announce(enabled: bool, peering_cost: u64) -> Vec<u8> {
-        let mut name = Vec::new();
-        leviculum_lxmf::msgpack::bin(&mut name, b"a node");
-        leviculum_lxmf::propagation::PropagationNodeAnnounce {
-            legacy_support: false,
-            timebase: unix_secs(),
-            enabled,
-            transfer_limit_kb: 256,
-            sync_limit_kb: 10_240,
-            stamp_cost: 13,
-            stamp_cost_flexibility: 2,
-            peering_cost,
-            metadata: vec![(leviculum_lxmf::PN_META_NAME, name)],
-        }
-        .encode()
-        .expect("announce encodes")
-    }
-
-    /// Order 2005 item 6: a name is kept for a peer in the table and for
-    /// nobody else, so the table's own bound is the bound on the names, and
-    /// a peer that leaves takes its name along.
-    #[test]
-    fn only_a_peer_in_the_table_keeps_a_name() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut core: Core = NodeCoreBuilder::new().build(
-            rand_core::OsRng,
-            StdClock::new(),
-            StdStorage::new(dir.path()).expect("storage"),
-        );
-        let peer = [0x77; 16];
-        let (events_tx, _events) = std::sync::mpsc::channel();
-        let mut runtime = PeeringRuntime::new(
-            PeeringConfig {
-                static_peers: vec![peer],
-                ..PeeringConfig::default()
-            },
-            Box::new(MemoryPeerStore::default()),
-            leviculum_std::generate_identity(),
-            events_tx,
-        );
-        for n in 0..1_000u16 {
-            let mut stranger = [0x11; 16];
-            stranger[..2].copy_from_slice(&n.to_be_bytes());
-            runtime.on_announce(&mut core, stranger, &named_announce(false, 0), false);
-        }
-        assert!(runtime.names.is_empty(), "{}", runtime.names.len());
-
-        runtime.on_announce(&mut core, peer, &named_announce(true, 0), false);
-        assert!(runtime.names.contains_key(&peer), "a peer keeps its name");
-        runtime.on_announce(&mut core, peer, &named_announce(true, u64::MAX), false);
-        assert!(
-            !runtime.names.contains_key(&peer),
-            "a dropped peer's name left"
-        );
     }
 
     /// A node over a memory store of `messages` appends with random
