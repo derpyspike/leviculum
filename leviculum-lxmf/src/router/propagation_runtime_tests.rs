@@ -2835,3 +2835,30 @@ fn order2034_an_evicted_node_stays_known_and_returns_with_its_announce() {
     let _ = client.absorb_router(selected);
     assert_eq!(client.router.outbound_propagation_node(), Some(server_hash));
 }
+
+/// The table a signed announce from any fresh identity writes to must have
+/// a ceiling. `restore_known_node` and `remember_announce` share the map;
+/// the restore call is used here because 100,000 signed announces are slow.
+#[test]
+fn audit2034_the_known_node_table_has_a_bound() {
+    use leviculum_core::memory_storage::TableCaps;
+    const ENTRIES: u32 = 100_000;
+
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps::local_client());
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    for index in 0..ENTRIES {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        assert!(client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            }));
+    }
+    let known = client.router.known_propagation_nodes().count();
+    assert!(
+        known < ENTRIES as usize,
+        "the known-node table grew to {known} entries without a bound"
+    );
+}
