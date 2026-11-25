@@ -293,12 +293,23 @@ fn a_blackholed_identity_replay_restores_no_key() {
     evicted(&mut node, &raw_a, &a, &mut b);
     let genuine = relayed(&raw_a, PacketContext::PathResponse);
 
+    // The blackhole culls the path along with the key
+    // (`Transport::remove_blackholed_paths`, Transport.py:3494-3513), and
+    // the refused replay installs none.
     node.blackhole_identity(a.identity_hash, None, None);
+    assert!(
+        node.get_path_clone(&a.dest()).is_none(),
+        "the blackhole left a's path installed"
+    );
     feed(&mut node, &genuine);
     assert_eq!(
         key_of(&node, &a.dest()),
         None,
         "a blackholed identity's replay bound its key"
+    );
+    assert!(
+        node.get_path_clone(&a.dest()).is_none(),
+        "a blackholed identity's replay installed a path"
     );
 
     node.unblackhole_identity(&a.identity_hash);
@@ -470,4 +481,155 @@ fn a_stale_echo_of_a_local_client_destination_restores_the_key() {
         "refused as a route"
     );
     assert_eq!(key_of(&node, &a.dest()), Some(a.public_key));
+}
+
+/// Audit 2087 (second auditor): the helper now refreshes the ratchet on
+/// the blob-replay and over-hop arms. A copy whose ratchet bytes were
+/// changed must not replace a stored ratchet on either arm; the genuine
+/// copy restores an expired one. Helpers: `origin`, `relayed`, `pack`,
+/// `flipped`, `node_with_one_identity`, `feed`, `key_of`, `ratchet_of`,
+/// `assert_path_unchanged` (this file).
+#[test]
+fn audit2087_a_forged_ratchet_replaces_no_known_ratchet_on_any_arm() {
+    let mut a = origin("a", true);
+    let mut node = node_with_one_identity(false);
+    let raw_a = a.announce();
+    feed(&mut node, &raw_a);
+    let key = key_of(&node, &a.dest());
+    let ratchet = ratchet_of(&node, &a.dest());
+    assert_eq!(key, Some(a.public_key), "precondition: key learned");
+    assert!(ratchet.is_some(), "precondition: ratchet learned");
+    let before = node.get_path_clone(&a.dest()).expect("precondition: path");
+    let ratchet_at = 64 + 10 + 10;
+
+    let replay_forged = flipped(&relayed(&raw_a, PacketContext::PathResponse), ratchet_at);
+    feed(&mut node, &replay_forged);
+    let mut far = Packet::unpack(&relayed(&raw_a, PacketContext::None)).unwrap();
+    far.hops = 200;
+    let far_genuine = pack(&far);
+    let far_forged = flipped(&far_genuine, ratchet_at);
+    feed(&mut node, &far_forged);
+
+    assert_eq!(
+        ratchet_of(&node, &a.dest()),
+        ratchet,
+        "a forged ratchet replaced the known one"
+    );
+    assert_eq!(
+        key_of(&node, &a.dest()),
+        key,
+        "a forged copy changed the key"
+    );
+    assert_path_unchanged(&node, &a.dest(), &before);
+
+    node.storage_mut().expire_known_ratchets(u64::MAX, 0);
+    assert_eq!(ratchet_of(&node, &a.dest()), None, "precondition: expired");
+    feed(&mut node, &far_forged);
+    assert_eq!(
+        ratchet_of(&node, &a.dest()),
+        None,
+        "a forged over-hop copy bound a ratchet"
+    );
+    feed(&mut node, &far_genuine);
+    assert_eq!(
+        ratchet_of(&node, &a.dest()),
+        ratchet,
+        "control: the genuine over-hop copy gives the ratchet back"
+    );
+}
+
+/// Audit 2087 (second auditor): a blackholed ratcheted identity gets back
+/// neither key nor ratchet from its genuine copies on any arm; lifted, it
+/// gets both. Helpers: `origin`, `evicted`, `relayed`, `pack`,
+/// `node_with_one_identity`, `feed`, `key_of`, `ratchet_of` (this file).
+#[test]
+fn audit2087_a_blackholed_identity_gets_back_neither_key_nor_ratchet() {
+    let mut a = origin("a", true);
+    let mut b = origin("b", false);
+    let mut node = node_with_one_identity(false);
+    let raw_a = a.announce();
+    let _ = evicted(&mut node, &raw_a, &a, &mut b);
+    let ratchet = ratchet_of(&node, &a.dest());
+    assert!(
+        ratchet.is_some(),
+        "precondition: a announces with a ratchet"
+    );
+    node.storage_mut().expire_known_ratchets(u64::MAX, 0);
+    assert_eq!(ratchet_of(&node, &a.dest()), None, "precondition: expired");
+
+    node.blackhole_identity(a.identity_hash, None, None);
+    let mut far = Packet::unpack(&relayed(&raw_a, PacketContext::None)).unwrap();
+    far.hops = 200;
+    let copies = [
+        raw_a.clone(),
+        relayed(&raw_a, PacketContext::PathResponse),
+        pack(&far),
+    ];
+    for copy in &copies {
+        feed(&mut node, copy);
+        assert_eq!(
+            key_of(&node, &a.dest()),
+            None,
+            "a blackholed identity got its key back"
+        );
+        assert_eq!(
+            ratchet_of(&node, &a.dest()),
+            None,
+            "a blackholed identity got its ratchet back"
+        );
+    }
+
+    node.unblackhole_identity(&a.identity_hash);
+    feed(&mut node, &copies[2]);
+    assert_eq!(
+        key_of(&node, &a.dest()),
+        Some(a.public_key),
+        "control: lifted, the key comes back"
+    );
+    assert_eq!(
+        ratchet_of(&node, &a.dest()),
+        ratchet,
+        "control: lifted, the ratchet comes back"
+    );
+}
+
+/// Audit 2087 (second auditor): the forged-copy tests attack only the
+/// blob-replay arm. The key writer now sits before every arm, so forged
+/// copies routed to the over-hop arm and the older-emission arm must bind
+/// nothing either. Helpers: `origin`, `older_and_newer`, `evicted`,
+/// `relayed`, `pack`, `flipped`, `signature_at`, `stranger_signed`,
+/// `node_with_one_identity`, `feed`, `key_of`, `assert_path_unchanged`
+/// (this file).
+#[test]
+fn audit2087_forged_copies_on_the_other_arms_bind_no_key() {
+    let mut a = origin("a", false);
+    let mut b = origin("b", false);
+    let mut node = node_with_one_identity(false);
+    let (older, newer) = older_and_newer(&mut a);
+    let installed = evicted(&mut node, &newer, &a, &mut b);
+    let mut far = Packet::unpack(&relayed(&newer, PacketContext::None)).unwrap();
+    far.hops = 200;
+    let far = pack(&far);
+    let forged = [
+        stranger_signed(&far),
+        flipped(&far, 0),
+        stranger_signed(&older),
+        flipped(&older, signature_at(&older) + 63),
+    ];
+    for copy in &forged {
+        feed(&mut node, copy);
+        assert_eq!(
+            key_of(&node, &a.dest()),
+            None,
+            "a forged copy on another arm bound a key"
+        );
+    }
+    assert_path_unchanged(&node, &a.dest(), &installed);
+
+    feed(&mut node, &far);
+    assert_eq!(
+        key_of(&node, &a.dest()),
+        Some(a.public_key),
+        "control: the genuine over-hop copy gives back the key"
+    );
 }
