@@ -3220,7 +3220,8 @@ mod check_storage_usable_tests {
     /// before the exec. When the kernel refuses what `pre_exec` asks for
     /// with EPERM the test cannot set up its condition: that panics, unless
     /// `ALLOW_NO_USERNS` is set to 1, which skips it with `Ok(false)` and
-    /// says so.
+    /// says so. A child counts as passed only when its output shows exactly
+    /// one test that ran and passed; anything else panics with its stdout.
     #[cfg(target_os = "linux")]
     fn run_child(
         name: &str,
@@ -3256,15 +3257,41 @@ mod check_storage_usable_tests {
             }
             Err(e) => return Err(e),
         };
+        let stdout = String::from_utf8_lossy(&output.stdout);
         println!("RAN {name} in a child process");
-        println!("{}", String::from_utf8_lossy(&output.stdout));
+        println!("{stdout}");
         assert!(
             output.status.success(),
             "child failed: {}\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
+        // libtest exits 0 when the name matches no test at all, so the exit
+        // status alone cannot tell a pass from a test that never ran (2076).
+        assert!(
+            stdout.contains("test result: ok. 1 passed;"),
+            "{name}: the child did not run exactly one test that passed:\n{stdout}"
+        );
         Ok(true)
+    }
+
+    /// 2076, the positive control for `run_child`: a child run under a name
+    /// that matches no test exits 0 having run nothing, and `run_child` must
+    /// not count that as a pass. A renamed or mistyped test name would
+    /// otherwise keep the namespace tests green while they test nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "the child did not run exactly one test")]
+    fn a_child_that_runs_no_test_is_not_a_pass() {
+        if std::env::var_os(CHILD_DIR).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _ = run_child(
+            "storage::check_storage_usable_tests::no_test_has_this_name_2076",
+            dir.path(),
+            || Ok(()),
+        );
     }
 
     /// The result of a libc call as an `io::Result`.
