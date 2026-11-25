@@ -9068,3 +9068,166 @@ async fn a_python_writer_sees_the_read_once_the_phone_says_its_viewport() {
         .await
         .expect("stopped");
 }
+
+/// Audit of 2062 (second auditor): after the kept send is taken back, a
+/// send while the home node is away ends as a failed bubble (the user is
+/// told), and nothing is written to `home-pending/` that no code would
+/// ever read again. Helpers: `facade_turn`, `instance`, `admit`,
+/// `HomeNode`, `HeldPort`, `started`, `link_event`, `facade_home_link`
+/// (all in this file / its support modules).
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_2062_a_send_while_the_home_is_away_fails_visibly_and_keeps_no_file() {
+    let _facade = facade_turn().await;
+    let instance = instance();
+    let rns = tempfile::tempdir().expect("transport config dir");
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
+    let home = tempfile::tempdir().expect("home node dir");
+    let code = admit(home.path());
+    let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
+
+    let phone = tempfile::tempdir().expect("app dir");
+    let dir = phone.path().display().to_string();
+    let first = Start {
+        dir,
+        code: Some(format!("{code}@127.0.0.1:{port}")),
+        name: Some("Pixel".to_string()),
+        ..Start::default()
+    };
+    tokio::task::spawn_blocking(move || {
+        let answer = started(&loquax_android::start(&schema::encode(&first)));
+        assert!(answer.ok, "{answer:?}");
+        link_event(true, 30);
+        facade_home_link(true, 30);
+    })
+    .await
+    .expect("the joining session");
+
+    node.kill().await;
+    let phone_dir = phone.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        link_event(false, 30);
+        facade_home_link(false, 30);
+        let peer = loquax::address::to_hex(&[0x6b; 16]);
+        let body = "while the home is away";
+        let done: schema::Done =
+            rmp_serde::from_slice(&loquax_android::command(&schema::encode(&Request::Send {
+                peer: peer.clone(),
+                body: body.to_string(),
+            })))
+            .expect("a Done");
+        assert!(done.ok, "{done:?}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            let messages: schema::Messages = rmp_serde::from_slice(&loquax_android::query(
+                &schema::encode(&schema::Query::Messages { peer: peer.clone() }),
+            ))
+            .expect("Messages");
+            if messages
+                .messages
+                .iter()
+                .any(|m| m.body == body && m.state == "failed")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a send to an unreachable home must end as a failed bubble: {messages:?}"
+            );
+            let _ = loquax_android::next_event(Duration::from_millis(200));
+        }
+        assert!(
+            !phone_dir.join("home-pending").exists(),
+            "nothing may be kept in home-pending/ after the revert: no code reads it"
+        );
+        loquax_android::stop();
+    })
+    .await
+    .expect("the session with the home away");
+}
+
+/// Order 2065 (first auditor of 2062): the send restored by the take-back
+/// of the kept send, against a home that does not answer. The runner's
+/// `/send` fails (`loquax/src/home/runner.rs`, `send_home`), the bubble
+/// ends `failed` within the runner's budget, the session raises the
+/// error toast as a `Notice`, and nothing is kept under `home-pending/`.
+/// Made red by having `send_home` answer `SendDone(Ok(()))` on a failed
+/// `/send`: the bubble then never fails and no notice comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_to_a_home_that_does_not_answer_fails_with_a_notice() {
+    let _facade = facade_turn().await;
+    let instance = instance();
+    let rns = tempfile::tempdir().expect("transport config dir");
+    let held = HeldPort::new();
+    let listener = held.listen();
+    let port = held.port();
+    let home = tempfile::tempdir().expect("home node dir");
+    let code = admit(home.path());
+    let node = HomeNode::start(listener, &instance, rns.path(), home.path()).await;
+
+    let phone = tempfile::tempdir().expect("app dir");
+    let dir = phone.path().display().to_string();
+    let first = Start {
+        dir,
+        code: Some(format!("{code}@127.0.0.1:{port}")),
+        name: Some("Pixel".to_string()),
+        ..Start::default()
+    };
+    tokio::task::spawn_blocking(move || {
+        let answer = started(&loquax_android::start(&schema::encode(&first)));
+        assert!(answer.ok, "{answer:?}");
+        link_event(true, 30);
+        facade_home_link(true, 30);
+    })
+    .await
+    .expect("the joining session");
+
+    node.kill().await;
+    let phone_dir = phone.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        link_event(false, 30);
+        facade_home_link(false, 30);
+        let peer = loquax::address::to_hex(&[0x6c; 16]);
+        let body = "to a home that does not answer";
+        let done: schema::Done =
+            rmp_serde::from_slice(&loquax_android::command(&schema::encode(&Request::Send {
+                peer: peer.clone(),
+                body: body.to_string(),
+            })))
+            .expect("a Done");
+        assert!(done.ok, "{done:?}");
+        let mut notices: Vec<String> = Vec::new();
+        let mut failed = false;
+        // The session's budget for one `/send` is 60 s (`session::BUDGET`);
+        // the deadline leaves room for the link watch to give up too.
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        while !(failed && notices.iter().any(|n| n == loquax::ui::NOT_SENT)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a send to a home that does not answer must fail with a notice: \
+                 failed={failed} notices={notices:?}"
+            );
+            if let Some(bytes) = loquax_android::next_event(Duration::from_millis(200)) {
+                if let Ok(Event::Notice { text, .. }) = rmp_serde::from_slice(&bytes) {
+                    notices.push(text);
+                }
+            }
+            let messages: schema::Messages = rmp_serde::from_slice(&loquax_android::query(
+                &schema::encode(&schema::Query::Messages { peer: peer.clone() }),
+            ))
+            .expect("Messages");
+            failed = messages
+                .messages
+                .iter()
+                .any(|m| m.body == body && m.state == "failed");
+        }
+        assert!(
+            !phone_dir.join("home-pending").exists(),
+            "no send may be kept under home-pending/: no code reads it"
+        );
+        loquax_android::stop();
+    })
+    .await
+    .expect("the session with the home away");
+}
