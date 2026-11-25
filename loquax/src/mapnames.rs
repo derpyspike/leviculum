@@ -1646,4 +1646,92 @@ mod tests {
         type_.forget();
         assert_eq!(type_.kept(), (0, 0));
     }
+
+    /// A point name at `at`, in picture pixels (the tests' `px` takes
+    /// sub-pixels as pixels).
+    fn town(text: &str, at: (i64, i64)) -> ViewLabel {
+        ViewLabel {
+            kind: LabelKind::Town,
+            rank: 0,
+            min_zoom: 0,
+            text: text.to_string(),
+            local: text.to_string(),
+            at: (at.0 as u32, at.1 as u32),
+            anchor: at,
+            line: Vec::new(),
+        }
+    }
+
+    /// The texts `place_in_pane` places of `names` in an 800 x 600
+    /// picture whose pane is `pane`.
+    fn placed_in(pane: Rect, names: &[ViewLabel]) -> Vec<String> {
+        let mut type_ = Typesetter::new();
+        let px = |v: (i64, i64)| (v.0 as f64, v.1 as f64);
+        place_in_pane(800, 600, pane, names, px, &[], 1.0, &mut type_)
+            .into_iter()
+            .map(|p| p.text)
+            .collect()
+    }
+
+    /// Audit of 2064: with a pane strictly inside the picture, a name
+    /// whose box crosses any one of the pane's four edges is not placed,
+    /// nor one crossing any of the picture's four edges, while a name
+    /// wholly inside the pane and one wholly in the margin are. Each
+    /// name is placed alone, so no other name can be what keeps it out.
+    #[test]
+    fn a_name_across_a_pane_edge_is_not_placed_one_inside_or_in_the_margin_is() {
+        let pane = Rect {
+            x0: 200,
+            y0: 150,
+            x1: 600,
+            y1: 450,
+        };
+        // Centred on an edge, the box lies on both sides of it.
+        for (edge, at) in [
+            ("pane left", (200, 300)),
+            ("pane right", (600, 300)),
+            ("pane top", (400, 150)),
+            ("pane bottom", (400, 450)),
+            ("picture left", (0, 75)),
+            ("picture right", (800, 75)),
+            ("picture top", (100, 0)),
+            ("picture bottom", (100, 600)),
+        ] {
+            let placed = placed_in(pane, &[town("Ort", at)]);
+            assert!(placed.is_empty(), "{edge}: {placed:?} placed across it");
+        }
+        for (where_, at) in [
+            ("inside the pane", (400, 300)),
+            ("in the margin", (100, 75)),
+        ] {
+            let placed = placed_in(pane, &[town("Ort", at)]);
+            assert_eq!(placed, vec!["Ort".to_string()], "{where_}");
+        }
+    }
+
+    /// Audit of 2064: `place`, the M9's path (`loquax-m9/src/map.rs`),
+    /// is `place_in_pane` with the whole picture for its pane: the same
+    /// names give the same placed names, and some are placed.
+    #[test]
+    fn place_is_place_in_pane_with_the_whole_picture() {
+        let names = [
+            town("Nord", (400, 40)),
+            town("Mitte", (400, 300)),
+            town("West", (60, 300)),
+            town("Ost", (760, 300)),
+            town("Rand", (0, 300)),
+            town("Mittendrin", (402, 302)),
+        ];
+        let px = |v: (i64, i64)| (v.0 as f64, v.1 as f64);
+        let whole = place(800, 600, &names, px, &[], 1.0, &mut Typesetter::new());
+        let pane = Rect {
+            x0: 0,
+            y0: 0,
+            x1: 800,
+            y1: 600,
+        };
+        let in_pane = place_in_pane(800, 600, pane, &names, px, &[], 1.0, &mut Typesetter::new());
+        assert!(!whole.is_empty(), "no name placed");
+        assert_eq!(whole, in_pane);
+    }
 }
