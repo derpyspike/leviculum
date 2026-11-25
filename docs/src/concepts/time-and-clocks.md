@@ -107,7 +107,7 @@ unix-seconds value for wire fields that peers compare across our
 process lifetimes: announce emission timestamps, built by
 `generate_random_hash` (`leviculum-core/src/announce.rs:156`), and
 request timestamps
-(`leviculum-core/src/node/mod.rs:1619`, `:1154`, Codeberg #164). Any
+(`leviculum-core/src/node/mod.rs:1621`, `:1154`, Codeberg #164). Any
 new wire field with cross-lifetime semantics draws from it too —
 never from the monotonic `Clock::now_ms`, which is a timer, not a
 calendar.
@@ -343,7 +343,7 @@ costs, when it is unavailable, what it guarantees.
 > **Rustdoc debt, paid in #247.** Two doc comments in the tree stated
 > a different order and were corrected by the issue that implemented
 > this ranking: the rustdoc of `set_wall_time_unix_secs`
-> (`leviculum-core/src/node/mod.rs:1068`, and on the transport at
+> (`leviculum-core/src/node/mod.rs:1070`, and on the transport at
 > `leviculum-core/src/transport.rs#Transport::set_wall_time_unix_secs`) said a platform wall clock always takes
 > precedence over an injection — the reverse of arms 2 and 3 — and its
 > `NodeCore::emission_secs` (`leviculum-core/src/node/mod.rs#NodeCore::emission_secs`) rustdoc
@@ -376,7 +376,7 @@ carries UTC date and time in every fix.
 
 ### Arm 2: Host injection
 
-`Node::set_wall_time_unix_secs` (`leviculum-core/src/node/mod.rs:1073`
+`Node::set_wall_time_unix_secs` (`leviculum-core/src/node/mod.rs:1075`
 → `leviculum-core/src/transport.rs#Transport::restore_emission_floor`), for deployments where a clockless node has a
 host that does know wall time — e.g. a control frame on the LNode
 serial channel (the radio-config envelope of

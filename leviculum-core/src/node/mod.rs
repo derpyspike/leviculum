@@ -251,6 +251,8 @@ mod mvr_stale_link_retransmit;
 mod mvr_teardown_resource_fail;
 #[cfg(test)]
 mod mvr_unknown_context_relay;
+#[cfg(test)]
+mod mvr_validated_announce_key;
 pub mod request;
 mod send;
 
