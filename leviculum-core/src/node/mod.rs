@@ -7079,6 +7079,86 @@ mod tests {
         assert_eq!(pair.initiator.active_link_count(), 0);
     }
 
+    /// Order 2081: the reference remembers the key of every SINGLE announce
+    /// that validates, a repeated one included (`Transport.py:1376-1379`
+    /// lets it past the packet filter, `:1714` validates it, and
+    /// `Identity.py:598` remembers it before `:1772` refuses the seen random
+    /// blob). A valid announce the replay filter refuses must give back an
+    /// identity the table evicted, and leave the path entry as it was.
+    #[test]
+    fn a_replayed_valid_announce_restores_an_evicted_identity() {
+        fn emission(name: &str) -> (Vec<Vec<u8>>, DestinationHash) {
+            let mut sender = NodeCoreBuilder::new().build(
+                OsRng,
+                MockClock::new(TEST_TIME_MS),
+                MemoryStorage::with_defaults(),
+            );
+            let dest = Destination::new(
+                Some(Identity::generate(&mut OsRng)),
+                Direction::In,
+                DestinationType::Single,
+                "testapp",
+                &[name],
+            )
+            .unwrap();
+            let hash = *dest.hash();
+            sender.register_destination(dest);
+            let packets = sender
+                .announce_destination(&hash, None)
+                .unwrap()
+                .actions
+                .into_iter()
+                .map(|action| match action {
+                    crate::transport::Action::SendPacket { data, .. }
+                    | crate::transport::Action::Broadcast { data, .. } => data,
+                })
+                .collect();
+            (packets, hash)
+        }
+
+        let (first, first_hash) = emission("first");
+        let (second, second_hash) = emission("second");
+        let mut node = NodeCoreBuilder::new().build(
+            OsRng,
+            MockClock::new(TEST_TIME_MS),
+            MemoryStorage::with_caps(crate::memory_storage::TableCaps {
+                identity_cap: 1,
+                ..crate::memory_storage::TableCaps::desktop()
+            }),
+        );
+        for packet in first.iter().chain(second.iter()) {
+            let _ = node.handle_packet(crate::transport::InterfaceId(0), packet);
+        }
+        let installed = node.get_path_clone(first_hash.as_bytes()).unwrap();
+        assert!(node
+            .storage()
+            .get_identity(second_hash.as_bytes())
+            .is_some());
+        assert!(
+            node.storage().get_identity(first_hash.as_bytes()).is_none(),
+            "precondition: the second announce evicted the first identity"
+        );
+
+        let replays_before = node.transport.stats().drops_announce_replay();
+        for packet in &first {
+            let _ = node.handle_packet(crate::transport::InterfaceId(0), packet);
+        }
+        assert_eq!(
+            node.transport.stats().drops_announce_replay(),
+            replays_before + first.len() as u64,
+            "precondition: the copy was refused as a replay"
+        );
+        assert!(
+            node.storage().get_identity(first_hash.as_bytes()).is_some(),
+            "a refused but valid announce did not restore the identity"
+        );
+        let after = node.get_path_clone(first_hash.as_bytes()).unwrap();
+        assert_eq!(after.hops, installed.hops);
+        assert_eq!(after.random_blobs, installed.random_blobs);
+        assert_eq!(after.expires_ms, installed.expires_ms);
+        assert_eq!(after.next_hop, installed.next_hop);
+    }
+
     #[test]
     fn test_announce_destination() {
         let clock = MockClock::new(TEST_TIME_MS);

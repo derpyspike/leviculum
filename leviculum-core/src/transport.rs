@@ -7503,7 +7503,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     dest = %HexShort(&dest_hash),
                     "Dropped announce, random hash already seen (replay)"
                 );
-                self.stats.record_drop(DropReason::AnnounceReplay);
+                self.drop_replay_keeping_its_key(&announce, dest_hash);
                 return Ok(());
             }
         }
@@ -38126,3 +38126,5 @@ mod received_announce;
 mod fresh_announce_pacing;
 #[cfg(test)]
 pub(crate) use fresh_announce_pacing::FRESH_ANNOUNCE_SPACING_MS;
+
+mod replayed_announce;
