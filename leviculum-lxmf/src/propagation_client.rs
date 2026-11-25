@@ -282,11 +282,9 @@ pub struct PropagationTransport {
     /// `heard` value in the table is a key here and nothing else is.
     known_by_heard: BTreeMap<u64, DestinationHash>,
     next_heard: u64,
-    #[allow(dead_code)] // read by the eviction (order 2042)
     known_capacity: usize,
     /// The router's outbound node, set only through
     /// [`Self::set_selected`].
-    #[allow(dead_code)] // read by the eviction (order 2042)
     selected: Option<DestinationHash>,
     wanted_links: BTreeSet<DestinationHash>,
     pending_links: BTreeMap<DestinationHash, LinkId>,
@@ -413,6 +411,32 @@ impl PropagationTransport {
         });
     }
 
+    /// Drop the least recently heard unprotected entry. The walk starts at
+    /// the oldest entry and passes only protected ones, so a flood of new
+    /// identities costs a lookup per insert, not a scan of the table.
+    fn evict_least_recently_heard(&mut self) -> bool {
+        let victim = self
+            .known_by_heard
+            .iter()
+            .find(|(_, destination)| !self.is_protected(destination))
+            .map(|(heard, destination)| (*heard, *destination));
+        let Some((heard, destination)) = victim else {
+            return false;
+        };
+        self.known_by_heard.remove(&heard);
+        self.known_nodes.remove(&destination);
+        true
+    }
+
+    /// A node the router has selected or that has a link wanted, pending or
+    /// active is never evicted from the known node table.
+    fn is_protected(&self, destination: &DestinationHash) -> bool {
+        self.selected.as_ref() == Some(destination)
+            || self.wanted_links.contains(destination)
+            || self.pending_links.contains_key(destination)
+            || self.active_links.contains_key(destination)
+    }
+
     /// Name the router's outbound propagation node. The selected node is
     /// never evicted from the known node table.
     pub(crate) fn set_selected(&mut self, selected: Option<DestinationHash>) {
@@ -422,6 +446,9 @@ impl PropagationTransport {
     /// The only writer of the known node table (order 2042): both
     /// [`Self::restore_known_node`] and [`Self::remember_announce`] come
     /// here, and either one marks the node as the most recently heard.
+    /// A node already known is updated and nothing is evicted. A new node
+    /// in a full table evicts the least recently heard unprotected entry
+    /// ([`Self::is_protected`]); with none, the new node is not stored.
     /// Returns whether the node is in the table afterwards.
     fn insert_known(&mut self, known: KnownPropagationNode) -> bool {
         let destination = known.destination;
@@ -433,6 +460,9 @@ impl PropagationTransport {
             entry.heard = heard;
             self.known_by_heard.insert(heard, destination);
             return true;
+        }
+        if self.known_nodes.len() >= self.known_capacity && !self.evict_least_recently_heard() {
+            return false;
         }
         self.known_by_heard.insert(heard, destination);
         self.known_nodes

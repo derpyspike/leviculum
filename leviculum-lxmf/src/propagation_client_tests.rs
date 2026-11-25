@@ -1231,6 +1231,10 @@ fn the_known_node_table_follows_its_model_through_a_random_run() {
             "step {step}: recency order"
         );
     }
+    std::println!(
+        "KNOWN_TABLE_RUN seed={SEED:#x} operations={OPERATIONS} capacity={CAPACITY} \
+         evictions={evictions} refusals={refusals}"
+    );
     assert!(evictions > 1_000, "the run exercised eviction: {evictions}");
     assert!(
         refusals > 0,
