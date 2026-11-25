@@ -9117,8 +9117,12 @@ async fn audit_2062_a_send_while_the_home_is_away_fails_visibly_and_keeps_no_fil
                 body: body.to_string(),
             })))
             .expect("a Done");
+        // Measured from the moment `Request::Send` returns: the runner's
+        // `/send` budget (`session::BUDGET`) plus 20 s of slack for the
+        // session's turn and this loop's polling.
+        let sent = std::time::Instant::now();
+        let deadline = sent + loquax_android::session::BUDGET + Duration::from_secs(20);
         assert!(done.ok, "{done:?}");
-        let deadline = std::time::Instant::now() + Duration::from_secs(300);
         loop {
             let messages: schema::Messages = rmp_serde::from_slice(&loquax_android::query(
                 &schema::encode(&schema::Query::Messages { peer: peer.clone() }),
@@ -9133,7 +9137,9 @@ async fn audit_2062_a_send_while_the_home_is_away_fails_visibly_and_keeps_no_fil
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "a send to an unreachable home must end as a failed bubble: {messages:?}"
+                "a send to an unreachable home must end as a failed bubble within \
+                 BUDGET + 20 s ({:?} since the send): {messages:?}",
+                sent.elapsed()
             );
             let _ = loquax_android::next_event(Duration::from_millis(200));
         }
@@ -9196,17 +9202,21 @@ async fn a_send_to_a_home_that_does_not_answer_fails_with_a_notice() {
                 body: body.to_string(),
             })))
             .expect("a Done");
+        // Measured from the moment `Request::Send` returns: the runner's
+        // `/send` budget (`session::BUDGET`) plus 20 s of slack for the
+        // session's turn and this loop's polling. The link is already down
+        // before the send, so no link watch needs room here.
+        let sent = std::time::Instant::now();
+        let deadline = sent + loquax_android::session::BUDGET + Duration::from_secs(20);
         assert!(done.ok, "{done:?}");
         let mut notices: Vec<String> = Vec::new();
         let mut failed = false;
-        // The session's budget for one `/send` is 60 s (`session::BUDGET`);
-        // the deadline leaves room for the link watch to give up too.
-        let deadline = std::time::Instant::now() + Duration::from_secs(300);
         while !(failed && notices.iter().any(|n| n == loquax::ui::NOT_SENT)) {
             assert!(
                 std::time::Instant::now() < deadline,
-                "a send to a home that does not answer must fail with a notice: \
-                 failed={failed} notices={notices:?}"
+                "a send to a home that does not answer must fail with a notice within \
+                 BUDGET + 20 s ({:?} since the send): failed={failed} notices={notices:?}",
+                sent.elapsed()
             );
             if let Some(bytes) = loquax_android::next_event(Duration::from_millis(200)) {
                 if let Ok(Event::Notice { text, .. }) = rmp_serde::from_slice(&bytes) {
