@@ -276,12 +276,13 @@ Discriminants are the Python `LXMessage` constants. Four traps:
 
 1. **`Generating` is dead.** It is only ever produced by snapshot decoding
    (`leviculum-lxmf/src/router.rs:2584`); nothing assigns it.
-2. **`Sent` means two different things and never applies to direct
-   delivery.** For opportunistic messages it means the packet was handed to
-   Reticulum unproven, and the message is still queued and still retryable
-   (`leviculum-lxmf/src/router.rs:1556-1570`). For propagated messages it
-   means the propagation node accepted the upload, and the entry is
-   *deleted* (`leviculum-lxmf/src/router/propagation_runtime.rs:467-480`).
+2. **`Sent` applies to opportunistic messages only.** It means the packet
+   was handed to Reticulum unproven, and the message is still queued and
+   still retryable (`leviculum-lxmf/src/router.rs:1556-1570`). A propagated
+   message never reaches `Sent`: when the propagation node accepts the
+   upload, the `UploadCompleted` arm emits
+   `MessageState::AwaitingCollection` and *deletes* the entry
+   (`leviculum-lxmf/src/router/propagation_runtime.rs:467-488`).
    Direct delivery goes `Outbound -> Sending -> Delivered | Rejected |
    Failed` and never passes through `Sent`, because the `Submitted` handler
    matches only `DeliveryMethod::Opportunistic`
@@ -298,13 +299,14 @@ Discriminants are the Python `LXMessage` constants. Four traps:
 4. **`Rejected` is ambiguous.** It means either "the receiver cancelled the
    Resource transfer" (`leviculum-lxmf/src/router.rs:1461-1527`) or "the
    propagation node refused the upload for an insufficient stamp"
-   (`leviculum-lxmf/src/router/propagation_runtime.rs:534-546`), and the
+   (the `UploadRejected` arm,
+   `leviculum-lxmf/src/router/propagation_runtime.rs:541-554`), and the
    event alone cannot distinguish them.
 
-And one omission that shapes the whole UI: **there is no "propagated but
-not yet collected" state.** A propagated message reaches `Sent`, its queue
-entry is removed, and from then on it is indistinguishable from a message
-that vanished.
+And one consequence that shapes the whole UI: **"propagated but not yet
+collected" is the last state a propagated message gets.** The
+`UploadCompleted` arm emits `MessageState::AwaitingCollection` (trap 2)
+and removes the queue entry; no later event says whether the recipient collected it.
 
 Terminal states remove the entry from the outbound map
 (`remove_outbound`, `leviculum-lxmf/src/router.rs:1041-1044`; call sites at
@@ -976,9 +978,11 @@ not a list of open work.
    `RouterEvent::PeerAnnounced { destination, announce }` would remove that
    duplication.
 2. **No "propagated, awaiting collection" state.** A propagated message
-   reaches `Sent` and its queue entry is deleted
-   (`leviculum-lxmf/src/router/propagation_runtime.rs:467-480`), so the
-   client cannot distinguish "at a propagation node" from "gone" without keeping its
+   reached `Sent` and its queue entry was deleted. Since the closure the
+   `UploadCompleted` arm emits `MessageState::AwaitingCollection` instead
+   and still deletes the entry
+   (`leviculum-lxmf/src/router/propagation_runtime.rs:467-488`). Before it, the
+   client could not distinguish "at a propagation node" from "gone" without keeping its
    own shadow record. This is the single biggest obstacle to an honest
    delivery display.
 3. **No file-backed `LxmfStorage`.** Two implementations exist, both
