@@ -731,6 +731,31 @@ pub fn place<'a>(
     scale: f32,
     type_: &mut (impl Shaper + ?Sized),
 ) -> Vec<PlacedName> {
+    let whole = Rect {
+        x0: 0,
+        y0: 0,
+        x1: i32::try_from(w).unwrap_or(i32::MAX),
+        y1: i32::try_from(h).unwrap_or(i32::MAX),
+    };
+    place_in_pane(w, h, whole, names, px, taken, scale, type_)
+}
+
+/// [`place`] into a picture whose `pane`, in its pixels, is what the
+/// screen shows, the rest margins a pan reveals (order 2064): a spot is
+/// taken wholly inside the pane or wholly outside it, never across its
+/// edge, where the screen would cut the name ("Antiatlas" at bani z10
+/// on the phone, the streets of Berlin and Florence at z14 to z19).
+#[allow(clippy::too_many_arguments)]
+pub fn place_in_pane<'a>(
+    w: u32,
+    h: u32,
+    pane: Rect,
+    names: impl IntoIterator<Item = &'a ViewLabel>,
+    px: impl Fn((i64, i64)) -> (f64, f64),
+    taken: &[Rect],
+    scale: f32,
+    type_: &mut (impl Shaper + ?Sized),
+) -> Vec<PlacedName> {
     let pad = (HALO * scale).ceil() as usize + 1;
     let (wf, hf) = (f64::from(w), f64::from(h));
     let mut settings: Vec<Setting> = Vec::new();
@@ -773,7 +798,11 @@ pub fn place<'a>(
             let whole = boxes
                 .iter()
                 .all(|b| b.x0 >= 0 && b.y0 >= 0 && f64::from(b.x1) <= wf && f64::from(b.y1) <= hf);
-            if !whole {
+            let meets = boxes.iter().any(|b| b.overlaps(&pane));
+            let within = boxes
+                .iter()
+                .all(|b| b.x0 >= pane.x0 && b.y0 >= pane.y0 && b.x1 <= pane.x1 && b.y1 <= pane.y1);
+            if !whole || (meets && !within) {
                 continue;
             }
             candidates.push(Candidate {

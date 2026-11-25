@@ -780,7 +780,17 @@ impl Frames {
                         (v.1 as f64 / sub - f64::from(bh) / 2.0) * s + f64::from(h) / 2.0,
                     )
                 };
-                let names = mapnames::place(w, h, &labels, px, &key.taken, scale, &mut self.type_);
+                let pane = pane_in((w, h), view.size());
+                let names = mapnames::place_in_pane(
+                    w,
+                    h,
+                    pane,
+                    &labels,
+                    px,
+                    &key.taken,
+                    scale,
+                    &mut self.type_,
+                );
                 let sprites = self.sprites_of(&names);
                 self.carry_over(names, sprites, (drawn, drawn), now);
                 self.rest_key = Some(key);
@@ -1165,7 +1175,8 @@ impl Frames {
         let labels = near.len();
         let labels_ns = nanos(started);
         let started = Instant::now();
-        let names = mapnames::place(fw, fh, near, px, &taken, scale, &mut self.type_);
+        let pane = pane_in((fw, fh), ask.view.size());
+        let names = mapnames::place_in_pane(fw, fh, pane, near, px, &taken, scale, &mut self.type_);
         let place_ns = nanos(started);
         let started = Instant::now();
         let sprites = match exact == drawn {
@@ -1539,6 +1550,20 @@ fn available_bytes() -> Option<usize> {
 /// The nanoseconds since `started`.
 fn nanos(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The screen's `screen` pixels in the middle of a frame of `frame`,
+/// whose margins lie around them ([`frame_size`]): where a name placed
+/// into the frame is seen, and so must not cross the edge (order 2064).
+fn pane_in(frame: (u32, u32), screen: (u32, u32)) -> Rect {
+    let side = |f: u32, s: u32| {
+        let f = i32::try_from(f).unwrap_or(i32::MAX);
+        let s = i32::try_from(s).unwrap_or(i32::MAX).min(f);
+        let from = (f - s) / 2;
+        (from, from + s)
+    };
+    let ((x0, x1), (y0, y1)) = (side(frame.0, screen.0), side(frame.1, screen.1));
+    Rect { x0, y0, x1, y1 }
 }
 
 /// The shallowest zoom in thousandths a `width` x `height` view may
@@ -3000,5 +3025,153 @@ mod tests {
             }
         }
         assert!(judged > 10, "only {judged} blended views judged");
+    }
+
+    /// The pane inside the frame's margins, in frame pixels, for an
+    /// [`ask`] of `view`.
+    fn pane_of(view: &ExactView) -> Rect {
+        let (w, h) = view.size();
+        let (mx, my) = (w / 4, h / 4);
+        Rect {
+            x0: mx as i32,
+            y0: my as i32,
+            x1: (mx + w) as i32,
+            y1: (my + h) as i32,
+        }
+    }
+
+    /// Order 2064: a frame at rest places a name wholly inside the pane
+    /// or wholly in the margins around it, never across the pane's edge.
+    /// The placer held a name only inside the frame with its margins, so
+    /// a name whose spot lay on the edge was cut by it on the screen —
+    /// "Antiatlas" at bani z10 on both phone sizes once the names
+    /// anchored on their flat picture (451100636), Berlin's quarters and
+    /// Florence's streets at z14 to z19 on every size (the walk's
+    /// `label_inside_view`). The control: names do lie inside the pane.
+    #[test]
+    fn a_name_at_rest_never_crosses_the_panes_edge() {
+        let mut inside = 0usize;
+        let mut crossing: Vec<String> = Vec::new();
+        for (w, h) in [(1000u32, 700u32), (612, 1098)] {
+            for (lat, lon) in [(43.7700, 11.2550), (43.7790, 11.2410), (43.7650, 11.2700)] {
+                let at = project(LatLon::from_degrees(lat, lon));
+                for zm in (12_000u32..=17_000).step_by(1_000) {
+                    let view = ExactView::new(at, zm, w, h);
+                    let pane = pane_of(&view);
+                    let mut frames = florence();
+                    frames.frame(&ask(view, false, 1.0, MapTheme::Light));
+                    for name in frames.drawn_names() {
+                        if !name.shown || name.alpha == 0 {
+                            continue;
+                        }
+                        let meets = name.boxes.iter().any(|b| {
+                            b.x0 < pane.x1 && b.x1 > pane.x0 && b.y0 < pane.y1 && b.y1 > pane.y0
+                        });
+                        let within = name.boxes.iter().all(|b| {
+                            b.x0 >= pane.x0 && b.y0 >= pane.y0 && b.x1 <= pane.x1 && b.y1 <= pane.y1
+                        });
+                        match (meets, within) {
+                            (true, true) => inside += 1,
+                            (true, false) => {
+                                crossing.push(format!("{w}x{h} {lat},{lon} z{zm}: {}", name.text))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(inside > 50, "only {inside} names inside the pane");
+        assert!(
+            crossing.is_empty(),
+            "{} names cross the pane's edge:\n{}",
+            crossing.len(),
+            crossing.join("\n")
+        );
+    }
+
+    /// Order 2064 step 4, the audit of 1982: a frame at rest anchors its
+    /// names with the `t` its picture is drawn with, the screen's
+    /// (`blend_of`), not the frame-with-margins' own. At z10 on the
+    /// phone's 1224 x 2197 the screen's `t` is one, so the picture is
+    /// flat, while the frame's own `t` (1836 x 3295) is about 0.92: names
+    /// anchored with the frame's `t` stand beside their flat ground, and
+    /// stepped sideways when the mouse let go (`mapframe.rs`, the rest
+    /// placement's `labels_blended`). Every point name whose two anchors
+    /// lie apart sits on its flat one, the picture's.
+    #[test]
+    fn a_rest_frame_anchors_its_names_with_its_pictures_t() {
+        use leviculum_map::blend::Blend;
+        let (w, h) = (1224u32, 2197u32);
+        let (fw, fh) = (w + 2 * (w / 4), h + 2 * (h / 4));
+        let mut judged = 0usize;
+        for (lat, lon) in [
+            (43.77, 11.255),
+            (52.52, 13.40),
+            (29.7643, -6.7676),
+            (48.0, 2.0),
+        ] {
+            let at = project(LatLon::from_degrees(lat, lon));
+            let view = ExactView::new(at, 10_000, w, h);
+            assert!(
+                Blend::new(view.centre, view.zoom(), w, h).t() >= 1.0,
+                "the screen's t is flat"
+            );
+            assert!(
+                Blend::new(view.centre, view.zoom(), fw, fh).t() < 0.95,
+                "the frame's own t is curved"
+            );
+            let mut frames = florence();
+            frames.frame(&ask(view, false, 1.0, MapTheme::Light));
+            let mut drawn = view.on_whole_pixel();
+            drawn.resize(fw, fh);
+            let rest_zoom = view.tile_zoom();
+            let base = drawn.at_zoom(rest_zoom);
+            let (bw, bh) = base.size();
+            let s = drawn.scale_at(rest_zoom);
+            let sub = SUBPIXEL as f64;
+            let px = |v: (i64, i64)| {
+                (
+                    (v.0 as f64 / sub - f64::from(bw) / 2.0) * s + f64::from(fw) / 2.0,
+                    (v.1 as f64 / sub - f64::from(bh) / 2.0) * s + f64::from(fh) / 2.0,
+                )
+            };
+            let flat = frames.painter.labels_blended(&base, Some(1.0), true);
+            let own = frames.painter.labels(&base, true);
+            let one = |ls: &[ViewLabel], name: &DrawnName| {
+                let mut same = ls
+                    .iter()
+                    .filter(|l| l.text == name.text && l.kind == name.kind);
+                match (same.next(), same.next()) {
+                    (Some(l), None) => Some(px(l.anchor)),
+                    _ => None,
+                }
+            };
+            for name in frames.drawn_names() {
+                if name.kind.is_line() || !name.shown {
+                    continue;
+                }
+                let (Some(f), Some(o)) = (one(&flat, &name), one(&own, &name)) else {
+                    continue;
+                };
+                if (f.0 - o.0).hypot(f.1 - o.1) <= 8.0 {
+                    continue;
+                }
+                let off = (name.at.0 - f.0).hypot(name.at.1 - f.1);
+                assert!(
+                    off <= 4.0,
+                    "{lat},{lon}: {} sits {off:.2} px off its flat anchor, the picture's \
+                     (the frame's own t puts it at ({:.1}, {:.1}))",
+                    name.text,
+                    o.0,
+                    o.1
+                );
+                judged += 1;
+            }
+        }
+        assert!(
+            judged >= 3,
+            "only {judged} names whose anchors lie apart judged"
+        );
     }
 }
