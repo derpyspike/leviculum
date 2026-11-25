@@ -185,7 +185,7 @@ counts, their advertised limits and costs (`PropagationNodeAnnounce`,
 `leviculum-lxmf/src/propagation.rs:520-532`), and require one keystroke to
 accept. Automatic *failover* between nodes the user has already approved is
 fine and the library already does it
-(`leviculum-lxmf/src/router/propagation_runtime.rs:825-846`); automatic
+(`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::tick_outbound`); automatic
 *adoption* of a stranger is not.
 
 **Amended 2026-10-25, Lew.** The paragraph above is superseded: zero-config
@@ -299,7 +299,7 @@ acknowledges every download unconditionally (`LXMRouter.py:1623-1638`,
 acknowledgement (`LXMRouter.py:1508-1519`). So with the reference client
 the flag does not keep a fresh download on the node, and a second client
 would never see it. Ours withholds the acknowledgement as well
-(`leviculum-lxmf/src/router/propagation_runtime.rs:708`). Wire-neutral:
+(`leviculum-lxmf/src/router/propagation_runtime.rs:719`). Wire-neutral:
 the node holds an unacknowledged message until expiry, exactly as for a
 client that drops before acknowledging. The same client does not fetch it
 again, since the message is in its router's store and the next list's
