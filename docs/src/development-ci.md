@@ -86,7 +86,21 @@ by `scripts/ci-gate.sh`, and a clone without submodules (#300). In it
 `just ci-gate` runs fmt, clippy over every target, the workspace lib
 tests, `just build-integ-bins` (the release binaries the `mvr` tests
 spawn), and then `scripts/ci-gate-integ.sh`: every integration-test
-target the tree has, every bin unittest target and the doctests. Out
+target the tree has, every bin unittest target and the doctests.
+Before `just ci-gate`, `scripts/ci-gate.sh` exports
+`LEV_ALLOW_NO_USERNS=1`, unconditionally. Three storage-check tests
+in `leviculum-std` (`a_wide_key_that_cannot_be_narrowed_is_a_fault`,
+`a_narrow_key_on_a_read_only_directory_is_usable`,
+`a_relative_path_under_a_deleted_working_directory_is_a_fault`) set up
+their condition in a child process inside a user namespace. Where the
+kernel refuses that namespace with EPERM, as a container under the
+default seccomp profile does, such a test fails, unless this variable
+is exactly `1`: then it passes without having tested anything. So on
+the forge these three tests may be skipped, and the skip is visible
+only as a `SKIPPED <test>` line on stderr; the pass/fail verdict does
+not show it, a test that did run prints `RAN <test>` instead. They run
+in full on the coder host and in the land gate, which do not set the
+variable. Out
 of that it leaves exactly what needs a `reference/` submodule at run
 time, because those fail rather than skip without it: three whole
 targets (`rnsd_interop`, `leviculum-lxmf`'s `reference_lock`,
