@@ -489,7 +489,7 @@ at the interface.** The reference discards any deframed IPC frame of
 (`reference/Reticulum/RNS/Interfaces/LocalInterface.py:267`); ours
 forwards every non-empty frame
 (`local_interface_task`, `leviculum-std/src/interfaces/local.rs:719`,
-the forward at `leviculum-std/src/interfaces/local.rs:757-764`)
+the forward at `leviculum-std/src/interfaces/local.rs:757-767`)
 and relies on packet parsing to refuse it. Semantically a no-op — a
 short frame is unparseable either way — recorded so a future
 malformed-client fuzz finding is not hunted as a transport bug.
