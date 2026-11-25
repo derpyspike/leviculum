@@ -154,9 +154,11 @@ const DAEMON_POLL: Duration = Duration::from_secs(1);
 /// for the filesystem-socket path the other platforms use.
 ///
 /// Everything else is permanent, and is returned immediately rather than
-/// hidden behind a minute of waiting: a storage fault, which
-/// [`BlogNode::start`] reports even with no daemon, and an unreadable page
-/// identity file, which it only reaches once the daemon has answered.
+/// hidden behind a minute of waiting: a storage fault that
+/// `leviculum_std::check_storage_usable` finds, which [`BlogNode::start`]
+/// reports even with no daemon, and the faults that check cannot see (an
+/// unreadable page identity file, a full disk), which it only reaches once
+/// the daemon has answered.
 fn daemon_absent(err: &NodeError) -> bool {
     let NodeError::Node(StdError::Io(io)) = err else {
         return false;
@@ -201,11 +203,14 @@ impl BlogNode {
         // forge, so that figure names no cause.
         //
         // With no daemon, what `check_storage_usable` finds still wins over
-        // the absent daemon, without writing anything: a storage path that
-        // cannot be a directory, one the build could not write to, a damaged
-        // `transport_identity`. What does not win: the page identity file,
-        // read only after the connect, and a fault only a real write shows
-        // (a full disk). Those surface once the daemon answers.
+        // the absent daemon, without writing anything. Its doc is the list:
+        // a path or ancestor that is a file, a dangling symlink or a loop; a
+        // working directory that was deleted (Linux); a directory the build
+        // could not write to; a `transport_identity` that cannot be read,
+        // is damaged, or has a wide mode `load` could not narrow. What does
+        // not win: the page identity file, read only after the connect, and
+        // a fault only a real write shows (a full disk, a quota, an
+        // immutable file). Those surface once the daemon answers.
         let storage = config.data_dir.join("storage");
         if let Err(absent) = leviculum_std::interfaces::probe_shared_instance(&config.instance_name)
         {

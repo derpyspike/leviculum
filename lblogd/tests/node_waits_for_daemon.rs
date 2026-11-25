@@ -262,3 +262,28 @@ async fn plain_start_still_fails_fast() {
         started.elapsed()
     );
 }
+
+/// 2071: a directory where the transport identity belongs is a storage
+/// fault, reported at once by the plain start, not an absent daemon.
+#[tokio::test]
+async fn a_directory_at_the_transport_identity_is_a_storage_fault() {
+    let instance_name = format!("lblogd-2071-identity-dir-{}", std::process::id());
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let storage = data_dir.path().join("storage");
+    std::fs::create_dir_all(storage.join("transport_identity")).expect("plant a directory");
+    let (content, _posts) = empty_content();
+
+    let started = Instant::now();
+    let result = BlogNode::start(blog_config(&instance_name, data_dir.path()), content).await;
+
+    let message = result.err().expect("no node").to_string();
+    assert!(
+        message.contains("storage error"),
+        "the directory must be reported as a storage fault, got: {message}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a permanent fault must not wait (took {:?})",
+        started.elapsed()
+    );
+}
