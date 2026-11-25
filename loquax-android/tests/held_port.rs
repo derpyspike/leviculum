@@ -164,7 +164,10 @@ fn port_zero_binds_never_get_a_held_number() {
 /// connect's way whatever the kernel does; this test holds the even numbers
 /// right ahead of where the connects to one target are going, by
 /// [`HeldPort::at`], and makes 1 000 of them. With the holds dropped and
-/// their numbers kept, this test is red.
+/// their numbers kept, this test is red. It also asserts that some connect
+/// landed inside the held window (`start ..= start + 1026`): on a kernel
+/// that picked ports elsewhere the holds were never in the way and the test
+/// would prove nothing.
 #[test]
 fn outgoing_connects_never_get_a_held_number() {
     use std::collections::HashSet;
@@ -180,6 +183,8 @@ fn outgoing_connects_never_get_a_held_number() {
         .collect();
     assert!(held.len() >= 64, "only {} ports held", held.len());
     let numbers: HashSet<u16> = held.iter().map(HeldPort::port).collect();
+    let window = u32::from(start)..=u32::from(start) + 1026;
+    let mut in_window = 0u32;
     for draw in 0..1_000 {
         let dial = TcpStream::connect(to).expect("a dial");
         let port = dial.local_addr().expect("addr").port();
@@ -187,7 +192,14 @@ fn outgoing_connects_never_get_a_held_number() {
             !numbers.contains(&port),
             "outgoing connect {draw} got the held port {port}"
         );
+        if window.contains(&u32::from(port)) {
+            in_window += 1;
+        }
         drop(target.accept().expect("accept"));
         drop(dial);
     }
+    assert!(
+        in_window > 0,
+        "no outgoing connect landed in the held window {window:?}: the holds were never in the way"
+    );
 }
