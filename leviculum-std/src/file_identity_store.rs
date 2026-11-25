@@ -165,8 +165,65 @@ mod tests {
         std::fs::create_dir(dir.path().join(IDENTITY_FILE)).expect("mkdir");
         let result = FileIdentityStore::new(dir.path()).load();
         match result {
-            Err(e) => println!("load: {e}"),
+            Err(e) => {
+                println!("load: {e}");
+                // The error is the read hitting a directory, not some other
+                // fault on the way (2073).
+                #[cfg(unix)]
+                {
+                    assert_eq!(e.kind(), std::io::ErrorKind::IsADirectory, "{e}");
+                    assert_eq!(e.raw_os_error(), Some(libc::EISDIR), "{e}");
+                }
+            }
             Ok(found) => panic!("expected an error, got Ok(some={})", found.is_some()),
         }
+    }
+
+    /// Audit 2071: the normal state of a key (0600, owned by us, writable
+    /// directory) must pass the storage check, unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn audit_2071_an_owner_only_key_passes_the_check_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let identity = crate::generate_identity();
+        let path = dir.path().join(IDENTITY_FILE);
+        std::fs::write(&path, identity.private_key_bytes().expect("key")).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        assert!(
+            FileIdentityStore::new(dir.path())
+                .holds_valid_identity()
+                .expect("an owner-only key is no error"),
+            "an owner-only key must count as a valid identity"
+        );
+        crate::storage::check_storage_usable(dir.path())
+            .expect("an owner-only key in a writable directory is usable");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the check changed the key's mode to {mode:o}");
+    }
+
+    /// Audit 2071: the positive twin of the dangling-symlink refusal. A
+    /// symlink to a directory that exists, and a missing path below such a
+    /// link, are buildable and must not be called dangling; the check
+    /// creates nothing.
+    #[cfg(unix)]
+    #[test]
+    fn audit_2071_a_symlink_to_a_live_directory_is_usable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("real");
+        std::fs::create_dir(&target).expect("mkdir");
+        let link = dir.path().join("storage");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        crate::storage::check_storage_usable(&link).expect("a link to a live directory is usable");
+        crate::storage::check_storage_usable(&link.join("below"))
+            .expect("a missing path under a live link is usable");
+        assert!(!target.join("below").exists(), "the check created a path");
+        assert!(
+            !target.join(IDENTITY_FILE).exists(),
+            "the check minted an identity"
+        );
     }
 }
