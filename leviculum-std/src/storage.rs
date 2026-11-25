@@ -383,16 +383,32 @@ pub fn create_secret_dir_all(path: &Path) -> std::io::Result<()> {
 /// writing anything: it creates no directory, mints no identity and leaves
 /// every mode as it found it.
 ///
-/// Covers the faults a build hits before its first connect: a path that
-/// cannot be a directory, a missing directory or missing identity that could
-/// not be written, and a `transport_identity` the build would refuse to
-/// load. For a caller that asks for the daemon before building and still
-/// owes its operator the permanent fault rather than "no daemon".
+/// For a caller that asks for the daemon before building and still owes its
+/// operator the permanent fault rather than "no daemon". Each of these is
+/// an [`Error::Storage`]:
+///
+/// - the path, or an ancestor of it, exists and is not a directory;
+/// - the path, or a missing ancestor, is a dangling symlink or a symlink
+///   loop, or `stat` fails on it for any reason other than absence;
+/// - on Linux, the nearest existing directory has been deleted (a relative
+///   path under a removed working directory);
+/// - a directory has to be created and the nearest existing one is not
+///   writable by this process;
+/// - `transport_identity` is missing and the directory is not writable;
+/// - `transport_identity` cannot be read (a directory, no permission), has
+///   the wrong size or is not a key;
+/// - on Unix, a valid `transport_identity` has group or other bits that
+///   `load` could not narrow: another user owns it, or its filesystem is
+///   mounted read-only.
+///
+/// Not covered, because only a real write shows them: a full disk, a quota,
+/// an immutable or append-only file attribute, a filesystem that refuses the
+/// rename or the fsync.
 pub fn check_storage_usable(base: &Path) -> Result<()> {
     let mut existing = base;
-    loop {
+    let found = loop {
         match std::fs::metadata(existing) {
-            Ok(meta) if meta.is_dir() => break,
+            Ok(meta) if meta.is_dir() => break meta,
             Ok(_) => {
                 return Err(Error::Storage(format!(
                     "Failed to create storage dir: {} is not a directory",
@@ -400,6 +416,14 @@ pub fn check_storage_usable(base: &Path) -> Result<()> {
                 )))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // `metadata` follows links: a link to nothing is NotFound
+                // too, and `create_dir_all` cannot create through it.
+                if std::fs::symlink_metadata(existing).is_ok() {
+                    return Err(Error::Storage(format!(
+                        "Failed to create storage dir: {} is a dangling symlink",
+                        existing.display()
+                    )));
+                }
                 existing = match existing.parent() {
                     Some(parent) if !parent.as_os_str().is_empty() => parent,
                     _ if existing != Path::new(".") => Path::new("."),
@@ -420,7 +444,21 @@ pub fn check_storage_usable(base: &Path) -> Result<()> {
                 )))
             }
         }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // A removed directory keeps answering `stat` for whoever still holds
+        // it, the working directory included, with no links left.
+        if found.nlink() == 0 {
+            return Err(Error::Storage(format!(
+                "Failed to create storage dir: {} has been deleted",
+                existing.display()
+            )));
+        }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = found;
     if existing == base {
         let holds_identity = crate::file_identity_store::FileIdentityStore::new(base)
             .holds_valid_identity()
@@ -536,6 +574,55 @@ pub fn narrow_secret_mode(path: &Path) -> std::io::Result<bool> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(false)
+}
+
+/// Whether [`narrow_secret_mode`] would succeed on `path`, asked without
+/// changing it: `Ok` for a mode that needs no narrowing or a file this
+/// process may chmod, the reason as an error otherwise. The chmod is refused
+/// when another user owns the file and this process is not root, and on a
+/// filesystem mounted read-only.
+pub(crate) fn check_secret_mode_narrowable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path)?;
+        if meta.mode() & 0o077 == 0 {
+            return Ok(());
+        }
+        let refused = |why: String| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} holds a private key and is mode {:03o}; cannot narrow it to 600: {why}",
+                    path.display(),
+                    meta.mode() & 0o777
+                ),
+            )
+        };
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 && meta.uid() != euid {
+            return Err(refused(format!("owned by uid {}", meta.uid())));
+        }
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `c_path` is NUL-terminated and `stat` is a valid
+        // out-pointer; the struct is read only when the call succeeded.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `statvfs` returned 0, so it filled the struct.
+        let flags = unsafe { stat.assume_init() }.f_flag;
+        if flags & libc::ST_RDONLY != 0 {
+            return Err(refused("read-only file system".to_string()));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Current Unix timestamp in seconds (f64), matching Python `time.time()`.
@@ -3065,5 +3152,236 @@ mod check_storage_usable_tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_storage_fault(in_place, "is not writable");
         assert_storage_fault(below, "is not writable");
+    }
+
+    /// 2071: a dangling symlink is a path the build cannot create, at the
+    /// storage path itself and at a missing ancestor.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_at_the_path_or_above_it_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("storage");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        assert_storage_fault(check_storage_usable(&link), "dangling symlink");
+        assert_storage_fault(
+            check_storage_usable(&link.join("below")),
+            "dangling symlink",
+        );
+        assert!(
+            !dir.path().join("gone").exists(),
+            "the check created a path"
+        );
+    }
+
+    /// 2071: a symlink loop is the same fault.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_loop_at_the_path_or_above_it_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert_storage_fault(check_storage_usable(&a), "Failed to create storage dir");
+        assert_storage_fault(
+            check_storage_usable(&a.join("storage")),
+            "Failed to create storage dir",
+        );
+    }
+
+    /// 2071: a directory where the key belongs is a fault the build hits.
+    #[test]
+    fn a_directory_at_the_identity_path_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("transport_identity")).unwrap();
+        assert_storage_fault(check_storage_usable(dir.path()), "failed to load identity");
+    }
+
+    /// The environment variable that tells a re-executed test binary it is
+    /// the child half of one of the tests below, and where its directory is.
+    #[cfg(target_os = "linux")]
+    const CHILD_DIR: &str = "LEV_STORAGE_CHECK_CHILD_DIR";
+
+    /// Run the test `name` again in a child process of this test binary,
+    /// with `CHILD_DIR` set to `dir` and `pre_exec` run in the child just
+    /// before the exec. `Ok(false)` when the kernel refused what `pre_exec`
+    /// asked for with EPERM (a container without user namespaces): the test
+    /// cannot set up its condition there.
+    #[cfg(target_os = "linux")]
+    fn run_child(
+        name: &str,
+        dir: &std::path::Path,
+        pre_exec: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> std::io::Result<bool> {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, dir);
+        // SAFETY: every closure passed here calls only async-signal-safe
+        // libc functions on data prepared before the fork.
+        unsafe { command.pre_exec(pre_exec) };
+        let output = match command.output() {
+            Ok(output) => output,
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                println!("cannot set up the child's condition here: {e}");
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "child failed: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(true)
+    }
+
+    /// The result of a libc call as an `io::Result`.
+    #[cfg(target_os = "linux")]
+    fn cvt(rc: libc::c_int) -> std::io::Result<()> {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Write `data` to the file `path`, with nothing but `open`, `write` and
+    /// `close`, for a `pre_exec` closure.
+    #[cfg(target_os = "linux")]
+    fn write_proc_file(path: &std::ffi::CStr, data: &[u8]) -> std::io::Result<()> {
+        // SAFETY: `path` is NUL-terminated and `data` outlives the call.
+        unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let written = libc::write(fd, data.as_ptr().cast(), data.len());
+            libc::close(fd);
+            if written != data.len() as isize {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// 2071: a valid key with group or other bits that `load` cannot narrow
+    /// makes the build fail, so the check must refuse it too. The child sits
+    /// in its own user and mount namespace with the key's directory bound
+    /// read-only, which is where `narrow_secret_mode`'s chmod fails (EROFS)
+    /// without root and without a second user.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wide_key_that_cannot_be_narrowed_is_a_fault() {
+        use crate::file_identity_store::FileIdentityStore;
+        use leviculum_core::identity_store::IdentityStore as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            let load = FileIdentityStore::new(&dir).load();
+            assert!(load.is_err(), "the oracle: load must fail on this key");
+            println!(
+                "load: {}",
+                load.err().map(|e| e.to_string()).unwrap_or_default()
+            );
+            assert_storage_fault(check_storage_usable(&dir), "cannot narrow");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("transport_identity");
+        let key = Identity::generate(&mut rand_core::OsRng)
+            .private_key_bytes()
+            .unwrap();
+        std::fs::write(&identity, key).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // SAFETY: `geteuid` and `getegid` take no arguments and cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let uid_map = format!("0 {uid} 1");
+        let gid_map = format!("0 {gid} 1");
+        let target = std::ffi::CString::new(dir.path().as_os_str().as_encoded_bytes()).unwrap();
+        let ran = run_child(
+            "storage::check_storage_usable_tests::a_wide_key_that_cannot_be_narrowed_is_a_fault",
+            dir.path(),
+            move || {
+                // SAFETY: only async-signal-safe calls on prepared data.
+                unsafe {
+                    cvt(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+                    write_proc_file(c"/proc/self/setgroups", b"deny")?;
+                    write_proc_file(c"/proc/self/uid_map", uid_map.as_bytes())?;
+                    write_proc_file(c"/proc/self/gid_map", gid_map.as_bytes())?;
+                    let none = std::ptr::null();
+                    cvt(libc::mount(
+                        none,
+                        c"/".as_ptr(),
+                        none,
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    ))?;
+                    cvt(libc::mount(
+                        target.as_ptr(),
+                        target.as_ptr(),
+                        none,
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    ))?;
+                    cvt(libc::mount(
+                        none,
+                        target.as_ptr(),
+                        none,
+                        libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+                        std::ptr::null(),
+                    ))?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        if ran {
+            let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644, "the check changed the key's mode");
+        }
+    }
+
+    /// 2071: a relative path under a working directory that was deleted
+    /// cannot be created; Linux still answers `stat(".")` there, so the walk
+    /// used to call it usable. The child changes into a fresh directory and
+    /// removes it before it runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relative_path_under_a_deleted_working_directory_is_a_fault() {
+        if std::env::var_os(CHILD_DIR).is_some() {
+            let base = std::path::Path::new("rel/storage");
+            assert!(
+                std::fs::create_dir_all(base).is_err(),
+                "the oracle: the build's create_dir_all must fail here"
+            );
+            assert_storage_fault(check_storage_usable(base), "has been deleted");
+            return;
+        }
+
+        let top = tempfile::tempdir().unwrap();
+        let gone = top.path().join("cwd");
+        std::fs::create_dir(&gone).unwrap();
+        let path = std::ffi::CString::new(gone.as_os_str().as_encoded_bytes()).unwrap();
+        let ran = run_child(
+            "storage::check_storage_usable_tests::a_relative_path_under_a_deleted_working_directory_is_a_fault",
+            &gone,
+            move || {
+                // SAFETY: `path` is NUL-terminated and prepared before fork.
+                unsafe {
+                    cvt(libc::chdir(path.as_ptr()))?;
+                    cvt(libc::rmdir(path.as_ptr()))?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(ran, "chdir and rmdir need no privilege");
     }
 }

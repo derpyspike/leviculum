@@ -28,10 +28,15 @@ impl FileIdentityStore {
 
     /// Whether the file holds an identity [`load`](IdentityStore::load)
     /// would accept, `false` when there is none. Unlike `load` it changes
-    /// nothing, not even the file's mode.
+    /// nothing, not even the file's mode; a wide mode that `load` could not
+    /// narrow is an error here, as it is there.
     pub(crate) fn holds_valid_identity(&self) -> std::io::Result<bool> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => self.decode(&bytes).map(|_| true),
+            Ok(bytes) => {
+                self.decode(&bytes)?;
+                crate::storage::check_secret_mode_narrowable(&self.path)?;
+                Ok(true)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
@@ -149,5 +154,19 @@ mod tests {
         assert_eq!(loaded.hash(), identity.hash());
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "transport_identity mode {mode:o}");
+    }
+
+    /// 2071: a directory where the key belongs is a storage fault, not "no
+    /// identity yet". `Ok(None)` would send the build off to mint a key it
+    /// can never save there.
+    #[test]
+    fn a_directory_at_the_identity_path_is_an_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(dir.path().join(IDENTITY_FILE)).expect("mkdir");
+        let result = FileIdentityStore::new(dir.path()).load();
+        match result {
+            Err(e) => println!("load: {e}"),
+            Ok(found) => panic!("expected an error, got Ok(some={})", found.is_some()),
+        }
     }
 }
