@@ -737,3 +737,23 @@ pub const BLE_TX_CHARACTERISTIC_UUID: &str = "37145b00-442d-4a94-917f-8f42c5da28
 pub const BLE_IDENTITY_CHARACTERISTIC_UUID: &str = "37145b00-442d-4a94-917f-8f42c5da28e6";
 /// Maximum simultaneous BLE peer connections (nRF52840 hardware limit ~8)
 pub const BLE_MAX_CONNECTIONS: usize = 7;
+
+/// Ceiling on the first-hop term a link stores from a shared instance's
+/// `first_hop_timeout` RPC answer (milliseconds).
+///
+/// The answer is attacker-sized: the std decoder saturates an absurd float
+/// such as `1e300` s to `u64::MAX` ms, and an establishment window built on
+/// that never ends, so the pending link holds its slot forever. The ceiling
+/// is derived from the slowest link the stack supports, a full
+/// [`MTU`] at the lowest LoRa bitrate the radio settings allow:
+///
+/// - SF12, coding rate 4/8, BW 7.8 kHz (the narrowest bandwidth both the
+///   SX127x and the SX126x table accept, `sx126x.rs` and `rnode.rs`):
+///   `compute_bitrate(12, 8, 7_800)` = 12 × 4 × 7 800 / (8 × 4 096)
+///   = 11 bps (integer floor of 11.43).
+/// - One MTU at that rate: 500 B × 8 × 1 000 / 11 = 363 636 ms.
+/// - Safety factor 2: 727 273 ms.
+/// - Rounded up to the next quarter hour: 900 000 ms (15 min).
+///
+/// Every sane answer sits far below this and is stored unchanged.
+pub const MAX_FIRST_HOP_EXTRA_MS: u64 = 900_000;

@@ -243,7 +243,7 @@ keepalive (`reference/Reticulum/RNS/Link.py:792-794`). Ours gates on
 `leviculum-core/src/link/mod.rs:1617`), so an initiator emits one
 keepalive per interval no matter what traffic flows. This is a
 deliberate superset — the test at
-`leviculum-core/src/link/mod.rs:3875`
+`leviculum-core/src/link/mod.rs:3896`
 (`silent_initiator_keeps_sending_keepalives_while_inbound_is_fresh`)
 pins why: a one-way-receiving initiator under the reference's gate
 would let the *peer's* inbound clock starve. What a peer sees: one
