@@ -3652,3 +3652,149 @@ fn a_path_found_without_the_identity_keeps_the_wait_and_its_deadline() {
     let state = client.router.propagation_client_state().expect("client");
     assert!(!super::sync_is_active(state), "still active in {state:?}");
 }
+
+/// Audit 2078 (second auditor): a wanted link left in a transport handed back
+/// by `disable_propagation_client` must not keep protecting a node that no
+/// runtime selects or links any more. Sibling of the selection reset in
+/// `PropagationRuntime::new`
+/// (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::new`). Uses `capped_mailbox_client_with` and
+/// `propagation_announce` from this file.
+#[test]
+fn audit2078_a_reenabled_client_does_not_protect_an_old_wanted_link() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+    use leviculum_core::memory_storage::TableCaps;
+
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps::local_client());
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    let old = DestinationHash::new([0xed; 16]);
+    assert!(client
+        .router
+        .restore_known_propagation_node(KnownPropagationNode {
+            destination: old,
+            announce: announce.clone(),
+        }));
+    let output = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(old))
+        .expect("select node");
+    let _ = client.absorb_router(output);
+    // What the runtime does when it wants to reach the node: no path is
+    // known, so the transport records a wanted link and asks for a path.
+    let _ = client
+        .router
+        .propagation
+        .as_mut()
+        .expect("client enabled")
+        .transport
+        .ensure_link(&mut client.node, old)
+        .expect("want a link");
+
+    let transport = client
+        .router
+        .disable_propagation_client()
+        .expect("the transport comes back");
+    client
+        .router
+        .enable_propagation_client(transport, PropagationClientConfig::default())
+        .expect("matching identity");
+    assert_eq!(client.router.outbound_propagation_node(), None);
+
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        hash[15] = 0x77;
+        let _ = client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            });
+    }
+    assert!(client.router.known_propagation_nodes().count() <= MAX_KNOWN_PROPAGATION_NODES);
+    assert!(
+        client.router.known_propagation_node(&old).is_none(),
+        "a wanted link of the old runtime still protects a node nobody selects"
+    );
+}
+
+/// Audit 2078 (second auditor): the failover in `tick_outbound` moves the
+/// selection away from a node whose path is gone. Like the caller-driven
+/// switch, it must drop the old node's link, or the link it once wanted
+/// keeps that node out of the known table's eviction for good. Helpers:
+/// `deferred_upload_harness`, `upload_sink`, `propagation_announce` (this
+/// file).
+#[test]
+fn audit2078_the_failover_drops_the_old_nodes_link_protection() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+
+    let mut harness = deferred_upload_harness(95, 96, 97);
+    let chosen = harness
+        .client
+        .router
+        .select_outbound_propagation_node(&mut harness.client.node, None)
+        .expect("the router chooses the only node it knows");
+    let _ = harness.client.absorb_router(chosen);
+    let old = harness.server_hash;
+    assert_eq!(harness.client.router.outbound_propagation_node(), Some(old));
+
+    let (mut second_sink, second_hash) = upload_sink(98);
+    let announced = second_sink
+        .node
+        .announce_destination(&second_hash, Some(&propagation_announce()))
+        .expect("announce the second propagation node");
+    let _ = harness.client.receive(take_packets(announced.actions));
+
+    // The runtime wants a link to its node; then the node's path goes.
+    assert!(harness.client.node.remove_path(old.as_bytes()));
+    let _ = harness
+        .client
+        .router
+        .propagation
+        .as_mut()
+        .expect("client enabled")
+        .transport
+        .ensure_link(&mut harness.client.node, old)
+        .expect("want a link");
+
+    let switching = harness
+        .client
+        .router
+        .tick(&mut harness.client.node)
+        .expect("switching tick");
+    let _ = harness.client.absorb_router(switching);
+    assert_eq!(
+        harness.client.router.outbound_propagation_node(),
+        Some(second_hash),
+        "precondition: the failover moved the selection"
+    );
+
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        hash[15] = 0x78;
+        let _ = harness
+            .client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            });
+    }
+    assert!(
+        harness.client.router.known_propagation_nodes().count() <= MAX_KNOWN_PROPAGATION_NODES,
+        "the ceiling holds"
+    );
+    assert!(
+        harness
+            .client
+            .router
+            .known_propagation_node(&second_hash)
+            .is_some(),
+        "the failover's node stays protected"
+    );
+    assert!(
+        harness.client.router.known_propagation_node(&old).is_none(),
+        "a link the old selection wanted still protects a node nobody selects"
+    );
+}

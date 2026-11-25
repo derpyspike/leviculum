@@ -201,8 +201,10 @@ impl PropagationRuntime {
             client: MailboxSync::default(),
         };
         // A transport handed back by `disable_propagation_client` still
-        // names the old runtime's selection.
+        // names the old runtime's selection and the links it wanted, opened
+        // or held; neither may keep protecting a node (audit 2078).
         runtime.set_outbound_node(None);
+        runtime.transport.forget_link_protection();
         runtime
     }
 
@@ -995,6 +997,10 @@ impl PropagationRuntime {
                 .min()
                 .map(|(_, _, _, _, destination)| destination)
             {
+                // As the caller-driven switch does: a link the old node
+                // still wanted would keep it out of the known table's
+                // eviction after nobody selects it (audit 2078).
+                self.cancel_outbound_link(node, &mut output);
                 self.set_outbound_node(Some(alternative));
                 self.client = MailboxSync::default();
                 propagation_node = alternative;
