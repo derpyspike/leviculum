@@ -316,7 +316,9 @@ list until older ones expire.
   neither is in the router snapshot (`snapshot`,
   `leviculum-lxmf/src/router.rs:2354-2371`); replay via
   `restore_known_propagation_node`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::known_propagation_nodes`).
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::restore_known_propagation_node`).
+  The table holds at most `MAX_KNOWN_PROPAGATION_NODES` nodes, and a
+  replay returns `false` when every entry is protected.
 - Re-selection after restart.
 - Proof-of-work for `PropagationStampPending`, off the core lock.
 - Calling `persist()` on `PersistenceRequested`.

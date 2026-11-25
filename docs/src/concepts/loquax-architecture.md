@@ -333,7 +333,7 @@ announce arm of `PropagationTransport::handle_event`,
 `leviculum-lxmf/src/propagation.rs:520-532`), all of which are directly
 displayable. `select_outbound_propagation_node` with `None` auto-ranks by
 route, hops, peering cost and stamp cost
-(`leviculum-lxmf/src/router/propagation_runtime.rs:1161-1196`).
+(`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::select_outbound_propagation_node`).
 
 Once a sync starts, everything is automatic: path request, link, identify,
 list request, want/have partitioning, download, acknowledge and purge
@@ -357,12 +357,12 @@ copies to another announced node without a word)
 What the router will not do:
 
 - **It never schedules a sync.** `request_messages_from_propagation_node`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::deliver_propagated_local`) must be called
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::request_messages_from_propagation_node`) must be called
   by the application every time. `PropagationClientConfig` has three fields
   and none of them is an interval
   (`leviculum-lxmf/src/router/propagation_runtime.rs:56-68`), and
   `next_deadline()` returns `None` in every state except `PathRequested`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::commit_upload`).
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::next_deadline`).
 - **It does not persist known propagation nodes.** They live in an
   in-memory map (`known_nodes`,
   `leviculum-lxmf/src/propagation_client.rs#field:PropagationTransport::known_nodes`) and are absent from the
@@ -379,8 +379,15 @@ What the router will not do:
   `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::evict_least_recently_heard`);
   an announce or a replay of a node already known counts as hearing it
   and evicts nothing. Protected are the selected outbound node and every
-  node with a wanted, pending or active link (`is_protected`,
-  `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::is_protected`). When
+  node with a link the current runtime wants, has pending or holds
+  (`is_protected`,
+  `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::is_protected`).
+  A switch of the outbound node, by the caller or by the failover, drops
+  the old node's link first, and re-enabling the client after
+  `disable_propagation_client` forgets the old runtime's links
+  (`forget_link_protection`,
+  `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::forget_link_protection`),
+  so neither keeps a node nobody uses protected. When
   every entry is protected the new node is not stored, and
   `restore_known_propagation_node` returns `false`
   (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::restore_known_propagation_node`),
@@ -391,7 +398,8 @@ What the router will not do:
 - **It does not clamp the transfer limit against the node's advertised
   one.** The download request carries the local
   `delivery_transfer_limit_kb` (default 1000) regardless of what the node
-  announced (`leviculum-lxmf/src/router/propagation_runtime.rs:651-656`).
+  announced: `handle_list_response` puts it into the `MessageGetRequest`
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_list_response`).
 
 Default `retain_synced_on_node` is `false`
 (`leviculum-lxmf/src/router/propagation_runtime.rs:77`), meaning the client
