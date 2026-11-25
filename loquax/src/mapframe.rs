@@ -3030,14 +3030,10 @@ mod tests {
     /// The pane inside the frame's margins, in frame pixels, for an
     /// [`ask`] of `view`.
     fn pane_of(view: &ExactView) -> Rect {
-        let (w, h) = view.size();
-        let (mx, my) = (w / 4, h / 4);
-        Rect {
-            x0: mx as i32,
-            y0: my as i32,
-            x1: (mx + w) as i32,
-            y1: (my + h) as i32,
-        }
+        pane_in(
+            frame_size(&ask(*view, false, 1.0, MapTheme::Light)),
+            view.size(),
+        )
     }
 
     /// Order 2064: a frame at rest places a name wholly inside the pane
@@ -3172,6 +3168,61 @@ mod tests {
         assert!(
             judged >= 3,
             "only {judged} names whose anchors lie apart judged"
+        );
+    }
+
+    /// Audit of 2064: a moving frame that places its names anew
+    /// (`place_zooming`) holds them wholly inside the pane or wholly in
+    /// the margins, as a frame at rest does.
+    #[test]
+    fn zooming_placement_never_crosses_the_panes_edge() {
+        let mut inside = 0usize;
+        let mut crossing: Vec<String> = Vec::new();
+        for (w, h) in [(1000u32, 700u32), (612, 1098)] {
+            for (lat, lon) in [(43.7700, 11.2550), (43.7790, 11.2410), (43.7650, 11.2700)] {
+                let at = project(LatLon::from_degrees(lat, lon));
+                for zm in (12_500u32..=17_500).step_by(1_000) {
+                    let view = ExactView::new(at, zm, w, h);
+                    let (vw, vh) = view.size();
+                    let (mx, my) = (vw / 4, vh / 4);
+                    let pane = Rect {
+                        x0: mx as i32,
+                        y0: my as i32,
+                        x1: (mx + vw) as i32,
+                        y1: (my + vh) as i32,
+                    };
+                    let mut frames = florence();
+                    frames.frame(&ask(view, true, 1.0, MapTheme::Light));
+                    for name in frames.drawn_names() {
+                        if !name.shown || name.alpha == 0 {
+                            continue;
+                        }
+                        let meets = name.boxes.iter().any(|b| {
+                            b.x0 < pane.x1 && b.x1 > pane.x0 && b.y0 < pane.y1 && b.y1 > pane.y0
+                        });
+                        let within = name.boxes.iter().all(|b| {
+                            b.x0 >= pane.x0 && b.y0 >= pane.y0 && b.x1 <= pane.x1 && b.y1 <= pane.y1
+                        });
+                        match (meets, within) {
+                            (true, true) => inside += 1,
+                            (true, false) => {
+                                crossing.push(format!("{w}x{h} {lat},{lon} z{zm}: {}", name.text))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            inside > 10,
+            "only {inside} names inside the pane while zooming"
+        );
+        assert!(
+            crossing.is_empty(),
+            "{} names cross the pane's edge while zooming:\n{}",
+            crossing.len(),
+            crossing.join("\n")
         );
     }
 }
