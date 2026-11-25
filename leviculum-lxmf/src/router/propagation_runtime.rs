@@ -1103,11 +1103,13 @@ impl PropagationRuntime {
         if target_cost.is_none() {
             // A legacy snapshot can contain a path without the corresponding
             // signed announce/app-data. A path response normally replays the
-            // cached announce, but Core will correctly reject that replay while
-            // the old route and random blob are still installed. Expire only
-            // this incomplete route before requesting it again so the response
-            // can be validated as the replacement path and repopulate the
-            // propagation metadata. Never weaken global replay protection.
+            // cached announce, and while the old route and random blob are
+            // still installed the core refuses that replay as a route and
+            // emits no announce event for it; it keeps only the key (order
+            // 2087). The metadata rides on the event, so expire only this
+            // incomplete route before requesting it again: the response is
+            // then taken as the replacement path, and its event repopulates
+            // the propagation metadata. Never weaken global replay protection.
             if self.transport.known_node(&propagation_node).is_none() {
                 PropagationTransport::expire_path_for_cached_answer(node, &propagation_node);
             }

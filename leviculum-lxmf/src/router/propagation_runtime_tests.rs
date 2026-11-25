@@ -3283,8 +3283,10 @@ fn audit2042_a_reenabled_client_does_not_protect_the_old_selection() {
 }
 
 /// Audit 2079: the answer a transport node gives from its cache is the
-/// node's original emission. After `ensure_link` dropped the path, that
-/// replay must restore the identity and let the sync build its link.
+/// node's original emission. `ensure_link` keeps the path (order 2081), so
+/// the core refuses that copy as a replay of the installed route, and it
+/// still gives back the identity, as every validated announce does (order
+/// 2087), and the sync builds its link.
 /// Helpers: `pn_fleet`, `capped_mailbox_client_with`, `take_packets`,
 /// `propagation_announce` (this file).
 #[test]
@@ -3360,13 +3362,26 @@ fn audit2079_the_cached_answer_restores_the_identity_and_the_sync_links() {
 }
 
 /// Audit 2079, the negative case: while the client waits for a node whose
-/// path and identity are both gone, an announce for that hash with a broken
-/// signature must not bind a key or install a path. Positive control: the
-/// genuine announce afterwards is accepted.
+/// identity is gone, an announce for that hash with a broken signature must
+/// not bind a key or move the path. Positive control: the genuine announce
+/// afterwards gives back the key. Order 2087: the path-kept state, where a
+/// valid copy is refused as a route but gives back its key, is the one this
+/// attacks; the pathless wait is its sibling below.
 /// Helpers: `pn_fleet`, `capped_mailbox_client_with`, `take_packets`,
 /// `propagation_announce` (this file).
 #[test]
 fn audit2079_a_forged_announce_in_the_wait_is_refused_and_the_genuine_one_taken() {
+    forged_announce_in_the_wait(false);
+}
+
+/// Order 2081's variant of the above: the path expired during the wait, so
+/// path and identity are both gone.
+#[test]
+fn audit2079_a_forged_announce_in_a_pathless_wait_is_refused_and_the_genuine_one_taken() {
+    forged_announce_in_the_wait(true);
+}
+
+fn forged_announce_in_the_wait(path_gone: bool) {
     use leviculum_core::memory_storage::TableCaps;
 
     let mut fleet = pn_fleet(4);
@@ -3407,14 +3422,14 @@ fn audit2079_a_forged_announce_in_the_wait_is_refused_and_the_genuine_one_taken(
         .request_messages_from_propagation_node(&mut client.node, None)
         .expect("the sync starts");
     let _ = client.absorb_router(requested);
-    // Order 2081: the sync keeps the path (the cached answer restores the
-    // key on its own), so the window this test attacks, path and identity
-    // both gone, is the one a path that expires during the wait opens.
-    client.node.remove_path(target.as_bytes());
-    assert!(
-        !client.node.has_path(&target),
-        "precondition: the wait runs without a path"
-    );
+    if path_gone {
+        client.node.remove_path(target.as_bytes());
+        assert!(
+            !client.node.has_path(&target),
+            "precondition: the wait runs without a path"
+        );
+    }
+    let path_before = client.node.get_path_clone(target.as_bytes());
 
     // Forged: the last byte lies in the signed app data, so the signature
     // no longer verifies.
@@ -3445,16 +3460,22 @@ fn audit2079_a_forged_announce_in_the_wait_is_refused_and_the_genuine_one_taken(
             .is_none(),
         "a forged announce bound a key to the propagation node"
     );
-    assert!(
-        !client.node.has_path(&target),
-        "a forged announce installed a path"
+    let path_after = client.node.get_path_clone(target.as_bytes());
+    assert_eq!(
+        path_after
+            .as_ref()
+            .map(|p| (p.hops, p.expires_ms, p.next_hop, p.random_blobs.clone())),
+        path_before
+            .as_ref()
+            .map(|p| (p.hops, p.expires_ms, p.next_hop, p.random_blobs.clone())),
+        "a forged announce moved the path"
     );
     assert_eq!(
         client.router.propagation_client_state(),
         Some(PropagationClientState::PathRequested)
     );
 
-    // Positive control: the genuine emission is taken.
+    // Positive control: the genuine emission gives back the key.
     let _ = client.receive(captured);
     assert!(
         client
@@ -3797,4 +3818,361 @@ fn audit2078_the_failover_drops_the_old_nodes_link_protection() {
         harness.client.router.known_propagation_node(&old).is_none(),
         "a link the old selection wanted still protects a node nobody selects"
     );
+}
+
+/// Path requests on the wire for `target` (the request's data opens with
+/// the hash it asks for).
+fn path_requests_for(packets: &[Vec<u8>], target: &DestinationHash) -> usize {
+    let hash = path_request_hash();
+    packets
+        .iter()
+        .filter(|packet| {
+            leviculum_core::packet::Packet::unpack(packet).is_ok_and(|parsed| {
+                parsed.destination_hash == hash
+                    && parsed.data.as_slice().get(..16) == Some(&target.as_bytes()[..])
+            })
+        })
+        .count()
+}
+
+/// Link requests on the wire for `target`.
+fn link_requests_to(packets: &[Vec<u8>], target: &DestinationHash) -> usize {
+    packets
+        .iter()
+        .filter(|packet| {
+            leviculum_core::packet::Packet::unpack(packet).is_ok_and(|parsed| {
+                parsed.flags.packet_type == leviculum_core::packet::PacketType::LinkRequest
+                    && parsed.destination_hash == target.into_bytes()
+            })
+        })
+        .count()
+}
+
+/// The fleet's announces heard by `client` in the given order.
+fn hear(client: &mut ClientHarness, fleet: &mut PnFleet, order: &[usize]) {
+    for &index in order {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+}
+
+fn key_known(client: &ClientHarness, destination: &DestinationHash) -> bool {
+    client
+        .node
+        .storage()
+        .get_identity(destination.as_bytes())
+        .is_some()
+}
+
+/// Order 2087, the preference for connectable nodes
+/// (`propagation_runtime.rs`, the `!linkable` ranking key of the switch in
+/// `tick_outbound`): a router-chosen node without a path is left for the
+/// alternative a link can be built to, even when the keyless alternative
+/// wins every other tie (equal hops and costs, the lower hash).
+#[test]
+fn a_switch_without_a_path_prefers_the_alternative_with_a_key() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 1,
+        ..TableCaps::desktop()
+    });
+    let mut alternatives = [1usize, 2];
+    alternatives.sort_by_key(|index| fleet.hashes[*index]);
+    let [keyless, keyed] = alternatives;
+    // Heard last, the keyed alternative holds the only identity slot.
+    hear(&mut client, &mut fleet, &[0, keyless, keyed]);
+    let (target, keyless, keyed) = (fleet.hashes[0], fleet.hashes[keyless], fleet.hashes[keyed]);
+    assert!(
+        keyless < keyed,
+        "precondition: the keyless one has the lower hash"
+    );
+    assert!(client.node.has_path(&keyless) && client.node.has_path(&keyed));
+    assert_eq!(client.node.hops_to(&keyless), client.node.hops_to(&keyed));
+    assert!(!key_known(&client, &keyless) && key_known(&client, &keyed));
+
+    let selected = client
+        .router
+        .select_outbound(&mut client.node, Some(target), false)
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    assert!(client.node.remove_path(target.as_bytes()));
+    let ticked = client.router.tick(&mut client.node).expect("tick");
+    let _ = client.absorb_router(ticked);
+    assert_eq!(
+        client.router.outbound_propagation_node(),
+        Some(keyed),
+        "the switch took a node no link can be built to"
+    );
+}
+
+/// Order 2087, the anti-flapping filter (the `linkable || !current_has_path`
+/// filter of the same switch): a router-chosen node that keeps its path but
+/// lost its key is not swapped for another keyless node, tick after tick.
+#[test]
+fn a_keyless_node_with_a_path_is_not_swapped_for_another_keyless_one() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(3);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 1,
+        ..TableCaps::desktop()
+    });
+    // The third node takes the only identity slot and loses its path, so it
+    // is no candidate.
+    hear(&mut client, &mut fleet, &[0, 1, 2]);
+    let (target, other, third) = (fleet.hashes[0], fleet.hashes[1], fleet.hashes[2]);
+    assert!(client.node.remove_path(third.as_bytes()));
+    assert!(client.node.has_path(&target) && client.node.has_path(&other));
+    assert!(!key_known(&client, &target) && !key_known(&client, &other));
+
+    let selected = client
+        .router
+        .select_outbound(&mut client.node, Some(target), false)
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    for _ in 0..3 {
+        clock.set(clock.get() + 1_000);
+        let ticked = client.router.tick(&mut client.node).expect("tick");
+        let _ = client.absorb_router(ticked);
+        assert_eq!(
+            client.router.outbound_propagation_node(),
+            Some(target),
+            "a keyless node was swapped for another keyless one"
+        );
+    }
+}
+
+/// Order 2087, the switch trigger "no link can be built" (not "no path"): a
+/// router-chosen node that keeps its path but lost its key is left on the
+/// next idle tick for a node a link can be built to, and its pending
+/// propagated message moves with it, due now. Not asked for its key first:
+/// a node without a key takes no upload until an announce of it arrives,
+/// the linkable alternative takes one now. The reference never switches by
+/// itself (`LXMRouter.py:412`); this widens our deviation from "no path" to
+/// "no link".
+#[test]
+fn a_router_chosen_node_without_a_key_is_left_with_its_messages() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(2);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 1,
+        ..TableCaps::desktop()
+    });
+    hear(&mut client, &mut fleet, &[0, 1]);
+    let (target, keyed) = (fleet.hashes[0], fleet.hashes[1]);
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(!key_known(&client, &target) && key_known(&client, &keyed));
+
+    let selected = client
+        .router
+        .select_outbound(&mut client.node, Some(target), false)
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let sender = identity(1);
+    let message = Message::create(
+        [0x42; 16],
+        LxmfNode::delivery_destination(identity_copy(&sender))
+            .expect("delivery")
+            .hash()
+            .into_bytes(),
+        &sender,
+        NOW_UNIX,
+        b"moved".to_vec(),
+        b"with its node".to_vec(),
+        Vec::new(),
+        DeliveryMethod::Propagated,
+    )
+    .expect("signed LXMF message");
+    let message_id = message.message_id;
+    let queued = client
+        .router
+        .enqueue(&client.node, message)
+        .expect("queue propagated message");
+    let _ = client.absorb_router(queued);
+    if let Some(entry) = client.router.outbound.get_mut(&message_id) {
+        entry.next_attempt_ms = u64::MAX;
+    }
+
+    clock.set(clock.get() + 1_000);
+    let ticked = client.router.tick(&mut client.node).expect("tick");
+    let _ = client.absorb_router(ticked);
+    assert_eq!(client.router.outbound_propagation_node(), Some(keyed));
+    let entry = client
+        .router
+        .outbound()
+        .get(&message_id)
+        .expect("the message moved with the switch");
+    assert_ne!(
+        entry.next_attempt_ms,
+        u64::MAX,
+        "the moved message is not due"
+    );
+}
+
+/// A client that wants a link to `fleet.hashes[0]` and asked for its key:
+/// path kept, identity evicted (cap 1), sync requested. Returns the client,
+/// its clock and the target.
+fn waiting_for_a_key(fleet: &mut PnFleet) -> (ClientHarness, Rc<Cell<u64>>, DestinationHash) {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 1,
+        ..TableCaps::desktop()
+    });
+    hear(&mut client, fleet, &[0, 1]);
+    let target = fleet.hashes[0];
+    assert!(client.node.has_path(&target) && !key_known(&client, &target));
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let sent = client.absorb_router(requested);
+    assert_eq!(
+        path_requests_for(&sent, &target),
+        1,
+        "precondition: asked once"
+    );
+    (client, clock, target)
+}
+
+fn path_found(client: &mut ClientHarness, target: DestinationHash) -> Vec<Vec<u8>> {
+    let output = client
+        .router
+        .handle_event(
+            &mut client.node,
+            &NodeEvent::PathFound {
+                destination_hash: target,
+                hops: 1,
+                interface_index: 0,
+            },
+        )
+        .expect("PathFound is no error");
+    client.absorb_router(output)
+}
+
+/// Order 2087, `connect_or_ask`: a `PathFound` for the wanted node that has
+/// a path and no key, outside the request interval, puts exactly one path
+/// request for it on the wire and starts no link.
+#[test]
+fn a_path_found_for_a_keyless_wanted_node_asks_once_and_links_nothing() {
+    let mut fleet = pn_fleet(2);
+    let (mut client, clock, target) = waiting_for_a_key(&mut fleet);
+    clock.set(clock.get() + leviculum_core::constants::PATH_REQUEST_MIN_INTERVAL_MS);
+    let sent = path_found(&mut client, target);
+    assert_eq!(path_requests_for(&sent, &target), 1);
+    assert_eq!(link_requests_to(&sent, &target), 0);
+}
+
+/// Order 2087, `connect_or_ask`: a `PathFound` for the wanted node whose
+/// path is gone again puts no request on the wire.
+#[test]
+fn a_path_found_for_a_wanted_node_without_a_path_asks_nothing() {
+    let mut fleet = pn_fleet(2);
+    let (mut client, clock, target) = waiting_for_a_key(&mut fleet);
+    assert!(client.node.remove_path(target.as_bytes()));
+    clock.set(clock.get() + leviculum_core::constants::PATH_REQUEST_MIN_INTERVAL_MS);
+    let sent = path_found(&mut client, target);
+    assert_eq!(path_requests_for(&sent, &target), 0);
+    assert_eq!(link_requests_to(&sent, &target), 0);
+}
+
+/// Only the `AnnounceReceived` events of a fresh announce of
+/// `fleet.hashes[index]`, handed to the router alone, so the
+/// `AnnounceReceived` arm of `PropagationTransport::handle_event` decides.
+fn announce_events_only(
+    client: &mut ClientHarness,
+    fleet: &mut PnFleet,
+    index: usize,
+) -> Vec<Vec<u8>> {
+    let (origin, origin_clock) = &mut fleet.nodes[index];
+    origin_clock.set(origin_clock.get() + 2_000);
+    let announce = origin
+        .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+        .expect("fleet announce");
+    let mut sent = Vec::new();
+    for packet in take_packets(announce.actions) {
+        let core = client.node.handle_packet(InterfaceId(0), &packet);
+        for event in core.events {
+            if matches!(event, NodeEvent::AnnounceReceived { .. }) {
+                let output = client
+                    .router
+                    .handle_event(&mut client.node, &event)
+                    .expect("announce event");
+                sent.extend(client.absorb_router(output));
+            }
+        }
+    }
+    sent
+}
+
+/// Order 2087, the `AnnounceReceived` guard: a propagation announce of a
+/// wanted node whose link is already pending starts no second link.
+#[test]
+fn an_announce_for_a_node_with_a_pending_link_starts_no_second_link() {
+    let mut fleet = pn_fleet(1);
+    let (mut client, _clock) =
+        capped_mailbox_client_with(leviculum_core::memory_storage::TableCaps::desktop());
+    hear(&mut client, &mut fleet, &[0]);
+    let target = fleet.hashes[0];
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let sent = client.absorb_router(requested);
+    assert_eq!(
+        link_requests_to(&sent, &target),
+        1,
+        "precondition: link pending"
+    );
+
+    let sent = announce_events_only(&mut client, &mut fleet, 0);
+    assert_eq!(
+        link_requests_to(&sent, &target),
+        0,
+        "a second link was started"
+    );
+}
+
+/// The twin: no link pending, the key arrives with the announce, and the
+/// `AnnounceReceived` arm starts the one link.
+#[test]
+fn an_announce_for_a_wanted_node_without_a_pending_link_starts_one() {
+    let mut fleet = pn_fleet(1);
+    let (mut client, _clock) =
+        capped_mailbox_client_with(leviculum_core::memory_storage::TableCaps::desktop());
+    let target = fleet.hashes[0];
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let sent = client.absorb_router(requested);
+    assert_eq!(
+        link_requests_to(&sent, &target),
+        0,
+        "precondition: nothing pending"
+    );
+
+    let sent = announce_events_only(&mut client, &mut fleet, 0);
+    assert_eq!(link_requests_to(&sent, &target), 1);
 }
