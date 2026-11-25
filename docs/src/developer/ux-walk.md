@@ -174,8 +174,7 @@ LOQUAX_UX_WALK_DUMP="<set>:<file>" cargo test --release -p loquax \
 ```
 
 A walk whose ground the format cannot say (no named store, a cache cap,
-prefilled regions) is refused rather than dumped. This is also what the
-flight recorder (the next order) writes.
+prefilled regions) is refused rather than dumped.
 
 ## Lived-in stores and the matrix
 
