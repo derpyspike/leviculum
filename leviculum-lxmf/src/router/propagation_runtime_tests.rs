@@ -2862,3 +2862,45 @@ fn audit2034_the_known_node_table_has_a_bound() {
         "the known-node table grew to {known} entries without a bound"
     );
 }
+
+/// Order 2042: the node the router has selected survives a flood of new
+/// nodes into the capped known table, so the selection made through the
+/// router reaches the transport's protection.
+#[test]
+fn the_selected_propagation_node_survives_a_flood_of_new_nodes() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+    use leviculum_core::memory_storage::TableCaps;
+
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps::local_client());
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    let selected = DestinationHash::new([0xee; 16]);
+    assert!(client
+        .router
+        .restore_known_propagation_node(KnownPropagationNode {
+            destination: selected,
+            announce: announce.clone(),
+        }));
+    let output = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(selected))
+        .expect("select node");
+    let _ = client.absorb_router(output);
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        assert!(client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            }));
+    }
+    assert_eq!(
+        client.router.known_propagation_nodes().count(),
+        MAX_KNOWN_PROPAGATION_NODES
+    );
+    assert!(
+        client.router.known_propagation_node(&selected).is_some(),
+        "the selected node was evicted by the flood"
+    );
+}
