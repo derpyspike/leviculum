@@ -99,4 +99,11 @@ echo "target fs: $(fs_of "${CARGO_TARGET_DIR:-$REPO_DIR/target}")"
 grep -E '^(Rss|VmRSS|VmSwap)' /proc/self/status || echo "no Rss/VmRSS/VmSwap lines in /proc/self/status"
 echo "=== end ci-gate environment ==="
 
+# The storage-check tests in leviculum-std that need a user namespace fail on
+# a host whose kernel refuses one, unless this is set (2073). The forge's
+# container may be such a host; with it set the tests still run where the
+# namespace works and print "SKIPPED <test>" where it does not, so the log
+# says which happened.
+export LEV_ALLOW_NO_USERNS=1
+
 just ci-gate

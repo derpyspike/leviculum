@@ -3202,11 +3202,18 @@ mod check_storage_usable_tests {
     #[cfg(target_os = "linux")]
     const CHILD_DIR: &str = "LEV_STORAGE_CHECK_CHILD_DIR";
 
+    /// The opt-out for a host whose kernel refuses user namespaces (a
+    /// container under the default seccomp profile). Without it such a host
+    /// fails the tests below instead of letting them pass untested (2073).
+    #[cfg(target_os = "linux")]
+    const ALLOW_NO_USERNS: &str = "LEV_ALLOW_NO_USERNS";
+
     /// Run the test `name` again in a child process of this test binary,
     /// with `CHILD_DIR` set to `dir` and `pre_exec` run in the child just
-    /// before the exec. `Ok(false)` when the kernel refused what `pre_exec`
-    /// asked for with EPERM (a container without user namespaces): the test
-    /// cannot set up its condition there.
+    /// before the exec. When the kernel refuses what `pre_exec` asks for
+    /// with EPERM the test cannot set up its condition: that panics, unless
+    /// `ALLOW_NO_USERNS` is set to 1, which skips it with `Ok(false)` and
+    /// says so.
     #[cfg(target_os = "linux")]
     fn run_child(
         name: &str,
@@ -3224,11 +3231,25 @@ mod check_storage_usable_tests {
         let output = match command.output() {
             Ok(output) => output,
             Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
-                println!("cannot set up the child's condition here: {e}");
-                return Ok(false);
+                if std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1") {
+                    // Straight to the stream, past libtest's capture, so the
+                    // skip shows in a gate log even when the test passes.
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "SKIPPED {name}: cannot set up the child's condition here ({e}); \
+                         {ALLOW_NO_USERNS}=1 allows the skip"
+                    );
+                    return Ok(false);
+                }
+                panic!(
+                    "{name}: cannot set up the child's condition here ({e}); \
+                     set {ALLOW_NO_USERNS}=1 to skip it on a host without user namespaces"
+                );
             }
             Err(e) => return Err(e),
         };
+        println!("RAN {name} in a child process");
         println!("{}", String::from_utf8_lossy(&output.stdout));
         assert!(
             output.status.success(),
@@ -3300,51 +3321,106 @@ mod check_storage_usable_tests {
         std::fs::write(&identity, key).unwrap();
         std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        // SAFETY: `geteuid` and `getegid` take no arguments and cannot fail.
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        let uid_map = format!("0 {uid} 1");
-        let gid_map = format!("0 {gid} 1");
-        let target = std::ffi::CString::new(dir.path().as_os_str().as_encoded_bytes()).unwrap();
         let ran = run_child(
             "storage::check_storage_usable_tests::a_wide_key_that_cannot_be_narrowed_is_a_fault",
             dir.path(),
-            move || {
-                // SAFETY: only async-signal-safe calls on prepared data.
-                unsafe {
-                    cvt(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
-                    write_proc_file(c"/proc/self/setgroups", b"deny")?;
-                    write_proc_file(c"/proc/self/uid_map", uid_map.as_bytes())?;
-                    write_proc_file(c"/proc/self/gid_map", gid_map.as_bytes())?;
-                    let none = std::ptr::null();
-                    cvt(libc::mount(
-                        none,
-                        c"/".as_ptr(),
-                        none,
-                        libc::MS_REC | libc::MS_PRIVATE,
-                        std::ptr::null(),
-                    ))?;
-                    cvt(libc::mount(
-                        target.as_ptr(),
-                        target.as_ptr(),
-                        none,
-                        libc::MS_BIND,
-                        std::ptr::null(),
-                    ))?;
-                    cvt(libc::mount(
-                        none,
-                        target.as_ptr(),
-                        none,
-                        libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
-                        std::ptr::null(),
-                    ))?;
-                }
-                Ok(())
-            },
+            bind_read_only(dir.path()),
         )
         .unwrap();
         if ran {
             let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o644, "the check changed the key's mode");
+        }
+    }
+
+    /// A `pre_exec` closure that puts the child in its own user and mount
+    /// namespace, mapped to the caller's uid and gid, with `dir` bound
+    /// read-only onto itself.
+    #[cfg(target_os = "linux")]
+    fn bind_read_only(
+        dir: &std::path::Path,
+    ) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
+        // SAFETY: `geteuid` and `getegid` take no arguments and cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let uid_map = format!("0 {uid} 1");
+        let gid_map = format!("0 {gid} 1");
+        let target = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        move || {
+            // SAFETY: only async-signal-safe calls on prepared data.
+            unsafe {
+                cvt(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+                write_proc_file(c"/proc/self/setgroups", b"deny")?;
+                write_proc_file(c"/proc/self/uid_map", uid_map.as_bytes())?;
+                write_proc_file(c"/proc/self/gid_map", gid_map.as_bytes())?;
+                let none = std::ptr::null();
+                cvt(libc::mount(
+                    none,
+                    c"/".as_ptr(),
+                    none,
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    std::ptr::null(),
+                ))?;
+                cvt(libc::mount(
+                    target.as_ptr(),
+                    target.as_ptr(),
+                    none,
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                ))?;
+                cvt(libc::mount(
+                    none,
+                    target.as_ptr(),
+                    none,
+                    libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+                    std::ptr::null(),
+                ))?;
+            }
+            Ok(())
+        }
+    }
+
+    /// 2073: the twin of the test above. An owner-only key on the same
+    /// read-only bind needs no narrowing, so `load` takes it and the check
+    /// must pass it: a read-only directory alone is no fault.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_narrow_key_on_a_read_only_directory_is_usable() {
+        use crate::file_identity_store::FileIdentityStore;
+        use leviculum_core::identity_store::IdentityStore as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            assert!(
+                std::fs::write(dir.join("probe"), b"x").is_err(),
+                "the set-up: the directory must be read-only"
+            );
+            match FileIdentityStore::new(&dir).load() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the oracle: load must take this key, got none"),
+                Err(e) => panic!("the oracle: load must take this key, got {e}"),
+            }
+            check_storage_usable(&dir).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("transport_identity");
+        let key = Identity::generate(&mut rand_core::OsRng)
+            .private_key_bytes()
+            .unwrap();
+        std::fs::write(&identity, key).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ran = run_child(
+            "storage::check_storage_usable_tests::a_narrow_key_on_a_read_only_directory_is_usable",
+            dir.path(),
+            bind_read_only(dir.path()),
+        )
+        .unwrap();
+        if ran {
+            let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the check changed the key's mode");
         }
     }
 
