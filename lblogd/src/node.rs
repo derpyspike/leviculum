@@ -208,9 +208,12 @@ impl BlogNode {
         // working directory that was deleted (Linux); a directory the build
         // could not write to; a `transport_identity` that cannot be read,
         // is damaged, or has a wide mode `load` could not narrow. What does
-        // not win: the page identity file, read only after the connect, and
-        // a fault only a real write shows (a full disk, a quota, an
-        // immutable file). Those surface once the daemon answers.
+        // not win: the page identity file, read only after the connect; a
+        // fault only a real write shows (a full disk, a quota, an immutable
+        // file); and a wide key whose chmod a root-squashed NFS export or an
+        // LSM refuses. Those surface once the daemon answers. One case is
+        // refused too eagerly: a process with CAP_FOWNER but not euid 0
+        // could narrow another user's wide key, and the check refuses it.
         let storage = config.data_dir.join("storage");
         if let Err(absent) = leviculum_std::interfaces::probe_shared_instance(&config.instance_name)
         {

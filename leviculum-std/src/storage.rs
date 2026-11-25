@@ -403,7 +403,14 @@ pub fn create_secret_dir_all(path: &Path) -> std::io::Result<()> {
 ///
 /// Not covered, because only a real write shows them: a full disk, a quota,
 /// an immutable or append-only file attribute, a filesystem that refuses the
-/// rename or the fsync.
+/// rename or the fsync. Nor a wide key whose narrowing chmod is refused for
+/// a reason the ownership and read-only tests cannot see, such as root on
+/// a root-squashed NFS export or a denial by an LSM (SELinux, AppArmor):
+/// the check passes it and `load` fails.
+///
+/// The other way round, a process that is not euid 0 but holds CAP_FOWNER
+/// is refused a wide key another user owns, although `load` could narrow
+/// it: the owner test asks for euid 0, not for the capability.
 pub fn check_storage_usable(base: &Path) -> Result<()> {
     let mut existing = base;
     let found = loop {
