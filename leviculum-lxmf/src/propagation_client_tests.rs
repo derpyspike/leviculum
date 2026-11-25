@@ -1241,3 +1241,184 @@ fn the_known_node_table_follows_its_model_through_a_random_run() {
         "the run reached a table full of protected nodes"
     );
 }
+
+/// Audit 2042: after a partial retain the recency index matches the map, and
+/// the next new node in a full table evicts the least recently heard kept node.
+#[test]
+fn audit2042_retain_keeps_the_recency_index_in_step() {
+    let announces = propagation_announces(6);
+    let pool: Vec<DestinationHash> = announces
+        .iter()
+        .map(|announce| *announce.destination_hash())
+        .collect();
+    let mut transport =
+        PropagationTransport::with_known_capacity(DestinationHash::new([7; 16]), [7; 16], 3);
+    for announce in &announces[..3] {
+        assert!(transport.remember_announce(announce).is_some());
+    }
+    let keep: BTreeSet<DestinationHash> = [pool[0], pool[2]].into_iter().collect();
+    transport.retain_known_nodes(&keep);
+    assert_eq!(
+        transport.known_nodes.len(),
+        2,
+        "retain dropped the unlisted node"
+    );
+    assert_eq!(transport.known_by_heard.len(), 2, "index follows the map");
+    for (heard, destination) in &transport.known_by_heard {
+        assert_eq!(
+            transport
+                .known_nodes
+                .get(destination)
+                .map(|entry| entry.heard),
+            Some(*heard)
+        );
+    }
+    // One free slot: no eviction.
+    assert!(transport.remember_announce(&announces[3]).is_some());
+    let members: BTreeSet<DestinationHash> = transport
+        .known_nodes()
+        .map(|known| known.destination)
+        .collect();
+    let expected: BTreeSet<DestinationHash> = [pool[0], pool[2], pool[3]].into_iter().collect();
+    assert_eq!(members, expected);
+    // Full: the least recently heard kept node (pool[0]) goes.
+    assert!(transport.remember_announce(&announces[4]).is_some());
+    let members: BTreeSet<DestinationHash> = transport
+        .known_nodes()
+        .map(|known| known.destination)
+        .collect();
+    let expected: BTreeSet<DestinationHash> = [pool[2], pool[3], pool[4]].into_iter().collect();
+    assert_eq!(members, expected);
+    assert_eq!(transport.known_by_heard.len(), 3);
+    for (heard, destination) in &transport.known_by_heard {
+        assert_eq!(
+            transport
+                .known_nodes
+                .get(destination)
+                .map(|entry| entry.heard),
+            Some(*heard)
+        );
+    }
+}
+
+/// Audit 2042: a flood of strangers evicts neither the selected nor a linked
+/// node, and a table full of protected nodes refuses a new one.
+#[test]
+fn audit2042_a_stranger_flood_keeps_the_selected_and_linked_nodes() {
+    let announces = propagation_announces(24);
+    let pool: Vec<DestinationHash> = announces
+        .iter()
+        .map(|announce| *announce.destination_hash())
+        .collect();
+    let mut transport =
+        PropagationTransport::with_known_capacity(DestinationHash::new([7; 16]), [7; 16], 4);
+    assert!(transport.remember_announce(&announces[0]).is_some());
+    assert!(transport.remember_announce(&announces[1]).is_some());
+    transport.set_selected(Some(pool[0]));
+    transport.wanted_links.insert(pool[1]);
+    // Twenty-two strangers announce with fresh identities.
+    for announce in &announces[2..] {
+        assert!(transport.remember_announce(announce).is_some());
+    }
+    assert_eq!(transport.known_nodes().count(), 4);
+    assert!(
+        transport.known_node(&pool[0]).is_some(),
+        "selected node evicted"
+    );
+    assert!(
+        transport.known_node(&pool[1]).is_some(),
+        "linked node evicted"
+    );
+    assert!(transport.known_node(&pool[22]).is_some());
+    assert!(transport.known_node(&pool[23]).is_some());
+    // Every entry protected: a new node is refused, nothing panics.
+    transport.wanted_links.insert(pool[22]);
+    transport
+        .pending_links
+        .insert(pool[23], LinkId::new([1; 16]));
+    let decoded = PropagationNodeAnnounce::decode(announces[0].app_data()).expect("metadata");
+    assert!(!transport.restore_known_node(KnownPropagationNode {
+        destination: DestinationHash::new([0xab; 16]),
+        announce: decoded.clone(),
+    }));
+    assert_eq!(transport.known_nodes().count(), 4);
+    assert_eq!(transport.known_by_heard.len(), 4);
+    // An update of a protected node in a full table is taken and evicts nothing.
+    assert!(transport.restore_known_node(KnownPropagationNode {
+        destination: pool[0],
+        announce: decoded,
+    }));
+    assert_eq!(transport.known_nodes().count(), 4);
+    for destination in [pool[0], pool[1], pool[22], pool[23]] {
+        assert!(transport.known_node(&destination).is_some());
+    }
+}
+
+/// Audit 2042: `retain_known_nodes` is a public writer of the capped table.
+/// After it, the recency index must still match the map exactly, and
+/// later inserts must neither exceed the ceiling nor evict out of order.
+#[test]
+fn audit2042_retain_then_flood_keeps_the_ceiling_and_the_recency_order() {
+    const CAPACITY: usize = 4;
+    let announces = propagation_announces(1);
+    let decoded = PropagationNodeAnnounce::decode(announces[0].app_data()).expect("metadata");
+    let node = |b: u8| KnownPropagationNode {
+        destination: DestinationHash::new([b; 16]),
+        announce: decoded.clone(),
+    };
+    let mut transport =
+        PropagationTransport::with_known_capacity(DestinationHash::new([7; 16]), [7; 16], CAPACITY);
+    // After every step: the index and the map agree key by key, and the
+    // table is at or below its ceiling.
+    let in_step = |transport: &PropagationTransport, step: &str| {
+        assert!(
+            transport.known_nodes.len() <= CAPACITY,
+            "{step}: the table grew past its ceiling: {}",
+            transport.known_nodes.len()
+        );
+        assert_eq!(
+            transport.known_by_heard.len(),
+            transport.known_nodes.len(),
+            "{step}: index and map differ in length"
+        );
+        for (heard, destination) in &transport.known_by_heard {
+            assert_eq!(
+                transport.known_nodes.get(destination).map(|e| e.heard),
+                Some(*heard),
+                "{step}: index key without its row"
+            );
+        }
+    };
+    for b in 1..=4u8 {
+        assert!(transport.restore_known_node(node(b)));
+        in_step(&transport, "fill");
+    }
+    let keep: BTreeSet<DestinationHash> =
+        [DestinationHash::new([3; 16]), DestinationHash::new([4; 16])]
+            .into_iter()
+            .collect();
+    transport.retain_known_nodes(&keep);
+    assert_eq!(transport.known_nodes.len(), 2);
+    assert_eq!(
+        transport.known_by_heard.len(),
+        transport.known_nodes.len(),
+        "retain left stale keys in the recency index"
+    );
+    in_step(&transport, "retain");
+    // Re-insert a retained node and a removed one, then flood.
+    assert!(transport.restore_known_node(node(3)));
+    assert!(transport.restore_known_node(node(1)));
+    in_step(&transport, "re-insert");
+    for b in 5..=40u8 {
+        assert!(transport.restore_known_node(node(b)));
+        in_step(&transport, "flood");
+    }
+    let members: BTreeSet<DestinationHash> =
+        transport.known_nodes().map(|k| k.destination).collect();
+    let expected: BTreeSet<DestinationHash> =
+        (37..=40u8).map(|b| DestinationHash::new([b; 16])).collect();
+    assert_eq!(
+        members, expected,
+        "the survivors are the most recently heard"
+    );
+}

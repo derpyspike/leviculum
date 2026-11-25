@@ -3139,3 +3139,129 @@ fn a_wait_for_an_evicted_identity_ends_and_frees_the_switch() {
         "the router stayed on the node it could not reach: {now:?}"
     );
 }
+
+/// Audit 2042: the second writer of the selection (the failover in
+/// `tick_outbound`) must protect its node as the first one does. A stranger
+/// flooding the table after the switch must not evict the failover's node.
+#[test]
+fn audit2042_a_node_chosen_by_failover_survives_a_known_node_flood() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+
+    let mut harness = deferred_upload_harness(91, 92, 93);
+    let chosen = harness
+        .client
+        .router
+        .select_outbound_propagation_node(&mut harness.client.node, None)
+        .expect("the router chooses the only node it knows");
+    let _ = harness.client.absorb_router(chosen);
+    assert_eq!(
+        harness.client.router.outbound_propagation_node(),
+        Some(harness.server_hash)
+    );
+
+    let (mut second_sink, second_hash) = upload_sink(94);
+    let announced = second_sink
+        .node
+        .announce_destination(&second_hash, Some(&propagation_announce()))
+        .expect("announce the second propagation node");
+    let _ = harness.client.receive(take_packets(announced.actions));
+    assert!(harness
+        .client
+        .router
+        .known_propagation_node(&second_hash)
+        .is_some());
+
+    assert!(harness
+        .client
+        .node
+        .remove_path(harness.server_hash.as_bytes()));
+    let switching = harness
+        .client
+        .router
+        .tick(&mut harness.client.node)
+        .expect("switching tick");
+    let _ = harness.client.absorb_router(switching);
+    assert_eq!(
+        harness.client.router.outbound_propagation_node(),
+        Some(second_hash),
+        "precondition: the failover moved the selection"
+    );
+
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        hash[15] = 0x5a;
+        let _ = harness
+            .client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            });
+    }
+    assert!(
+        harness.client.router.known_propagation_nodes().count() <= MAX_KNOWN_PROPAGATION_NODES,
+        "the ceiling holds"
+    );
+    assert!(
+        harness
+            .client
+            .router
+            .known_propagation_node(&second_hash)
+            .is_some(),
+        "the node chosen by failover was evicted by a stranger's flood"
+    );
+}
+
+/// Audit 2042: a transport handed back by `disable_propagation_client` and
+/// enabled again must not keep protecting a selection no runtime holds.
+#[test]
+fn audit2042_a_reenabled_client_does_not_protect_the_old_selection() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+    use leviculum_core::memory_storage::TableCaps;
+
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps::local_client());
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    let old = DestinationHash::new([0xee; 16]);
+    assert!(client
+        .router
+        .restore_known_propagation_node(KnownPropagationNode {
+            destination: old,
+            announce: announce.clone(),
+        }));
+    let output = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(old))
+        .expect("select node");
+    let _ = client.absorb_router(output);
+
+    let transport = client
+        .router
+        .disable_propagation_client()
+        .expect("the transport comes back");
+    client
+        .router
+        .enable_propagation_client(transport, PropagationClientConfig::default())
+        .expect("matching identity");
+    assert_eq!(client.router.outbound_propagation_node(), None);
+
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        assert!(client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            }));
+    }
+    assert_eq!(
+        client.router.known_propagation_nodes().count(),
+        MAX_KNOWN_PROPAGATION_NODES
+    );
+    assert!(
+        client.router.known_propagation_node(&old).is_none(),
+        "a selection the new runtime does not hold still protected its node"
+    );
+}
