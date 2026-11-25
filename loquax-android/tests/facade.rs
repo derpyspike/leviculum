@@ -9117,9 +9117,14 @@ async fn audit_2062_a_send_while_the_home_is_away_fails_visibly_and_keeps_no_fil
                 body: body.to_string(),
             })))
             .expect("a Done");
-        // Measured from the moment `Request::Send` returns: the runner's
-        // `/send` budget (`session::BUDGET`) plus 20 s of slack for the
-        // session's turn and this loop's polling.
+        // Measured from the moment `Request::Send` returns. The deadline is
+        // `session::BUDGET` (60 s) plus 20 s of slack, but that budget is not
+        // what ends the send: under CPUQuota=25% (order 2075, six runs of
+        // this test and its sibling) send to failure took 39.7 s to 42.7 s,
+        // so a timer shorter than `session::BUDGET` sets it, somewhere in
+        // `loquax/src/home/client.rs` or `loquax/src/home/runner.rs`, and
+        // that timer is still unidentified. Tightening this deadline means
+        // naming that timer first, not shrinking `BUDGET`.
         let sent = std::time::Instant::now();
         let deadline = sent + loquax_android::session::BUDGET + Duration::from_secs(20);
         assert!(done.ok, "{done:?}");
@@ -9202,10 +9207,16 @@ async fn a_send_to_a_home_that_does_not_answer_fails_with_a_notice() {
                 body: body.to_string(),
             })))
             .expect("a Done");
-        // Measured from the moment `Request::Send` returns: the runner's
-        // `/send` budget (`session::BUDGET`) plus 20 s of slack for the
-        // session's turn and this loop's polling. The link is already down
-        // before the send, so no link watch needs room here.
+        // Measured from the moment `Request::Send` returns. The deadline is
+        // `session::BUDGET` (60 s) plus 20 s of slack, but that budget is not
+        // what ends the send: under CPUQuota=25% (order 2075, six runs of
+        // this test and its sibling) send to failure took 39.7 s to 42.7 s,
+        // so a timer shorter than `session::BUDGET` sets it, somewhere in
+        // `loquax/src/home/client.rs` or `loquax/src/home/runner.rs`, and
+        // that timer is still unidentified. Tightening this deadline means
+        // naming that timer first, not shrinking `BUDGET`.
+        // The link is already down before the send, so no link watch needs
+        // room here.
         let sent = std::time::Instant::now();
         let deadline = sent + loquax_android::session::BUDGET + Duration::from_secs(20);
         assert!(done.ok, "{done:?}");
