@@ -965,3 +965,40 @@ fn audit2030_an_absurd_first_hop_answer_does_not_overflow_the_window() {
         .advance(timeout_ms.saturating_add(1));
     let _ = initiator.handle_timeout();
 }
+
+/// A sane first-hop answer lets a dead handshake end (the control). A
+/// saturated answer must end too, instead of holding the link slot forever.
+#[test]
+fn audit2034_an_absurd_first_hop_answer_cannot_hold_a_link_slot_forever() {
+    const DAY_MS: u64 = 86_400_000;
+    let rounds = LINK_REQUEST_MAX_RETRIES as usize + 2;
+    let (_responder, dest_hash, signing_key) = make_responder();
+
+    let mut sane = make_initiator();
+    let _sane_iface = add_iface(&mut sane, "I_sane");
+    let (sane_link, _routed, _out) = sane
+        .connect_with_first_hop_timeout(dest_hash, &signing_key, Some(1_000))
+        .expect("connect with a sane answer");
+    for _ in 0..rounds {
+        sane.transport().clock().advance(DAY_MS);
+        let _ = sane.handle_timeout();
+    }
+    assert!(
+        sane.link(&sane_link).is_none(),
+        "control: a dead handshake with a sane window ends"
+    );
+
+    let mut absurd = make_initiator();
+    let _absurd_iface = add_iface(&mut absurd, "I_absurd");
+    let (absurd_link, _routed, _out) = absurd
+        .connect_with_first_hop_timeout(dest_hash, &signing_key, Some(u64::MAX))
+        .expect("connect with an absurd answer");
+    for _ in 0..rounds {
+        absurd.transport().clock().advance(DAY_MS);
+        let _ = absurd.handle_timeout();
+    }
+    assert!(
+        absurd.link(&absurd_link).is_none(),
+        "a saturated first-hop answer held a pending link past every retry"
+    );
+}
