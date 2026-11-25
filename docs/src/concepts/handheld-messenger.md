@@ -670,6 +670,29 @@ path requests and links; the home's key and the device identity written
 to flash on `Done(Ok)`; then `lnflash --home`, a control fact in the
 envelope and its handler, which ends in the same record.
 
+### A send while the home is away (2062, 2065)
+
+A send on a client goes to the home as one `/send`
+(`loquax/src/home/runner.rs#send_home`, on the terminal, the window and
+Android alike). If the home does not take it within the budget, the
+bubble ends `failed` and the error toast says so; nothing is kept for a
+later try. `a_send_to_a_home_that_does_not_answer_fails_with_a_notice`
+in `loquax-android/tests/facade.rs` pins that.
+
+Builds between 8d6089edc and a43a4087f (2026-11-17 to 2026-11-24)
+instead kept such a send in a `home-pending/` directory under the app's
+or client's home and retried it. Order 2062 took that back, and today's
+builds neither read, send nor remove those files: a message still lying
+there was never delivered and the user is not told. **Decision
+(2026-11-25): the files are left where they are, no code touches
+them.** The kept send will be ordered again with a state-machine oracle,
+and that order decides what becomes of old files. Devices checked:
+
+| device | `home-pending/` |
+|---|---|
+| hamster (desktop) | none (checked 2026-11-25) |
+| Lew's phones | not checked |
+
 ### Slice four, host half (1361)
 
 The first image that boots the renderer on the M9, built and proven on
