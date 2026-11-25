@@ -7395,6 +7395,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             return Ok(());
         }
 
+        // Validated, not held, not ours: the key and the ratchet are kept
+        // whatever the arms below do to the path (`validated_announce.rs`).
+        self.keep_validated_key_and_ratchet(&announce, dest_hash, now);
+
         crate::tracing::debug!(
             "received announce dest=<{}> iface={} hops={} path_response={}",
             HexShort(&dest_hash),
@@ -7503,7 +7507,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     dest = %HexShort(&dest_hash),
                     "Dropped announce, random hash already seen (replay)"
                 );
-                self.drop_replay_keeping_its_key(&announce, dest_hash);
+                self.stats.record_drop(DropReason::AnnounceReplay);
                 return Ok(());
             }
         }
@@ -7891,15 +7895,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // the client is still alive and its expiry timer should reset.
         if from_local {
             self.storage.set_local_client_known_dest(dest_hash, now);
-        }
-
-        // Refresh known ratchet unconditionally for valid announces.
-        // Same reasoning as local_client timestamp: even when the path table isn't
-        // updated, a ratchet that keeps arriving in valid announces should refresh
-        // its expiry timer (Python Identity._remember_ratchet).
-        if let Some(ratchet_pub) = announce.ratchet() {
-            self.storage
-                .remember_known_ratchet(dest_hash, *ratchet_pub, now);
         }
 
         // If rate-limited and the path table wouldn't improve, drop early.
@@ -16003,6 +15998,56 @@ mod tests {
                 ..TransportConfig::default()
             };
             Transport::new(config, clock, MemoryStorage::with_defaults(), identity)
+        }
+
+        /// Order 2087: a copy from a next hop refused for this emission
+        /// (leviculum#852, order 1672) is dropped as a route, but it
+        /// validated, so it gives back the key like the reference
+        /// (`Identity.py:598`, reached from `Transport.py:1714`).
+        #[test]
+        fn a_copy_from_a_refused_next_hop_restores_the_key() {
+            let mut transport = make_transport_enabled();
+            let identity = Identity::generate(&mut OsRng);
+            let key = identity.public_key_bytes();
+            let (raw, dest_hash) = make_announce_raw_for_identity(identity, 1, PacketContext::None);
+            let mut packet = Packet::unpack(&raw).unwrap();
+            let next_hop = [0x66; TRUNCATED_HASHBYTES];
+            packet.flags.header_type = crate::packet::HeaderType::Type2;
+            packet.flags.transport_type = crate::packet::TransportType::Transport;
+            packet.transport_id = Some(next_hop);
+            let mut buf = [0u8; 500];
+            let len = packet.pack(&mut buf).unwrap();
+            let now = transport.clock.now_ms();
+            transport
+                .loop_refusals
+                .get_or_insert_with(Box::default)
+                .0
+                .push(LoopRefusal {
+                    dest_hash,
+                    next_hop,
+                    random_blob: [0x42; crate::constants::RANDOM_HASHBYTES],
+                    expires_ms: now + 60_000,
+                    cause: RefusalCause::ProvenLoop,
+                });
+            let replays = transport.stats().drops_announce_replay();
+            transport.process_incoming(0, &buf[..len]).unwrap();
+            assert_eq!(
+                transport.stats().drops_announce_replay(),
+                replays + 1,
+                "precondition: the refused next hop's copy was dropped"
+            );
+            assert!(
+                !transport.storage.has_path(&dest_hash),
+                "refused as a route"
+            );
+            assert_eq!(
+                transport
+                    .storage
+                    .get_identity(&dest_hash)
+                    .map(|i| i.public_key_bytes()),
+                Some(key),
+                "a validated copy from a refused next hop did not give back its key"
+            );
         }
 
         /// A credible "real unix time" for the calendar tests, expressed
@@ -38127,4 +38172,4 @@ mod fresh_announce_pacing;
 #[cfg(test)]
 pub(crate) use fresh_announce_pacing::FRESH_ANNOUNCE_SPACING_MS;
 
-mod replayed_announce;
+mod validated_announce;

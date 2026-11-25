@@ -39,7 +39,7 @@ use crate::node::{NodeCore, NodeCoreBuilder};
 use crate::packet::{HeaderType, Packet, PacketContext, PacketData, TransportType};
 use crate::storage_types::PathEntry;
 use crate::test_utils::{MockClock, TEST_TIME_MS};
-use crate::traits::Storage;
+use crate::traits::{Clock, Storage};
 use crate::transport::{Action, InterfaceId};
 use crate::DestinationHash;
 
@@ -261,6 +261,11 @@ fn forged_copy_binds_nothing(forge: fn(&[u8]) -> Vec<u8>) {
         Some(a.public_key),
         "control: the genuine copy"
     );
+    assert_eq!(
+        ratchet_of(&node, &a.dest()),
+        ratchet,
+        "control: the genuine ratchet"
+    );
     assert_path_unchanged(&node, &a.dest(), &installed);
 }
 
@@ -318,4 +323,151 @@ fn a_relayed_path_response_restores_an_evicted_key_and_leaves_the_path() {
     feed(&mut node, &relayed(&raw_a, PacketContext::PathResponse));
     assert_eq!(key_of(&node, &a.dest()), Some(a.public_key));
     assert_path_unchanged(&node, &a.dest(), &installed);
+}
+
+/// `Identity.py:618-619`: the ratchet comes back with the key on the replay
+/// arm, and a replay from an origin without one invents none.
+#[test]
+fn a_replay_restores_the_ratchet_with_the_key() {
+    let mut a = origin("a", true);
+    let mut b = origin("b", false);
+    let mut node = node_with_one_identity(false);
+    let raw_a = a.announce();
+    let installed = evicted(&mut node, &raw_a, &a, &mut b);
+    let ratchet = ratchet_of(&node, &a.dest());
+    assert!(
+        ratchet.is_some(),
+        "precondition: a announces with a ratchet"
+    );
+    node.storage_mut().expire_known_ratchets(u64::MAX, 0);
+    assert_eq!(
+        ratchet_of(&node, &a.dest()),
+        None,
+        "precondition: the ratchet expired"
+    );
+
+    feed(&mut node, &raw_a);
+    assert_eq!(key_of(&node, &a.dest()), Some(a.public_key));
+    assert_eq!(
+        ratchet_of(&node, &a.dest()),
+        ratchet,
+        "the replay gave back no ratchet"
+    );
+    assert_path_unchanged(&node, &a.dest(), &installed);
+
+    let mut c = origin("c", false);
+    let raw_c = c.announce();
+    feed(&mut node, &raw_c);
+    feed(&mut node, &raw_c);
+    assert_eq!(
+        ratchet_of(&node, &c.dest()),
+        None,
+        "a replay without a ratchet made one"
+    );
+}
+
+/// Over the hop limit (`Transport.py:1750` runs after `:1714`).
+#[test]
+fn an_announce_over_the_hop_limit_restores_the_key() {
+    let mut a = origin("a", false);
+    let mut b = origin("b", false);
+    let mut node = node_with_one_identity(false);
+    let raw_a = a.announce();
+    let installed = evicted(&mut node, &raw_a, &a, &mut b);
+    let mut far = Packet::unpack(&relayed(&raw_a, PacketContext::None)).unwrap();
+    far.hops = 200;
+    let drops = node.transport.stats().drops_announce_over_max_hops();
+    feed(&mut node, &pack(&far));
+    assert_eq!(
+        node.transport.stats().drops_announce_over_max_hops(),
+        drops + 1,
+        "precondition"
+    );
+    assert_eq!(key_of(&node, &a.dest()), Some(a.public_key));
+    assert_path_unchanged(&node, &a.dest(), &installed);
+}
+
+/// Two emissions of `a`, the older one returned first in the tuple.
+fn older_and_newer(a: &mut Origin) -> (Vec<u8>, Vec<u8>) {
+    let older = a.announce();
+    a.node.transport.clock().advance(10_000);
+    let newer = a.announce();
+    (older, newer)
+}
+
+/// An older emission at equal hops is not accepted (`transport.rs`, the
+/// `None` of the equal-or-fewer arm) and only its blob is recorded.
+#[test]
+fn an_older_emission_at_equal_hops_restores_the_key() {
+    let mut a = origin("a", false);
+    let mut b = origin("b", false);
+    let mut node = node_with_one_identity(false);
+    let (older, newer) = older_and_newer(&mut a);
+    let installed = evicted(&mut node, &newer, &a, &mut b);
+    feed(&mut node, &older);
+    assert_eq!(key_of(&node, &a.dest()), Some(a.public_key));
+    let after = node.get_path_clone(&a.dest()).unwrap();
+    assert_eq!(after.hops, installed.hops);
+    assert_eq!(after.next_hop, installed.next_hop);
+}
+
+/// An older emission with more hops (the `None` of the more-hops arm).
+#[test]
+fn an_older_emission_with_more_hops_restores_the_key() {
+    let mut a = origin("a", false);
+    let mut b = origin("b", false);
+    let mut node = node_with_one_identity(false);
+    let (older, newer) = older_and_newer(&mut a);
+    let installed = evicted(&mut node, &newer, &a, &mut b);
+    feed(&mut node, &relayed(&older, PacketContext::None));
+    assert_eq!(key_of(&node, &a.dest()), Some(a.public_key));
+    let after = node.get_path_clone(&a.dest()).unwrap();
+    assert_eq!(after.hops, installed.hops);
+    assert_eq!(after.next_hop, installed.next_hop);
+}
+
+/// Rate limited with no path improvement: a transport node heard the newer
+/// emission inside the rate window, the older one is dropped.
+#[test]
+fn a_rate_limited_announce_restores_the_key() {
+    let mut a = origin("a", false);
+    let mut b = origin("b", false);
+    let mut node = node_with_one_identity(true);
+    let (older, newer) = older_and_newer(&mut a);
+    let installed = evicted(&mut node, &newer, &a, &mut b);
+    let drops = node.transport.stats().drops_announce_rate_limited();
+    feed(&mut node, &older);
+    assert_eq!(
+        node.transport.stats().drops_announce_rate_limited(),
+        drops + 1,
+        "precondition: the rate-limited arm dropped it"
+    );
+    assert_eq!(key_of(&node, &a.dest()), Some(a.public_key));
+    assert_path_unchanged(&node, &a.dest(), &installed);
+}
+
+/// A network echo of a local client's destination, not newer than the
+/// emission we cached from the client (#374): refused as a route.
+#[test]
+fn a_stale_echo_of_a_local_client_destination_restores_the_key() {
+    let mut a = origin("a", false);
+    let mut node = node_with_one_identity(false);
+    let raw_a = a.announce();
+    let now = node.transport.clock().now_ms();
+    node.storage_mut()
+        .set_local_client_known_dest(a.dest(), now);
+    node.storage_mut()
+        .set_announce_cache(a.dest(), raw_a.clone());
+    let replays = node.transport.stats().drops_announce_replay();
+    feed(&mut node, &relayed(&raw_a, PacketContext::None));
+    assert_eq!(
+        node.transport.stats().drops_announce_replay(),
+        replays + 1,
+        "precondition"
+    );
+    assert!(
+        node.get_path_clone(&a.dest()).is_none(),
+        "refused as a route"
+    );
+    assert_eq!(key_of(&node, &a.dest()), Some(a.public_key));
 }
