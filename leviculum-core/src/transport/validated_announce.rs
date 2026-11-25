@@ -37,9 +37,23 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     ///
     /// The key is written only when none is stored, so a stream of echoes
     /// costs no key parse and does not reorder the table; the accepted
-    /// announce's event still refreshes it in the node. The ratchet is
-    /// refreshed on every validated announce that carries one, as the
-    /// reference does, so its expiry runs from the last copy heard.
+    /// announce's event still refreshes it in the node.
+    ///
+    /// The ratchet is overwritten by every validated announce that carries
+    /// one, a replay of an older emission included: such a copy sets the
+    /// known ratchet back to the older one. The reference does the same,
+    /// `Identity._remember_ratchet` stores any validated ratchet that differs
+    /// from the known one and never compares ages (`Identity.py:433-440`).
+    /// The destination's retained ratchets, 512 of them
+    /// (`leviculum-core/src/ratchet.rs#DEFAULT_RETAINED_RATCHETS`), are what
+    /// keep a message encrypted to the older ratchet decryptable.
+    ///
+    /// Deviation: the reference stores only on change, so an unchanged
+    /// ratchet keeps its first received time. Ours writes on every validated
+    /// copy and so refreshes the received time with an unchanged ratchet,
+    /// and its expiry runs from the last copy heard. Wire and semantics are
+    /// unchanged: the same ratchet is used either way, it is only forgotten
+    /// later.
     pub(super) fn keep_validated_key_and_ratchet(
         &mut self,
         announce: &ReceivedAnnounce,
