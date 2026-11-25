@@ -2940,7 +2940,11 @@ fn audit2034_a_sync_to_a_known_node_with_a_path_but_no_identity_asks_once() {
     assert!(client.router.known_propagation_node(&target).is_some());
     assert!(client.node.has_path(&target), "precondition: path kept");
     assert!(
-        client.node.storage().get_identity(target.as_bytes()).is_none(),
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
         "precondition: identity evicted"
     );
 
@@ -2999,17 +3003,20 @@ fn audit2034_an_upload_to_a_known_node_with_a_path_but_no_identity_asks_once() {
     assert!(client.router.known_propagation_node(&target).is_some());
     assert!(client.node.has_path(&target), "precondition: path kept");
     assert!(
-        client.node.storage().get_identity(target.as_bytes()).is_none(),
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
         "precondition: identity evicted"
     );
 
     let client_identity = identity(1);
-    let source = LxmfNode::delivery_destination(identity_copy(&client_identity))
-        .expect("source");
+    let source = LxmfNode::delivery_destination(identity_copy(&client_identity)).expect("source");
     let source_hash = *source.hash();
     let recipient_identity = identity(4);
-    let recipient = LxmfNode::delivery_destination(identity_copy(&recipient_identity))
-        .expect("recipient");
+    let recipient =
+        LxmfNode::delivery_destination(identity_copy(&recipient_identity)).expect("recipient");
     let recipient_hash = *recipient.hash();
     client
         .node
@@ -3032,10 +3039,7 @@ fn audit2034_an_upload_to_a_known_node_with_a_path_but_no_identity_asks_once() {
     )
     .expect("signed LXMF message");
     let message_id = message.message_id;
-    let queued = client
-        .router
-        .enqueue(&client.node, message)
-        .expect("queue");
+    let queued = client.router.enqueue(&client.node, message).expect("queue");
     let _ = client.absorb_router(queued);
 
     let prepared = client.router.tick(&mut client.node).expect("prepare");
@@ -3057,4 +3061,81 @@ fn audit2034_an_upload_to_a_known_node_with_a_path_but_no_identity_asks_once() {
         }
     }
     assert_eq!(requests_for(&sent, target.as_bytes()), 1);
+}
+
+/// Order 2079: a known node whose identity was evicted while its path stayed
+/// is waited for like a node without a path, and when that wait ends without
+/// an identity the sync is over: it no longer holds the router on that node,
+/// and the next tick moves a node this router chose itself to a reachable one.
+#[test]
+fn a_wait_for_an_evicted_identity_ends_and_frees_the_switch() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    for index in 0..4 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+    let target = fleet.hashes[0];
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    // Chosen by the router, not named by a caller: only such a node may be
+    // swapped for a reachable one.
+    let selected = client
+        .router
+        .select_outbound(&mut client.node, Some(target), false)
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested)
+    );
+
+    // While the wait runs, the sync keeps its node.
+    let start = clock.get();
+    clock.set(start + PROPAGATION_PATH_TIMEOUT_MS - 1);
+    let ticked = client
+        .router
+        .tick(&mut client.node)
+        .expect("tick in the wait");
+    let _ = client.absorb_router(ticked);
+    assert_eq!(client.router.outbound_propagation_node(), Some(target));
+    assert!(super::sync_is_active(
+        client.router.propagation_client_state().expect("client")
+    ));
+
+    // No answer arrives: the wait ends as it ends without a path.
+    clock.set(start + PROPAGATION_PATH_TIMEOUT_MS);
+    let ticked = client
+        .router
+        .tick(&mut client.node)
+        .expect("tick at the deadline");
+    let _ = client.absorb_router(ticked);
+    let state = client.router.propagation_client_state().expect("client");
+    assert!(!super::sync_is_active(state), "still active in {state:?}");
+    let now = client.router.outbound_propagation_node();
+    assert!(
+        now.is_some_and(|destination| destination != target && client.node.has_path(&destination)),
+        "the router stayed on the node it could not reach: {now:?}"
+    );
 }

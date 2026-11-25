@@ -555,6 +555,20 @@ impl PropagationTransport {
         }
 
         self.wanted_links.insert(destination);
+        if node.has_path(&destination) && !Self::has_identity(node, &destination) {
+            // The identity table evicted the node's key while its path stayed
+            // (order 2079): a link cannot be built without the key, and the
+            // answer to a path request brings the announce that carries it.
+            // The installed path goes first, so that answer is not refused
+            // as a replay of the announce it was built from; the node is then
+            // a node without a path, waited for the same way. One request,
+            // through the ordinary per-destination throttle.
+            node.remove_path(destination.as_bytes());
+            return Ok(PropagationTransportOutput {
+                core: node.request_path(&destination),
+                events: Vec::new(),
+            });
+        }
         if !node.has_path(&destination) {
             return Ok(PropagationTransportOutput {
                 core: node.request_path_unthrottled(&destination),
@@ -562,6 +576,31 @@ impl PropagationTransport {
             });
         }
         self.connect(node, destination)
+    }
+
+    /// Whether a link to `destination` can be built now: a path to it and
+    /// the identity whose key signs its link proofs.
+    pub(crate) fn can_connect<R, C, S>(
+        node: &NodeCore<R, C, S>,
+        destination: &DestinationHash,
+    ) -> bool
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        node.has_path(destination) && Self::has_identity(node, destination)
+    }
+
+    fn has_identity<R, C, S>(node: &NodeCore<R, C, S>, destination: &DestinationHash) -> bool
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        node.storage()
+            .get_identity(destination.as_bytes())
+            .is_some()
     }
 
     fn connect<R, C, S>(

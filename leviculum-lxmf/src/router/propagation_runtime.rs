@@ -854,7 +854,7 @@ impl PropagationRuntime {
             self.set_state(PropagationClientState::Failed, &mut output);
             return Ok(output);
         };
-        if node.has_path(&destination) {
+        if PropagationTransport::can_connect(node, &destination) {
             self.client.path_deadline_ms = None;
             self.client.path_ended_ms = Some(node.now_ms());
             self.set_state(PropagationClientState::LinkEstablishing, &mut output);
@@ -1608,7 +1608,7 @@ impl LxmfRouter {
             .filter(|link_id| node.link(link_id).is_some_and(|link| link.is_active()));
         if let Some(link_id) = active_link {
             propagation.begin_list_request(node, link_id, &mut output)?;
-        } else if node.has_path(&destination) {
+        } else if PropagationTransport::can_connect(node, &destination) {
             propagation.set_state(PropagationClientState::LinkEstablishing, &mut output);
             output
                 .core
