@@ -86,12 +86,18 @@ impl HeldPort {
     /// A listener on the held port. The hold stays, so when the listener is
     /// dropped the port is still this test's and dials are refused again.
     ///
-    /// Panics when a listener from the peer's previous life still accepts on
-    /// the port after [`PREVIOUS_LISTENER_GRACE`]: a node's accept task drops
-    /// its listener asynchronously after the node stopped
+    /// Panics with "the previous listener still listens" when a listener
+    /// from the peer's previous life is still open on the port after
+    /// [`PREVIOUS_LISTENER_GRACE`]: a node's accept task drops its listener
+    /// asynchronously after the node stopped
     /// (`leviculum-std/src/interfaces/tcp.rs`, the `new_interface_tx.closed()`
     /// arm), so a short wait is the normal case, a long one a listener that
     /// outlived its node.
+    ///
+    /// The wait ends no later than [`PREVIOUS_LISTENER_GRACE`] plus one
+    /// [`DIAL_TIMEOUT`]: the pause between two dials never runs past the
+    /// grace period, so the last dial starts when it ends at the latest, and
+    /// each dial gives up after [`DIAL_TIMEOUT`].
     pub fn listen(&self) -> TcpListener {
         self.wait_for_no_listener();
         let listener = socket();
@@ -108,29 +114,62 @@ impl HeldPort {
     }
 
     /// Wait until a dial to the held port is refused, or panic.
+    ///
+    /// A live listener answers a dial in one of these ways, and each counts
+    /// as "the previous listener still listens": it accepts, or, once its
+    /// accept queue is full and the kernel drops the SYN, the dial times out
+    /// (`TimedOut`, `WouldBlock`), or the kernel resets it (`ConnectionReset`,
+    /// `ConnectionAborted`). Any other error cannot come from a live listener
+    /// (for instance `AddrNotAvailable` when the host ran out of ephemeral
+    /// ports) and panics at once with the error, since a dial that fails that
+    /// way says nothing about the port.
     fn wait_for_no_listener(&self) {
-        let deadline = Instant::now() + PREVIOUS_LISTENER_GRACE;
+        let started = Instant::now();
+        let deadline = started + PREVIOUS_LISTENER_GRACE;
         loop {
-            match TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)) {
+            let last = match TcpStream::connect_timeout(&self.addr, DIAL_TIMEOUT) {
                 Err(e) if e.kind() == ErrorKind::ConnectionRefused => return,
-                Ok(_) | Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Ok(_) => panic!(
-                    "held port {}: the previous listener still listens after {:?}",
-                    self.addr.port(),
-                    PREVIOUS_LISTENER_GRACE
-                ),
+                Ok(_) => "accepted".to_string(),
+                Err(e) if from_a_live_listener(e.kind()) => e.to_string(),
                 Err(e) => panic!(
-                    "held port {}: a dial before listening failed with {e} after {:?}, \
-                     not refused",
-                    self.addr.port(),
-                    PREVIOUS_LISTENER_GRACE
+                    "held port {}: a dial before listening failed with {e}, which says \
+                     nothing about a listener",
+                    self.addr.port()
                 ),
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                panic!(
+                    "held port {}: the previous listener still listens after {:?} \
+                     (last dial: {last})",
+                    self.addr.port(),
+                    now - started
+                );
             }
+            // Never pause past the deadline: the last dial starts by then.
+            std::thread::sleep(DIAL_PAUSE.min(deadline - now));
         }
     }
 }
+
+/// Whether a dial error is one a live listener on the port can cause: a full
+/// accept queue drops the SYN, so the dial times out, or resets it when the
+/// host aborts on overflow.
+fn from_a_live_listener(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+    )
+}
+
+/// How long one dial of [`HeldPort::listen`]'s wait may take.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The pause between two dials of [`HeldPort::listen`]'s wait.
+const DIAL_PAUSE: Duration = Duration::from_millis(20);
 
 /// How long [`HeldPort::listen`] waits for a previous listener to close.
 pub const PREVIOUS_LISTENER_GRACE: Duration = Duration::from_secs(5);

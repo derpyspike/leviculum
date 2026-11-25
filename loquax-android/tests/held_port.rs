@@ -82,9 +82,47 @@ fn a_second_listener_while_the_first_lives_is_refused() {
     let held = HeldPort::new();
     let first = held.listen();
     let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| held.listen()));
+    let payload = match second {
+        Ok(_) => {
+            panic!("a second listener came up on the held port while the first still listened")
+        }
+        Err(payload) => payload,
+    };
+    let message = panic_message(payload.as_ref());
     assert!(
-        second.is_err(),
-        "a second listener came up on the held port while the first still listened"
+        message.contains("still listens"),
+        "the panic names another cause: {message}"
+    );
+    drop(first);
+}
+
+/// A panic payload's text: `panic!` with arguments carries a `String`, a
+/// literal `panic!` a `&str`.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// The panic for a previous listener that still lives must say so ("still
+/// listens"), not a dial error, even when that listener never accepts and its
+/// accept queue fills during the grace period, so that later dials time out
+/// instead of being accepted (audit of 2061, its requested test).
+#[test]
+fn a_live_previous_listener_is_named_as_still_listening() {
+    let held = HeldPort::new();
+    let first = held.listen();
+    let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| held.listen()));
+    let payload = match second {
+        Ok(_) => panic!("a second listener came up beside the first"),
+        Err(payload) => payload,
+    };
+    let message = panic_message(payload.as_ref());
+    assert!(
+        message.contains("still listens"),
+        "the panic names another cause: {message}"
     );
     drop(first);
 }
