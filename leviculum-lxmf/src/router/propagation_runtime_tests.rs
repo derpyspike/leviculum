@@ -2904,3 +2904,157 @@ fn the_selected_propagation_node_survives_a_flood_of_new_nodes() {
         "the selected node was evicted by the flood"
     );
 }
+
+/// A real identity eviction leaves the node known with its path intact. A
+/// sync must ask for the node once and must not stay in LinkEstablishing.
+#[test]
+fn audit2034_a_sync_to_a_known_node_with_a_path_but_no_identity_asks_once() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    fn requests_for(packets: &[Vec<u8>], target: &[u8; 16]) -> usize {
+        let hash = path_request_hash();
+        packets
+            .iter()
+            .filter(|packet| {
+                leviculum_core::packet::Packet::unpack(packet).is_ok_and(|parsed| {
+                    parsed.destination_hash == hash
+                        && parsed.data.as_slice().get(..16) == Some(&target[..])
+                })
+            })
+            .count()
+    }
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    for index in 0..4 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+    let target = fleet.hashes[0];
+    assert!(client.router.known_propagation_node(&target).is_some());
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client.node.storage().get_identity(target.as_bytes()).is_none(),
+        "precondition: identity evicted"
+    );
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let sent = match client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+    {
+        Ok(output) => client.absorb_router(output),
+        Err(error) => panic!("the sync failed on an evicted identity: {error:?}"),
+    };
+    assert_eq!(requests_for(&sent, target.as_bytes()), 1);
+    assert_ne!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::LinkEstablishing),
+        "no link can be establishing without the node's identity"
+    );
+}
+
+/// The upload path into the same state: the tick must succeed and ask for
+/// the node instead of spending the message's attempts on a refused connect.
+#[test]
+fn audit2034_an_upload_to_a_known_node_with_a_path_but_no_identity_asks_once() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    fn requests_for(packets: &[Vec<u8>], target: &[u8; 16]) -> usize {
+        let hash = path_request_hash();
+        packets
+            .iter()
+            .filter(|packet| {
+                leviculum_core::packet::Packet::unpack(packet).is_ok_and(|parsed| {
+                    parsed.destination_hash == hash
+                        && parsed.data.as_slice().get(..16) == Some(&target[..])
+                })
+            })
+            .count()
+    }
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    for index in 0..4 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let _ = client.receive(take_packets(announce.actions));
+    }
+    let target = fleet.hashes[0];
+    assert!(client.router.known_propagation_node(&target).is_some());
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client.node.storage().get_identity(target.as_bytes()).is_none(),
+        "precondition: identity evicted"
+    );
+
+    let client_identity = identity(1);
+    let source = LxmfNode::delivery_destination(identity_copy(&client_identity))
+        .expect("source");
+    let source_hash = *source.hash();
+    let recipient_identity = identity(4);
+    let recipient = LxmfNode::delivery_destination(identity_copy(&recipient_identity))
+        .expect("recipient");
+    let recipient_hash = *recipient.hash();
+    client
+        .node
+        .remember_identity(recipient_hash, public_identity(&recipient_identity));
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let message = Message::create(
+        recipient_hash.into_bytes(),
+        source_hash.into_bytes(),
+        &client_identity,
+        NOW_UNIX,
+        Vec::new(),
+        b"upload after identity eviction".to_vec(),
+        Vec::new(),
+        DeliveryMethod::Propagated,
+    )
+    .expect("signed LXMF message");
+    let message_id = message.message_id;
+    let queued = client
+        .router
+        .enqueue(&client.node, message)
+        .expect("queue");
+    let _ = client.absorb_router(queued);
+
+    let prepared = client.router.tick(&mut client.node).expect("prepare");
+    let mut sent = client.absorb_router(prepared);
+    if client.events.iter().any(|event| {
+        matches!(
+            event,
+            RouterEvent::PropagationStampPending(request) if request.message_id == message_id
+        )
+    }) {
+        let stamped = client
+            .router
+            .set_outbound_propagation_stamp(&message_id, [0x5a; 32], client.node.now_ms())
+            .expect("attach stamp");
+        sent.extend(client.absorb_router(stamped));
+        match client.router.tick(&mut client.node) {
+            Ok(output) => sent.extend(client.absorb_router(output)),
+            Err(error) => panic!("the tick failed on an evicted identity: {error:?}"),
+        }
+    }
+    assert_eq!(requests_for(&sent, target.as_bytes()), 1);
+}
