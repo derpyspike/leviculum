@@ -260,9 +260,15 @@ pub const MAX_PATH_REQUEST_TAGS: usize = 32_000;
 /// serves the automated callers: the link-timeout rediscovery
 /// (`handle_link_timeouts`, :703), the failed-handshake recovery in
 /// `NodeCore` (:538), and two of our own, the relay's no-path solicitation
-/// and the peer-up pull. `request_path_unthrottled` skips it and serves every
+/// and the peer-up pull, and one LXMF caller: the propagation client's
+/// request for a known node whose identity the table evicted while its path
+/// stayed (`PropagationTransport::ensure_link` and `connect_or_ask` in
+/// `leviculum-lxmf`, orders 2079 and 2081), so a sync and an upload attempt
+/// on the same node within the interval put one request on the wire, not
+/// two. `request_path_unthrottled` skips it and serves every other
 /// application (711): the `ReticulumNode::request_path` API behind the client
-/// tools and the FFI, LXMF delivery and propagation, the propagation nodes'
+/// tools and the FFI, LXMF delivery, the propagation client's request for a
+/// node without a path, the propagation nodes'
 /// peer sync, and the board's telemetry. A local client's request reaching a
 /// shared instance is a packet to forward, not a request of the daemon's own,
 /// and is forwarded without the interval (Transport.py:3006-3013).

@@ -621,7 +621,7 @@ without payload after `PROPAGATION_LINK_MAX_INACTIVITY_SECS` = 180 s
 `reference/LXMF/LXMF/LXMRouter.py:968-974`). The board has no such
 pass; its inbound links fall to the core's generic stale rule,
 keepalive 360 s × 2 + 5 s grace
-(`leviculum-core/src/constants.rs:272-278`).
+(`leviculum-core/src/constants.rs:278-284`).
 What a phone sees: nothing directly. What the *next* phone sees: the
 board holds exactly four links
 (`max_endpoint_links`, `leviculum-nrf/heap-budget/src/lib.rs:440`),
