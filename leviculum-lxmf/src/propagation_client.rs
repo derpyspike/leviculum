@@ -559,11 +559,11 @@ impl PropagationTransport {
             // The identity table evicted the node's key while its path stayed
             // (order 2079): a link cannot be built without the key, and the
             // answer to a path request brings the announce that carries it.
-            // The installed path goes first, so that answer is not refused
-            // as a replay of the announce it was built from; the node is then
-            // a node without a path, waited for the same way. One request,
-            // through the ordinary per-destination throttle.
-            node.remove_path(destination.as_bytes());
+            // The path stays (order 2081): the core takes the key from a
+            // valid announce even when it refuses the copy as a replay, as
+            // the reference does (`Identity.py:598`), so a relay's cached
+            // answer restores it and the caller's tick then connects. One
+            // request, through the ordinary per-destination throttle.
             return Ok(PropagationTransportOutput {
                 core: node.request_path(&destination),
                 events: Vec::new(),
@@ -590,6 +590,53 @@ impl PropagationTransport {
         S: Storage,
     {
         node.has_path(destination) && Self::has_identity(node, destination)
+    }
+
+    /// Expire the path to `destination` so the cached answer to the next
+    /// path request is accepted as a replacement route instead of being
+    /// refused as a replay of the emission the path was built from. The
+    /// core still takes the identity from such a refused copy (order 2081),
+    /// but not the announce event that carries a propagation node's signed
+    /// metadata, so a node whose route outlived that metadata (a legacy
+    /// snapshot) can only be learnt again this way. One path, never the
+    /// global replay protection.
+    pub(crate) fn expire_path_for_cached_answer<R, C, S>(
+        node: &mut NodeCore<R, C, S>,
+        destination: &DestinationHash,
+    ) where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        if node.has_path(destination) {
+            node.remove_path(destination.as_bytes());
+        }
+    }
+
+    /// An event said the wanted node may be reachable: link to it when a
+    /// link can be built, and otherwise (no path yet, or the identity was
+    /// evicted again in the same batch) ask once through the ordinary
+    /// throttle and leave the caller's wait as it is (order 2081).
+    fn connect_or_ask<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+        destination: DestinationHash,
+    ) -> Result<PropagationTransportOutput, PropagationTransportError>
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        if Self::can_connect(node, &destination) {
+            return self.connect(node, destination);
+        }
+        if !node.has_path(&destination) {
+            return Ok(PropagationTransportOutput::default());
+        }
+        Ok(PropagationTransportOutput {
+            core: node.request_path(&destination),
+            events: Vec::new(),
+        })
     }
 
     fn has_identity<R, C, S>(node: &NodeCore<R, C, S>, destination: &DestinationHash) -> bool
@@ -892,9 +939,8 @@ impl PropagationTransport {
 
                 if self.wanted_links.contains(&destination)
                     && !self.pending_links.contains_key(&destination)
-                    && node.has_path(&destination)
                 {
-                    output.merge(self.connect(node, destination)?);
+                    output.merge(self.connect_or_ask(node, destination)?);
                 }
             }
             NodeEvent::PathFound {
@@ -902,7 +948,7 @@ impl PropagationTransport {
             } if self.wanted_links.contains(destination_hash)
                 && !self.pending_links.contains_key(destination_hash) =>
             {
-                output.merge(self.connect(node, *destination_hash)?);
+                output.merge(self.connect_or_ask(node, *destination_hash)?);
             }
             NodeEvent::LinkEstablished {
                 link_id,

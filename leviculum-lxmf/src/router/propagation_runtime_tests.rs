@@ -3076,7 +3076,13 @@ fn a_wait_for_an_evicted_identity_ends_and_frees_the_switch() {
         identity_cap: 2,
         ..TableCaps::desktop()
     });
-    for index in 0..4 {
+    // Order 2081: the alternative with the lowest hash, which wins every tie
+    // on hops and costs, is heard second, so the flood evicts its identity
+    // as well as the target's (cap 2, drop-oldest).
+    let mut order: Vec<usize> = (1..4).collect();
+    order.sort_by_key(|index| fleet.hashes[*index]);
+    order.insert(0, 0);
+    for index in order {
         let announce = fleet.nodes[index]
             .0
             .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
@@ -3137,6 +3143,16 @@ fn a_wait_for_an_evicted_identity_ends_and_frees_the_switch() {
     assert!(
         now.is_some_and(|destination| destination != target && client.node.has_path(&destination)),
         "the router stayed on the node it could not reach: {now:?}"
+    );
+    // Order 2081: the switch lands on a node it can link to, not on another
+    // node whose identity the same flood evicted.
+    assert!(
+        now.is_some_and(|destination| client
+            .node
+            .storage()
+            .get_identity(destination.as_bytes())
+            .is_some()),
+        "the switch chose a node without an identity: {now:?}"
     );
 }
 
@@ -3264,4 +3280,375 @@ fn audit2042_a_reenabled_client_does_not_protect_the_old_selection() {
         client.router.known_propagation_node(&old).is_none(),
         "a selection the new runtime does not hold still protected its node"
     );
+}
+
+/// Audit 2079: the answer a transport node gives from its cache is the
+/// node's original emission. After `ensure_link` dropped the path, that
+/// replay must restore the identity and let the sync build its link.
+/// Helpers: `pn_fleet`, `capped_mailbox_client_with`, `take_packets`,
+/// `propagation_announce` (this file).
+#[test]
+fn audit2079_the_cached_answer_restores_the_identity_and_the_sync_links() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    let mut captured: Vec<Vec<u8>> = Vec::new();
+    for index in 0..4 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let packets = take_packets(announce.actions);
+        if index == 0 {
+            captured = packets.clone();
+        }
+        let _ = client.receive(packets);
+    }
+    let target = fleet.hashes[0];
+    assert!(!captured.is_empty(), "precondition: announce captured");
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested)
+    );
+
+    // The cached answer: the same emission, byte for byte.
+    let _ = client.receive(captured);
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_some(),
+        "the cached answer did not restore the identity"
+    );
+    assert!(
+        client.node.has_path(&target),
+        "the cached answer did not restore the path"
+    );
+
+    let ticked = client.router.tick(&mut client.node).expect("tick");
+    let _ = client.absorb_router(ticked);
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::LinkEstablishing),
+        "the sync did not move on to its link after the identity came back"
+    );
+}
+
+/// Audit 2079, the negative case: while the client waits for a node whose
+/// path and identity are both gone, an announce for that hash with a broken
+/// signature must not bind a key or install a path. Positive control: the
+/// genuine announce afterwards is accepted.
+/// Helpers: `pn_fleet`, `capped_mailbox_client_with`, `take_packets`,
+/// `propagation_announce` (this file).
+#[test]
+fn audit2079_a_forged_announce_in_the_wait_is_refused_and_the_genuine_one_taken() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(4);
+    let (mut client, _clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    let mut captured: Vec<Vec<u8>> = Vec::new();
+    for index in 0..4 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        let packets = take_packets(announce.actions);
+        if index == 0 {
+            captured = packets.clone();
+        }
+        let _ = client.receive(packets);
+    }
+    let target = fleet.hashes[0];
+    assert!(client.node.has_path(&target), "precondition: path kept");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+    // Order 2081: the sync keeps the path (the cached answer restores the
+    // key on its own), so the window this test attacks, path and identity
+    // both gone, is the one a path that expires during the wait opens.
+    client.node.remove_path(target.as_bytes());
+    assert!(
+        !client.node.has_path(&target),
+        "precondition: the wait runs without a path"
+    );
+
+    // Forged: the last byte lies in the signed app data, so the signature
+    // no longer verifies.
+    let forged: Vec<Vec<u8>> = captured
+        .iter()
+        .map(|packet| {
+            let mut bytes = packet.clone();
+            if let Some(last) = bytes.last_mut() {
+                *last ^= 0x01;
+            }
+            bytes
+        })
+        .collect();
+    for packet in &forged {
+        let core = client.node.handle_packet(InterfaceId(0), packet);
+        for event in core.events {
+            let _ = client
+                .router
+                .handle_event(&mut client.node, &event)
+                .expect("a forged announce is no error for the router");
+        }
+    }
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "a forged announce bound a key to the propagation node"
+    );
+    assert!(
+        !client.node.has_path(&target),
+        "a forged announce installed a path"
+    );
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested)
+    );
+
+    // Positive control: the genuine emission is taken.
+    let _ = client.receive(captured);
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_some(),
+        "the genuine announce was refused"
+    );
+}
+
+/// Audit 2079, the event-path sibling: one batch restores the node's path
+/// and identity and then evicts the identity again before the router sees
+/// the events. The router's `PathFound` handling must be no error, and the
+/// sync must still end at its deadline instead of sitting in
+/// LinkEstablishing.
+/// Helpers: `pn_fleet`, `capped_mailbox_client_with`, `take_packets`,
+/// `propagation_announce` (this file); `super::sync_is_active`.
+#[test]
+fn audit2079_a_batch_that_evicts_the_identity_again_is_no_error_and_no_wedge() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(6);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    let mut packets_of: Vec<Vec<Vec<u8>>> = Vec::new();
+    for index in 0..6 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        packets_of.push(take_packets(announce.actions));
+    }
+    for packets in packets_of.iter().take(4) {
+        let _ = client.receive(packets.clone());
+    }
+    let target = fleet.hashes[0];
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted"
+    );
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let start = clock.get();
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+
+    // One batch: the cached answer for the target, then two new nodes
+    // whose identities push the target's out again (drop-oldest, cap 2).
+    let mut batch = Vec::new();
+    for packet in packets_of[0]
+        .iter()
+        .chain(packets_of[4].iter())
+        .chain(packets_of[5].iter())
+    {
+        batch.extend(client.node.handle_packet(InterfaceId(0), packet).events);
+    }
+    assert!(client.node.has_path(&target), "precondition: path back");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted again inside the batch"
+    );
+    let mut queue: VecDeque<NodeEvent> = batch.into();
+    while let Some(event) = queue.pop_front() {
+        match client.router.handle_event(&mut client.node, &event) {
+            Ok(output) => {
+                client.events.extend(output.events);
+                queue.extend(output.core.events);
+            }
+            Err(error) => panic!("a missing identity became a router error: {error:?}"),
+        }
+    }
+
+    clock.set(start + PROPAGATION_PATH_TIMEOUT_MS);
+    let ticked = client
+        .router
+        .tick(&mut client.node)
+        .expect("tick at the deadline");
+    let _ = client.absorb_router(ticked);
+    let state = client.router.propagation_client_state().expect("client");
+    assert!(
+        !super::sync_is_active(state)
+            || client
+                .node
+                .storage()
+                .get_identity(target.as_bytes())
+                .is_some(),
+        "the sync is wedged in {state:?} without the node's identity"
+    );
+}
+
+/// Order 2081, the event-path sibling with the path kept by the sync: the
+/// path expires during the wait, and one batch brings it back while a flood
+/// evicts the identity again. A `PathFound` for the wanted node without its
+/// identity is no router error, starts no link, and leaves the wait with its
+/// deadline: the sync ends at `PROPAGATION_PATH_TIMEOUT_MS`.
+#[test]
+fn a_path_found_without_the_identity_keeps_the_wait_and_its_deadline() {
+    use leviculum_core::memory_storage::TableCaps;
+
+    let mut fleet = pn_fleet(6);
+    let (mut client, clock) = capped_mailbox_client_with(TableCaps {
+        identity_cap: 2,
+        ..TableCaps::desktop()
+    });
+    let mut packets_of: Vec<Vec<Vec<u8>>> = Vec::new();
+    for index in 0..6 {
+        let announce = fleet.nodes[index]
+            .0
+            .announce_destination(&fleet.hashes[index], Some(&propagation_announce()))
+            .expect("fleet announce");
+        packets_of.push(take_packets(announce.actions));
+    }
+    for packets in packets_of.iter().take(4) {
+        let _ = client.receive(packets.clone());
+    }
+    let target = fleet.hashes[0];
+
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select");
+    let _ = client.absorb_router(selected);
+    let start = clock.get();
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("the sync starts");
+    let _ = client.absorb_router(requested);
+    client.node.remove_path(target.as_bytes());
+
+    let mut batch = Vec::new();
+    for packet in packets_of[0]
+        .iter()
+        .chain(packets_of[4].iter())
+        .chain(packets_of[5].iter())
+    {
+        batch.extend(client.node.handle_packet(InterfaceId(0), packet).events);
+    }
+    assert!(client.node.has_path(&target), "precondition: path back");
+    assert!(
+        client
+            .node
+            .storage()
+            .get_identity(target.as_bytes())
+            .is_none(),
+        "precondition: identity evicted again inside the batch"
+    );
+    assert!(
+        batch.iter().any(|event| matches!(
+            event,
+            NodeEvent::PathFound { destination_hash, .. } if *destination_hash == target
+        )),
+        "precondition: the batch reports the wanted node's path"
+    );
+    let mut queue: VecDeque<NodeEvent> = batch.into();
+    while let Some(event) = queue.pop_front() {
+        match client.router.handle_event(&mut client.node, &event) {
+            Ok(output) => {
+                client.events.extend(output.events);
+                queue.extend(output.core.events);
+            }
+            Err(error) => panic!("a missing identity became a router error: {error:?}"),
+        }
+    }
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::PathRequested),
+        "no link was started, so the sync must still wait"
+    );
+
+    clock.set(start + PROPAGATION_PATH_TIMEOUT_MS);
+    let ticked = client
+        .router
+        .tick(&mut client.node)
+        .expect("tick at the deadline");
+    let _ = client.absorb_router(ticked);
+    let state = client.router.propagation_client_state().expect("client");
+    assert!(!super::sync_is_active(state), "still active in {state:?}");
 }

@@ -316,8 +316,13 @@ impl PropagationRuntime {
             destination_hash, ..
         } = event
         {
+            // Only when the transport above started the link: a path whose
+            // identity was evicted in the same batch starts none (order
+            // 2081), and the wait keeps its deadline instead of sitting in
+            // LinkEstablishing with no link and no clock.
             if self.outbound_node.as_ref() == Some(destination_hash)
                 && self.client.state == PropagationClientState::PathRequested
+                && PropagationTransport::can_connect(node, destination_hash)
             {
                 self.client.path_deadline_ms = None;
                 self.set_state(PropagationClientState::LinkEstablishing, &mut output);
@@ -345,8 +350,12 @@ impl PropagationRuntime {
         match event {
             PropagationTransportEvent::NodeAnnounced(known) => {
                 let destination = known.destination;
+                // The same rule as the `PathFound` arm: the announce may
+                // have been followed by an eviction of its identity in the
+                // same batch, and then no link was started (order 2081).
                 if self.outbound_node == Some(destination)
                     && self.client.state == PropagationClientState::PathRequested
+                    && PropagationTransport::can_connect(node, &destination)
                 {
                     self.client.path_deadline_ms = None;
                     self.set_state(PropagationClientState::LinkEstablishing, output);
@@ -951,8 +960,18 @@ impl PropagationRuntime {
         // (`:1461-1470`). The reference never switches nodes by itself at
         // all (`outbound_propagation_node` is set only by its caller,
         // `:412`), so the next tick moving on is still the deviation it was.
+        //
+        // Order 2081: "reachable" is a node a link can be built to, a path
+        // AND the identity that signs its proofs. The core keeps a path whose
+        // identity the table evicted (and a relay's cached answer brings the
+        // key back without moving the path), so a node with a path alone is
+        // left as well. An alternative a link can be built to wins over one
+        // with a path alone; while the current node still has its path, only
+        // such an alternative is taken, so two nodes without keys are never
+        // swapped for each other tick after tick.
+        let current_has_path = node.hops_to(&propagation_node).is_some();
         if !self.outbound_pinned
-            && node.hops_to(&propagation_node).is_none()
+            && !PropagationTransport::can_connect(node, &propagation_node)
             && !sync_is_active(self.client.state)
         {
             if let Some(alternative) = self
@@ -960,17 +979,21 @@ impl PropagationRuntime {
                 .known_nodes()
                 .filter(|known| known.destination != propagation_node && known.announce.enabled)
                 .filter_map(|known| {
-                    node.hops_to(&known.destination).map(|hops| {
-                        (
-                            hops,
-                            known.announce.peering_cost,
-                            known.announce.stamp_cost,
-                            known.destination,
-                        )
-                    })
+                    let linkable = PropagationTransport::can_connect(node, &known.destination);
+                    node.hops_to(&known.destination)
+                        .filter(|_| linkable || !current_has_path)
+                        .map(|hops| {
+                            (
+                                !linkable,
+                                hops,
+                                known.announce.peering_cost,
+                                known.announce.stamp_cost,
+                                known.destination,
+                            )
+                        })
                 })
                 .min()
-                .map(|(_, _, _, destination)| destination)
+                .map(|(_, _, _, _, destination)| destination)
             {
                 self.set_outbound_node(Some(alternative));
                 self.client = MailboxSync::default();
@@ -1079,10 +1102,8 @@ impl PropagationRuntime {
             // this incomplete route before requesting it again so the response
             // can be validated as the replacement path and repopulate the
             // propagation metadata. Never weaken global replay protection.
-            if self.transport.known_node(&propagation_node).is_none()
-                && node.hops_to(&propagation_node).is_some()
-            {
-                node.remove_path(propagation_node.as_bytes());
+            if self.transport.known_node(&propagation_node).is_none() {
+                PropagationTransport::expire_path_for_cached_answer(node, &propagation_node);
             }
             let mut exhausted = false;
             if let Some(entry) = router.outbound.get_mut(&message_id) {
