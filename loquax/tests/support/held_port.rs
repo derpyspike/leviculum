@@ -22,12 +22,21 @@
 //! `SO_REUSEPORT` only on the hold, a socket without it is refused
 //! (`loquax-android/tests/held_port.rs`, red with `SO_REUSEADDR` on the
 //! hold). Port-0 binds and outgoing connections are kept off a bound number
-//! by the kernel's bind table, as they are off any listener's.
+//! by the kernel's bind table, as they are off any listener's: measured by
+//! `port_zero_binds_never_get_a_held_number` and
+//! `outgoing_connects_never_get_a_held_number` in the same test file.
+//!
+//! `SO_REUSEPORT` would also let a second listener come up beside one from
+//! the peer's previous life that is still open, and the kernel would split
+//! the dials between them. [`HeldPort::listen`] therefore dials the port
+//! first and refuses to listen while anything there still accepts.
 
 // Each including test binary uses a part of it.
 #![allow(dead_code)]
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
@@ -56,6 +65,14 @@ impl HeldPort {
         Self { _hold: hold, addr }
     }
 
+    /// The given port, held from this call on, or `None` when it is taken.
+    pub fn at(port: u16) -> Option<Self> {
+        let hold = socket();
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        hold.bind(&SockAddr::from(addr)).ok()?;
+        Some(Self { _hold: hold, addr })
+    }
+
     /// The held address, `127.0.0.1:<port>`.
     pub fn addr(&self) -> SocketAddr {
         self.addr
@@ -68,7 +85,15 @@ impl HeldPort {
 
     /// A listener on the held port. The hold stays, so when the listener is
     /// dropped the port is still this test's and dials are refused again.
+    ///
+    /// Panics when a listener from the peer's previous life still accepts on
+    /// the port after [`PREVIOUS_LISTENER_GRACE`]: a node's accept task drops
+    /// its listener asynchronously after the node stopped
+    /// (`leviculum-std/src/interfaces/tcp.rs`, the `new_interface_tx.closed()`
+    /// arm), so a short wait is the normal case, a long one a listener that
+    /// outlived its node.
     pub fn listen(&self) -> TcpListener {
+        self.wait_for_no_listener();
         let listener = socket();
         // The listener may share the port with connections in TIME_WAIT from
         // the previous listener's life.
@@ -81,7 +106,34 @@ impl HeldPort {
         listener.listen(128).expect("listen on the held port");
         listener.into()
     }
+
+    /// Wait until a dial to the held port is refused, or panic.
+    fn wait_for_no_listener(&self) {
+        let deadline = Instant::now() + PREVIOUS_LISTENER_GRACE;
+        loop {
+            match TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)) {
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => return,
+                Ok(_) | Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(_) => panic!(
+                    "held port {}: the previous listener still listens after {:?}",
+                    self.addr.port(),
+                    PREVIOUS_LISTENER_GRACE
+                ),
+                Err(e) => panic!(
+                    "held port {}: a dial before listening failed with {e} after {:?}, \
+                     not refused",
+                    self.addr.port(),
+                    PREVIOUS_LISTENER_GRACE
+                ),
+            }
+        }
+    }
 }
+
+/// How long [`HeldPort::listen`] waits for a previous listener to close.
+pub const PREVIOUS_LISTENER_GRACE: Duration = Duration::from_secs(5);
 
 fn socket() -> Socket {
     let socket =

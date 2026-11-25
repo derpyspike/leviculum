@@ -71,3 +71,85 @@ fn the_peer_comes_up_on_a_held_port_twice() {
         drop(peer);
     }
 }
+
+/// A peer whose previous listener is still open must not get a second
+/// listener on the held port beside it: with `SO_REUSEPORT` the kernel
+/// would split the dials between the dying socket and the new one, and a
+/// stop that returns before its listener closes would hide as a timing
+/// flake (audit of 2055, finding 1).
+#[test]
+fn a_second_listener_while_the_first_lives_is_refused() {
+    let held = HeldPort::new();
+    let first = held.listen();
+    let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| held.listen()));
+    assert!(
+        second.is_err(),
+        "a second listener came up on the held port while the first still listened"
+    );
+    drop(first);
+}
+
+/// The twin: once the first listener is dropped, the next `listen` comes up
+/// at once and accepts.
+#[test]
+fn a_listener_right_after_the_first_is_dropped_comes_up() {
+    let held = HeldPort::new();
+    let first = held.listen();
+    drop(first);
+    let second = held.listen();
+    let _dial = TcpStream::connect(held.addr()).expect("a dial to the second listener");
+    second.accept().expect("the second listener accepts");
+}
+
+/// The module doc's claim, measured for port-0 binds: with 64 ports held,
+/// 10 000 binds to `127.0.0.1:0` never get a held number. Unprotected the
+/// draws hit one by chance (about 64 / 28 000 per draw on Linux's default
+/// range; with the holds dropped and their numbers kept, this test is red
+/// within the first hundred draws).
+#[test]
+fn port_zero_binds_never_get_a_held_number() {
+    use std::collections::HashSet;
+    let held: Vec<HeldPort> = (0..64).map(|_| HeldPort::new()).collect();
+    let numbers: HashSet<u16> = held.iter().map(HeldPort::port).collect();
+    for draw in 0..10_000 {
+        let bound = TcpListener::bind("127.0.0.1:0").expect("a port-0 bind");
+        let port = bound.local_addr().expect("addr").port();
+        assert!(
+            !numbers.contains(&port),
+            "port-0 bind {draw} got the held port {port}"
+        );
+    }
+}
+
+/// The same for outgoing connects. Linux gives `bind(0)` odd numbers and
+/// `connect` even ones, so ports held by [`HeldPort::new`] are never in a
+/// connect's way whatever the kernel does; this test holds the even numbers
+/// right ahead of where the connects to one target are going, by
+/// [`HeldPort::at`], and makes 1 000 of them. With the holds dropped and
+/// their numbers kept, this test is red.
+#[test]
+fn outgoing_connects_never_get_a_held_number() {
+    use std::collections::HashSet;
+    let target = TcpListener::bind("127.0.0.1:0").expect("a dial target");
+    let to = target.local_addr().expect("addr");
+    let probe = TcpStream::connect(to).expect("a probe dial");
+    let start = probe.local_addr().expect("addr").port();
+    drop(target.accept().expect("accept the probe"));
+    drop(probe);
+    let held: Vec<HeldPort> = (1..=512u16)
+        .filter_map(|step| start.checked_add(2 * step))
+        .filter_map(HeldPort::at)
+        .collect();
+    assert!(held.len() >= 64, "only {} ports held", held.len());
+    let numbers: HashSet<u16> = held.iter().map(HeldPort::port).collect();
+    for draw in 0..1_000 {
+        let dial = TcpStream::connect(to).expect("a dial");
+        let port = dial.local_addr().expect("addr").port();
+        assert!(
+            !numbers.contains(&port),
+            "outgoing connect {draw} got the held port {port}"
+        );
+        drop(target.accept().expect("accept"));
+        drop(dial);
+    }
+}
