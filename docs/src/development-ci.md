@@ -88,19 +88,28 @@ tests, `just build-integ-bins` (the release binaries the `mvr` tests
 spawn), and then `scripts/ci-gate-integ.sh`: every integration-test
 target the tree has, every bin unittest target and the doctests.
 Before `just ci-gate`, `scripts/ci-gate.sh` exports
-`LEV_ALLOW_NO_USERNS=1`, unconditionally. Three storage-check tests
-in `leviculum-std` (`a_wide_key_that_cannot_be_narrowed_is_a_fault`,
-`a_narrow_key_on_a_read_only_directory_is_usable`,
-`a_relative_path_under_a_deleted_working_directory_is_a_fault`) set up
-their condition in a child process inside a user namespace. Where the
-kernel refuses that namespace with EPERM, as a container under the
-default seccomp profile does, such a test fails, unless this variable
-is exactly `1`: then it passes without having tested anything. So on
-the forge these three tests may be skipped, and the skip is visible
-only as a `SKIPPED <test>` line on stderr; the pass/fail verdict does
-not show it, a test that did run prints `RAN <test>` instead. They run
-in full on the coder host and in the land gate, which do not set the
-variable. Out
+`LEV_ALLOW_NO_USERNS=1`, unconditionally. Two storage-check tests in
+`leviculum-std` (`a_wide_key_that_cannot_be_narrowed_is_a_fault` and
+`a_narrow_key_on_a_read_only_directory_is_usable`) set up their
+condition in a child process inside its own user and mount namespace,
+with the key's directory bound read-only. Where the kernel refuses that
+namespace with EPERM, as a container under the default seccomp profile
+does, such a test fails, unless this variable is exactly `1`: then it
+passes without having tested anything and writes a `SKIPPED <test>`
+line to stderr. A third test of the same family,
+`a_relative_path_under_a_deleted_working_directory_is_a_fault`, uses no
+namespace: its child only changes into a fresh directory and removes
+it (`chdir` and `rmdir`, no privilege needed), and the test asserts
+that the child ran, so it is never skipped: where its child cannot be
+set up it fails, with or without the variable. A namespace test that did run prints
+`RAN <test>`, but to stdout, which libtest captures for a passing test,
+so that line does not appear in the forge log. On the forge the only
+evidence that the two namespace tests ran is the absence of a
+`SKIPPED storage::check_storage_usable_tests::` line; the pass/fail
+verdict does not show it. They run in full on the coder host under
+`just complete` (which runs `cargo test --workspace --all-targets`,
+the `leviculum-std` lib tests among them) and in the nightly that runs
+it, neither of which sets the variable. Out
 of that it leaves exactly what needs a `reference/` submodule at run
 time, because those fail rather than skip without it: three whole
 targets (`rnsd_interop`, `leviculum-lxmf`'s `reference_lock`,
