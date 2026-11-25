@@ -226,4 +226,155 @@ mod tests {
             "the check minted an identity"
         );
     }
+
+    /// Audit 2073: re-run `test` from this binary in a child whose syscalls
+    /// pass a seccomp filter that refuses `unshare` with EPERM, the way a
+    /// container under the default profile does. `opt_out` is the value of
+    /// LEV_ALLOW_NO_USERNS, `None` for unset.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn audit_2073_run_under_unshare_refusal(
+        test: &str,
+        opt_out: Option<&str>,
+    ) -> std::process::Output {
+        use std::os::unix::process::CommandExt as _;
+        #[repr(C)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+        #[repr(C)]
+        struct SockFprog {
+            len: libc::c_ushort,
+            filter: *const SockFilter,
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().expect("exe"));
+        command
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env_remove("LEV_ALLOW_NO_USERNS")
+            .env_remove("LEV_STORAGE_CHECK_CHILD_DIR");
+        if let Some(value) = opt_out {
+            command.env("LEV_ALLOW_NO_USERNS", value);
+        }
+        let nr = libc::SYS_unshare as u32;
+        let eperm = libc::EPERM as u32;
+        // SAFETY: only prctl on data built on the child's own stack.
+        unsafe {
+            command.pre_exec(move || {
+                let filter = [
+                    // ld [0]: seccomp_data.nr
+                    SockFilter {
+                        code: 0x20,
+                        jt: 0,
+                        jf: 0,
+                        k: 0,
+                    },
+                    // jeq unshare ? next : skip one
+                    SockFilter {
+                        code: 0x15,
+                        jt: 0,
+                        jf: 1,
+                        k: nr,
+                    },
+                    // ret SECCOMP_RET_ERRNO | EPERM
+                    SockFilter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: 0x0005_0000 | eperm,
+                    },
+                    // ret SECCOMP_RET_ALLOW
+                    SockFilter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: 0x7fff_0000,
+                    },
+                ];
+                let prog = SockFprog {
+                    len: filter.len() as libc::c_ushort,
+                    filter: filter.as_ptr(),
+                };
+                // PR_SET_NO_NEW_PRIVS = 38
+                if libc::prctl(
+                    38,
+                    1 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // PR_SET_SECCOMP = 22, SECCOMP_MODE_FILTER = 2
+                if libc::prctl(22, 2 as libc::c_ulong, &prog as *const SockFprog) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command
+            .output()
+            .expect("spawn the test binary under the seccomp filter")
+    }
+
+    /// Audit 2073, the attack on the opt-out: where the namespace is
+    /// refused, a namespace test must FAIL unless LEV_ALLOW_NO_USERNS is
+    /// exactly "1"; with "1" it passes and says SKIPPED.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn audit_2073_a_refused_namespace_fails_unless_opted_out_with_1() {
+        for test in [
+            "storage::check_storage_usable_tests::a_narrow_key_on_a_read_only_directory_is_usable",
+            "storage::check_storage_usable_tests::a_wide_key_that_cannot_be_narrowed_is_a_fault",
+        ] {
+            for value in [None, Some("0"), Some(""), Some("yes"), Some("true")] {
+                let out = audit_2073_run_under_unshare_refusal(test, value);
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    !out.status.success(),
+                    "{test} with LEV_ALLOW_NO_USERNS={value:?}: a refused namespace passed\n{text}"
+                );
+                assert!(
+                    text.contains("1 failed"),
+                    "{test} with {value:?}: the test did not run and fail\n{text}"
+                );
+                assert!(
+                    text.contains("cannot set up the child's condition here"),
+                    "{test} with {value:?}: failed for another reason\n{text}"
+                );
+                assert!(
+                    !text.contains("SKIPPED"),
+                    "{test} with {value:?}: skipped without the opt-out\n{text}"
+                );
+            }
+            let out = audit_2073_run_under_unshare_refusal(test, Some("1"));
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success(),
+                "{test} with the opt-out failed\n{text}"
+            );
+            assert!(
+                text.contains("1 passed"),
+                "{test}: the filter matched no test\n{text}"
+            );
+            assert!(
+                text.contains(&format!("SKIPPED {test}")),
+                "{test}: the skip was not reported\n{text}"
+            );
+            assert!(
+                !text.contains(&format!("RAN {test}")),
+                "{test}: claims to have run under a refused namespace\n{text}"
+            );
+        }
+    }
 }
