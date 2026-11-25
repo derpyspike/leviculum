@@ -1493,6 +1493,11 @@ impl LxmfRouter {
             .flat_map(|runtime| runtime.transport.known_nodes())
     }
 
+    /// Returns whether the announced node is known afterwards: false
+    /// without a propagation client, for an announce that is not a valid
+    /// propagation node announce, or when the known node table is full of
+    /// protected nodes (the selected node and nodes with a wanted, pending
+    /// or active link) and the new node is therefore not stored.
     pub fn restore_propagation_announce(&mut self, announce: &ReceivedAnnounce) -> bool {
         self.propagation
             .as_mut()

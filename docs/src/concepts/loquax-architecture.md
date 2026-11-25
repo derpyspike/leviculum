@@ -326,7 +326,8 @@ router's or you get `RouterError::IdentityMismatch`
 
 Node discovery is automatic from announces (`remember_announce`,
 `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::remember_announce`, driven from the
-announce arm at `:733-742`), and the decoded announce carries `enabled`,
+announce arm of `PropagationTransport::handle_event`,
+`leviculum-lxmf/src/propagation_client.rs#PropagationTransport::handle_event`), and the decoded announce carries `enabled`,
 `transfer_limit_kb`, `sync_limit_kb`, `stamp_cost`, `peering_cost` and
 `metadata` (`PropagationNodeAnnounce`,
 `leviculum-lxmf/src/propagation.rs:520-532`), all of which are directly
@@ -337,7 +338,7 @@ route, hops, peering cost and stamp cost
 Once a sync starts, everything is automatic: path request, link, identify,
 list request, want/have partitioning, download, acknowledge and purge
 (`begin_list_request`,
-`leviculum-lxmf/src/router/propagation_runtime.rs:476-568`). The observable
+`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::begin_list_request`). The observable
 state machine is `PropagationClientState`
 (`leviculum-lxmf/src/router/propagation_runtime.rs:87-102`),
 wire-compatible with Python's `PR_*` constants: `Idle`, `PathRequested`,
@@ -368,8 +369,25 @@ What the router will not do:
   router snapshot (`snapshot`, `leviculum-lxmf/src/router.rs:2354-2371`).
   The client must persist and replay them via
   `restore_known_propagation_node`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::known_propagation_nodes`). The selected
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::restore_known_propagation_node`). The selected
   node is not snapshotted either.
+- **It keeps at most 2,048 known propagation nodes.** The ceiling is
+  `MAX_KNOWN_PROPAGATION_NODES`
+  (`leviculum-lxmf/src/propagation_client.rs#MAX_KNOWN_PROPAGATION_NODES`). A new node in a
+  full table evicts the least recently heard node that is not protected
+  (`evict_least_recently_heard`,
+  `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::evict_least_recently_heard`);
+  an announce or a replay of a node already known counts as hearing it
+  and evicts nothing. Protected are the selected outbound node and every
+  node with a wanted, pending or active link (`is_protected`,
+  `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::is_protected`). When
+  every entry is protected the new node is not stored, and
+  `restore_known_propagation_node` returns `false`
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::restore_known_propagation_node`),
+  as does `restore_propagation_announce`
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::restore_propagation_announce`).
+  A flood of announces from fresh identities therefore displaces every
+  node the client heard but has not selected or linked.
 - **It does not clamp the transfer limit against the node's advertised
   one.** The download request carries the local
   `delivery_transfer_limit_kb` (default 1000) regardless of what the node
