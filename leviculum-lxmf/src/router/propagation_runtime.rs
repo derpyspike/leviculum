@@ -193,13 +193,24 @@ pub(super) struct PropagationRuntime {
 
 impl PropagationRuntime {
     pub(super) fn new(transport: PropagationTransport, config: PropagationClientConfig) -> Self {
-        Self {
+        let mut runtime = Self {
             transport,
             config,
             outbound_node: None,
             outbound_pinned: false,
             client: MailboxSync::default(),
-        }
+        };
+        // A transport handed back by `disable_propagation_client` still
+        // names the old runtime's selection.
+        runtime.set_outbound_node(None);
+        runtime
+    }
+
+    /// The one place the outbound node changes (order 2042): the transport
+    /// keeps the selected node out of its known table's eviction.
+    fn set_outbound_node(&mut self, destination: Option<DestinationHash>) {
+        self.outbound_node = destination;
+        self.transport.set_selected(destination);
     }
 
     pub(super) fn into_transport(self) -> PropagationTransport {
@@ -961,7 +972,7 @@ impl PropagationRuntime {
                 .min()
                 .map(|(_, _, _, destination)| destination)
             {
-                self.outbound_node = Some(alternative);
+                self.set_outbound_node(Some(alternative));
                 self.client = MailboxSync::default();
                 propagation_node = alternative;
                 for entry in router
@@ -1373,7 +1384,7 @@ impl LxmfRouter {
             let changed = propagation.outbound_node != destination;
             if changed {
                 propagation.cancel_outbound_link(node, &mut output);
-                propagation.outbound_node = destination;
+                propagation.set_outbound_node(destination);
                 propagation.client = MailboxSync::default();
             }
             changed
@@ -1489,12 +1500,13 @@ impl LxmfRouter {
             .is_some()
     }
 
+    /// Returns whether the node is known afterwards: false without a
+    /// propagation client, or when the table is full of protected nodes.
     pub fn restore_known_propagation_node(&mut self, known: KnownPropagationNode) -> bool {
         let Some(runtime) = self.propagation.as_mut() else {
             return false;
         };
-        runtime.transport.restore_known_node(known);
-        true
+        runtime.transport.restore_known_node(known)
     }
 
     pub fn retain_known_propagation_nodes(&mut self, destinations: &BTreeSet<DestinationHash>) {

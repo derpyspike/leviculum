@@ -29,6 +29,12 @@ use crate::{
 /// Reticulum destination aspect used by LXMF propagation nodes.
 pub const PROPAGATION_ASPECT: &str = "propagation";
 
+/// Ceiling of the known propagation node table (order 2042). Every validly
+/// signed propagation announce writes to it, and a fresh identity costs its
+/// sender nothing, so without a bound any remote sender could grow it until
+/// restart. 2,048 leaves room for the 2,000-node mailbox fixture.
+pub const MAX_KNOWN_PROPAGATION_NODES: usize = 2048;
+
 /// Semantic stage of an outgoing propagation `/get` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PropagationRequestKind {
@@ -261,10 +267,27 @@ enum PreparedUploadKind {
     Resource(Box<leviculum_core::resource::PreparedResourceSend>),
 }
 
+/// One row of the known propagation node table with the in-memory sequence
+/// number of the last write that touched it. Not persisted.
+struct KnownEntry {
+    node: KnownPropagationNode,
+    heard: u64,
+}
+
 pub struct PropagationTransport {
     destination: DestinationHash,
     identity_hash: [u8; 16],
-    known_nodes: BTreeMap<DestinationHash, KnownPropagationNode>,
+    known_nodes: BTreeMap<DestinationHash, KnownEntry>,
+    /// Recency index over `known_nodes`, least recently heard first. Every
+    /// `heard` value in the table is a key here and nothing else is.
+    known_by_heard: BTreeMap<u64, DestinationHash>,
+    next_heard: u64,
+    #[allow(dead_code)] // read by the eviction (order 2042)
+    known_capacity: usize,
+    /// The router's outbound node, set only through
+    /// [`Self::set_selected`].
+    #[allow(dead_code)] // read by the eviction (order 2042)
+    selected: Option<DestinationHash>,
     wanted_links: BTreeSet<DestinationHash>,
     pending_links: BTreeMap<DestinationHash, LinkId>,
     link_destinations: BTreeMap<LinkId, DestinationHash>,
@@ -335,10 +358,24 @@ impl PropagationTransport {
     }
 
     fn new(destination: DestinationHash, identity_hash: [u8; 16]) -> Self {
+        Self::with_known_capacity(destination, identity_hash, MAX_KNOWN_PROPAGATION_NODES)
+    }
+
+    /// [`Self::new`] with another ceiling for the known node table; the
+    /// table's state-machine test runs against a small one.
+    fn with_known_capacity(
+        destination: DestinationHash,
+        identity_hash: [u8; 16],
+        known_capacity: usize,
+    ) -> Self {
         Self {
             destination,
             identity_hash,
             known_nodes: BTreeMap::new(),
+            known_by_heard: BTreeMap::new(),
+            next_heard: 0,
+            known_capacity,
+            selected: None,
             wanted_links: BTreeSet::new(),
             pending_links: BTreeMap::new(),
             link_destinations: BTreeMap::new(),
@@ -358,16 +395,49 @@ impl PropagationTransport {
     }
 
     pub fn known_node(&self, destination: &DestinationHash) -> Option<&KnownPropagationNode> {
-        self.known_nodes.get(destination)
+        self.known_nodes.get(destination).map(|entry| &entry.node)
     }
 
     pub fn known_nodes(&self) -> impl Iterator<Item = &KnownPropagationNode> {
-        self.known_nodes.values()
+        self.known_nodes.values().map(|entry| &entry.node)
     }
 
     pub fn retain_known_nodes(&mut self, destinations: &BTreeSet<DestinationHash>) {
+        let by_heard = &mut self.known_by_heard;
+        self.known_nodes.retain(|destination, entry| {
+            let keep = destinations.contains(destination);
+            if !keep {
+                by_heard.remove(&entry.heard);
+            }
+            keep
+        });
+    }
+
+    /// Name the router's outbound propagation node. The selected node is
+    /// never evicted from the known node table.
+    pub(crate) fn set_selected(&mut self, selected: Option<DestinationHash>) {
+        self.selected = selected;
+    }
+
+    /// The only writer of the known node table (order 2042): both
+    /// [`Self::restore_known_node`] and [`Self::remember_announce`] come
+    /// here, and either one marks the node as the most recently heard.
+    /// Returns whether the node is in the table afterwards.
+    fn insert_known(&mut self, known: KnownPropagationNode) -> bool {
+        let destination = known.destination;
+        let heard = self.next_heard;
+        self.next_heard = self.next_heard.wrapping_add(1);
+        if let Some(entry) = self.known_nodes.get_mut(&destination) {
+            self.known_by_heard.remove(&entry.heard);
+            entry.node = known;
+            entry.heard = heard;
+            self.known_by_heard.insert(heard, destination);
+            return true;
+        }
+        self.known_by_heard.insert(heard, destination);
         self.known_nodes
-            .retain(|destination, _| destinations.contains(destination));
+            .insert(destination, KnownEntry { node: known, heard });
+        true
     }
 
     /// A restored node stays known even while the core holds no path,
@@ -377,8 +447,12 @@ impl PropagationTransport {
     /// other destination is learned. A path is asked for only when the
     /// node is about to be used (the sync's `ensure_link`), never from a
     /// background walk over this list.
-    pub fn restore_known_node(&mut self, known: KnownPropagationNode) {
-        self.known_nodes.insert(known.destination, known);
+    ///
+    /// Returns whether the node is known afterwards: a full table whose every
+    /// entry is protected (the selected node, a node with a link) takes no
+    /// new node.
+    pub fn restore_known_node(&mut self, known: KnownPropagationNode) -> bool {
+        self.insert_known(known)
     }
 
     /// Restore or update a propagation node from a previously validated
@@ -398,8 +472,7 @@ impl PropagationTransport {
             destination,
             announce: decoded,
         };
-        self.known_nodes.insert(destination, known.clone());
-        Some(known)
+        self.insert_known(known.clone()).then_some(known)
     }
 
     pub fn active_link(&self, destination: &DestinationHash) -> Option<LinkId> {
