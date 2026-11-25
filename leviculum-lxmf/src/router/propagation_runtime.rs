@@ -201,10 +201,8 @@ impl PropagationRuntime {
             client: MailboxSync::default(),
         };
         // A transport handed back by `disable_propagation_client` still
-        // names the old runtime's selection and the links it wanted, opened
-        // or held; neither may keep protecting a node (audit 2078).
+        // names the old runtime's selection.
         runtime.set_outbound_node(None);
-        runtime.transport.forget_link_protection();
         runtime
     }
 

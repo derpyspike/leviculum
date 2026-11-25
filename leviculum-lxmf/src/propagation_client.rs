@@ -443,17 +443,6 @@ impl PropagationTransport {
         self.selected = selected;
     }
 
-    /// Drop the wanted, pending and active link entries, so that no link
-    /// of a previous runtime keeps its node out of the known table's
-    /// eviction. The link-to-node map stays: a late event for such a link
-    /// is still recognised as this transport's and settles its upload or
-    /// request. The links in the core are not closed here.
-    pub(crate) fn forget_link_protection(&mut self) {
-        self.wanted_links.clear();
-        self.pending_links.clear();
-        self.active_links.clear();
-    }
-
     /// The only writer of the known node table (order 2042): both
     /// [`Self::restore_known_node`] and [`Self::remember_announce`] come
     /// here, and either one marks the node as the most recently heard.

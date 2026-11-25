@@ -299,7 +299,7 @@ acknowledges every download unconditionally (`LXMRouter.py:1623-1638`,
 acknowledgement (`LXMRouter.py:1508-1519`). So with the reference client
 the flag does not keep a fresh download on the node, and a second client
 would never see it. Ours withholds the acknowledgement as well
-(`leviculum-lxmf/src/router/propagation_runtime.rs:730`). Wire-neutral:
+(`leviculum-lxmf/src/router/propagation_runtime.rs:728`). Wire-neutral:
 the node holds an unacknowledged message until expiry, exactly as for a
 client that drops before acknowledging. The same client does not fetch it
 again, since the message is in its router's store and the next list's
