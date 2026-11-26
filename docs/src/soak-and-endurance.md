@@ -146,7 +146,9 @@ matrix is read for:
 - a cell below 100 % only at or past saturation is a load ceiling, and the
   finding is that the gate should name where the cliff is.
 
-The sweep itself has not been run yet; #208 stays open until it has.
+The sweep ran on 2026-10-14 (`scripts/sweep-tcp-hub.sh` at 61010976, a
+quiet coder host): 36 of 36 runs over the whole matrix delivered every
+packet, 194973 of 194973 at 128 connections / 15 ms, and #208 is closed.
 
 ### Where it runs regularly
 

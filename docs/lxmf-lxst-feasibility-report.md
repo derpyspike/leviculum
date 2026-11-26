@@ -12,8 +12,11 @@ Status: historical feasibility study. Original date: 2026-06-22.
 > support is intentionally client-only: origin uploads use the reference raw
 > Link Packet/Resource envelope, while recipients use the `/get` list,
 > download, and acknowledgement exchange. Propagation-node
-> serving, transit storage, `/offer`, and peer synchronisation remain deferred
-> as proposed in §3.5 and Stage 5. Link request and response Resources are
+> serving, transit storage, `/offer`, and peer synchronisation were deferred
+> then, as proposed in §3.5 and Stage 5; they are built since: the node is
+> `leviculum-lxmf/src/propagation_node.rs#PropagationNode`, peering is
+> `leviculum-lxmf/src/peering.rs`, the host daemon is `lnpnd`, and the
+> boards run the role (`leviculum-nrf/src/pn.rs#Engine`). Link request and response Resources are
 > currently limited to one Reticulum Resource segment (at most 1,048,575
 > packed bytes); Python's split request/response Resource reassembly remains
 > deferred with the propagation-server work.
