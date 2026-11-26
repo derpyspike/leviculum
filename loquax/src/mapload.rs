@@ -88,7 +88,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
@@ -417,6 +417,13 @@ struct Gate {
     /// landing may take a paused load's file first (audit of 1836,
     /// finding 4). Kept by [`Loader::steer`].
     screen: AtomicBool,
+    /// The load's thread waits in [`Gate::pass`] (order 2091): a paused
+    /// load is settled only once this holds, not when it is told to.
+    parked: AtomicBool,
+    /// The load's reads from the source under way ([`Counted`]): a
+    /// player whose source holds every one of them knows the load can
+    /// do nothing more until the hold lifts (order 2091).
+    reading: AtomicUsize,
 }
 
 impl Gate {
@@ -454,12 +461,29 @@ impl Gate {
     fn pass(&self) -> bool {
         let mut hold = self.hold.lock().unwrap_or_else(PoisonError::into_inner);
         while *hold == Hold::Pause {
+            self.parked.store(true, AtomicOrdering::Release);
             hold = self
                 .changed
                 .wait(hold)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+        self.parked.store(false, AtomicOrdering::Release);
         *hold == Hold::Run
+    }
+}
+
+/// A load's source, its reads counted on the load's gate (order 2091).
+struct Counted<'a> {
+    source: HttpRange,
+    gate: &'a Gate,
+}
+
+impl RangeRead for Counted<'_> {
+    fn read_range(&self, offset: u64, len: u64) -> leviculum_mapcut::Res<Vec<u8>> {
+        self.gate.reading.fetch_add(1, AtomicOrdering::AcqRel);
+        let read = self.source.read_range(offset, len);
+        self.gate.reading.fetch_sub(1, AtomicOrdering::AcqRel);
+        read
     }
 }
 
@@ -794,14 +818,29 @@ impl Loader {
         false
     }
 
-    /// Whether every load's thread has handed its result over, a paused
-    /// one aside (it waits at its gate by design). A player on a virtual
-    /// clock waits for this before it polls, so a landing falls on the
-    /// same frame however the host schedules the threads (order 2028).
-    pub fn threads_settled(&self) -> bool {
-        self.running
-            .iter()
-            .all(|r| r.hold == Hold::Pause || r.ended.load(AtomicOrdering::Acquire))
+    /// Whether every load's thread has handed its result over, waits at
+    /// its gate, or waits only on reads its source holds: `held` is how
+    /// many reads the source holds now (0 with no hold). A player on a
+    /// virtual clock waits for this before it polls, so a landing falls
+    /// on the same frame however the host schedules the threads (order
+    /// 2028). A paused load counts once its thread is at the gate, not
+    /// when it is told to pause: a round under way still reports (order
+    /// 2091). A load that waits on the source counts only while every
+    /// read under way is one the source holds.
+    pub fn threads_settled(&self, held: usize) -> bool {
+        let mut reading = 0;
+        for r in &self.running {
+            if r.ended.load(AtomicOrdering::Acquire)
+                || (r.hold == Hold::Pause && r.gate.parked.load(AtomicOrdering::Acquire))
+            {
+                continue;
+            }
+            match r.gate.reading.load(AtomicOrdering::Acquire) {
+                0 => return false,
+                n => reading += n,
+            }
+        }
+        reading == held
     }
 
     /// Whether a load runs or waits for what the user looks at: a box
@@ -1734,7 +1773,10 @@ impl Job {
     }
 
     fn load(&self) -> leviculum_mapcut::Res<Landed> {
-        let archive = Archive::from_source(HttpRange::new(&self.url()?))?;
+        let archive = Archive::from_source(Counted {
+            source: HttpRange::new(&self.url()?),
+            gate: &self.gate,
+        })?;
         std::fs::create_dir_all(&self.dir)?;
         let want = Want {
             bounds: self.want.bounds,
@@ -3225,6 +3267,58 @@ mod tests {
         poll_until(&mut loader, 30, |s| landed(s, &a));
         let region = Region::open(File::open(&file).expect("open")).expect("read");
         region.verify().expect("the resumed load's region verifies");
+    }
+
+    /// Order 2091: a load told to pause while its thread is still inside
+    /// a round is not settled until that thread waits at its gate, and a
+    /// load waiting on a read is settled only while the source holds it.
+    /// Before, the pause alone counted, and a round under way reported
+    /// after the player had moved on.
+    #[test]
+    fn a_paused_load_is_settled_only_once_its_thread_waits_at_the_gate() {
+        let serve = Serve::start(vec![("o.pmtiles".into(), FIXTURE.to_vec())]).expect("serve");
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut loader = Loader::new(
+            Maps::new(Some(dir.path().to_path_buf())),
+            Source::Url(serve.url("o.pmtiles")),
+            1 << 30,
+        );
+        serve.hold_at(0);
+        let a = nth(2);
+        assert_eq!(
+            loader.schedule(vec![a.clone()], Vec::new(), 0),
+            [Step::Started(a.clone())]
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while serve.waiting("o.pmtiles") == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the first read never reached the hold"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!loader.threads_settled(0), "a read under way is work");
+        assert!(loader.threads_settled(1), "a read the source holds is not");
+        // Told to pause inside its round: the thread is not at its gate.
+        loader.running[0].hold = Hold::Pause;
+        loader.running[0].gate.set(Hold::Pause);
+        assert!(
+            !loader.threads_settled(0),
+            "a pause told is not a pause reached"
+        );
+        assert!(!loader.running[0].gate.parked.load(AtomicOrdering::Acquire));
+        // The control: once the read is let go the thread ends its round
+        // at the gate, and only then is it settled.
+        serve.release();
+        while !loader.threads_settled(0) {
+            assert!(
+                Instant::now() < deadline,
+                "the paused load never reached its gate"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(loader.running[0].gate.parked.load(AtomicOrdering::Acquire));
+        assert!(!loader.running[0].ended.load(AtomicOrdering::Acquire));
     }
 
     /// A paused load's file is in the maps directory, an autoloaded region

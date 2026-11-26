@@ -397,7 +397,16 @@ pub enum Inject {
     /// drag did that, which the memo now rides out):
     /// `input_rides_the_memo`'s positive control.
     NoMemo,
+    /// The player's wait for the loader takes [`SLOW_LOADER_MS`] (order
+    /// 2091): no step may be charged with it.
+    SlowLoader,
 }
+
+/// [`Inject::SlowLoader`]'s wait, longer than any step's own time.
+pub const SLOW_LOADER_MS: u64 = 1_000;
+
+/// The walks' map source, its path on the [`Serve`].
+pub const ARCHIVE: &str = "w.pmtiles";
 
 /// One verdict row, the render walk's columns.
 pub struct Verdict {
@@ -598,8 +607,6 @@ struct Virtual {
     charged: u64,
     /// The modelled link is busy until this time: results wait for it.
     link_free: u64,
-    /// A `source fault stall` holds the source at this many bytes.
-    held_at: Option<u64>,
 }
 
 impl Drop for Walk {
@@ -847,26 +854,31 @@ impl Walk {
             ms: 0,
             charged: self.serve.sent(),
             link_free: 0,
-            held_at: None,
         });
     }
 
-    /// On a virtual clock: wait until every load's thread has ended or
-    /// stands at the source's hold, so what the next poll sees does not
-    /// depend on how the host scheduled them.
-    fn await_loader(&self) {
-        let Some(v) = &self.virt else {
-            return;
-        };
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !self.loader.threads_settled() && !v.held_at.is_some_and(|at| self.serve.sent() >= at)
-        {
+    /// On a virtual clock: wait until every load's thread has ended,
+    /// waits at its gate, or waits only on reads the source holds, so
+    /// what the next poll sees does not depend on how the host scheduled
+    /// them. A load the stall does not hold is waited for (order 2091).
+    /// The time waited, which is the player's and not the step's.
+    fn await_loader(&self) -> Duration {
+        let began = Instant::now();
+        if self.virt.is_none() {
+            return Duration::ZERO;
+        }
+        if self.inject == Inject::SlowLoader {
+            std::thread::sleep(Duration::from_millis(SLOW_LOADER_MS));
+        }
+        let deadline = began + Duration::from_secs(60);
+        while !self.loader.threads_settled(self.serve.waiting(ARCHIVE)) {
             assert!(
                 Instant::now() < deadline,
                 "the loader's threads never settled"
             );
             std::thread::sleep(Duration::from_micros(200));
         }
+        began.elapsed()
     }
 
     /// On a virtual clock: charge the bytes sent since the last call to
@@ -1054,7 +1066,9 @@ impl Walk {
             self.double_ask(t);
         }
         let mut steps = Vec::new();
-        self.await_loader();
+        // The player's waits for the loader are not the step's (order
+        // 2091): a window does not wait for its loads.
+        let mut waited = self.await_loader();
         while let Ok(want) = self.rx.try_recv() {
             match want {
                 Want::MapView(mut w) => {
@@ -1079,13 +1093,13 @@ impl Walk {
                 _ => {}
             }
         }
-        self.await_loader();
+        waited += self.await_loader();
         if self.link_ready(t) {
             steps.extend(self.loader.poll(t));
             // A load this poll started writes its region and its progress
             // from its thread: the report below and the next frame's draw
             // must find it ended, not wherever the host has got it to.
-            self.await_loader();
+            waited += self.await_loader();
         }
         let mut landed = false;
         for step in &steps {
@@ -1261,10 +1275,11 @@ impl Walk {
         // A drag, wheel or settle step, drawing included (order 1943 and
         // its audit): input never waits on drawing, so the longest such
         // step is a rule.
-        let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let took = began.elapsed().saturating_sub(waited);
+        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
         self.last_step_ms = ms;
         self.step_us
-            .push(u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX));
+            .push(u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
         if self.dragging {
             self.drag_steps += 1;
             self.drag_gap_max = self.drag_gap_max.max(ms);
@@ -1575,9 +1590,6 @@ impl Walk {
         self.serve.drop_at(None);
         self.serve.fail(false);
         self.serve.release();
-        if let Some(v) = &mut self.virt {
-            v.held_at = None;
-        }
         self.fault_cleared();
     }
 
@@ -1591,11 +1603,7 @@ impl Walk {
             }
             "stall" => {
                 self.tape_line(format!("source fault stall {bytes}"));
-                let at = self.serve.sent() + bytes;
-                self.serve.hold_at(at);
-                if let Some(v) = &mut self.virt {
-                    v.held_at = Some(at);
-                }
+                self.serve.hold_at(self.serve.sent() + bytes);
             }
             other => return Err(format!("no source fault named {other}")),
         }
@@ -3597,6 +3605,28 @@ fn zoom_out_from_a_detailed_visit_loads_only_the_view_levels() {
 /// only levels deeper than the ground's own — never z12 and below
 /// again — and once that step's levels landed, ten wheel steps between
 /// the two rungs cut no box and fetch 0 bytes.
+/// Order 2091: the player's wait for the loader on a virtual clock is
+/// not the step's. With the wait made [`SLOW_LOADER_MS`] long, no step
+/// of the wheel's glide may be booked with it: every step waits at least
+/// twice, so a booking that includes it reads twice that.
+#[test]
+fn the_players_wait_for_the_loader_is_not_charged_to_the_step() {
+    let mut walk = Walk::new("slow-loader", 0, 0, 12, Inject::SlowLoader);
+    walk.go_virtual();
+    walk.wheel(1000, 2);
+    assert_eq!(walk.wheel_steps, 2);
+    assert!(
+        walk.wheel_gap_max < 2 * SLOW_LOADER_MS,
+        "a wheel step booked {} ms, the loader's wait included",
+        walk.wheel_gap_max
+    );
+    assert!(
+        walk.step_us.iter().all(|&us| us < 2_000 * SLOW_LOADER_MS),
+        "a step's time includes the loader's wait: {:?}",
+        walk.step_us
+    );
+}
+
 #[test]
 fn wheel_steps_over_loaded_ground_fetch_nothing() {
     let mut walk = tiered_walk(

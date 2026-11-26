@@ -34,6 +34,8 @@ struct Shared {
     /// `None` for no hold (1610).
     hold: Mutex<Option<u64>>,
     released: Condvar,
+    /// The answers stopped at the hold now, by path (order 2091).
+    waiting: Mutex<HashMap<String, usize>>,
     /// The body byte every answer drops its connection at, `None` for
     /// none (1727): a link that breaks mid-download.
     drop_at: Mutex<Option<u64>>,
@@ -65,6 +67,7 @@ impl Serve {
             sent: AtomicU64::new(0),
             hold: Mutex::new(None),
             released: Condvar::new(),
+            waiting: Mutex::new(HashMap::new()),
             drop_at: Mutex::new(None),
         });
         let theirs = Arc::clone(&shared);
@@ -138,6 +141,20 @@ impl Serve {
             .unwrap_or_else(PoisonError::into_inner) = bytes;
     }
 
+    /// The answers for `path` stopped at the [`hold_at`](Self::hold_at)
+    /// now: a reader waiting on one of them waits until the hold lifts
+    /// (order 2091), so a test can tell a held load from one still at
+    /// work.
+    pub fn waiting(&self, path: &str) -> usize {
+        self.shared
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Lift a [`hold_at`](Self::hold_at).
     pub fn release(&self) {
         *self
@@ -167,7 +184,7 @@ impl Serve {
 }
 
 /// Write `body` to `stream` at the link's rate, stopping at a hold.
-fn send(shared: &Shared, stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+fn send(shared: &Shared, path: &str, stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
     let (rate, latency) = {
         let link = shared.link.lock().unwrap_or_else(PoisonError::into_inner);
         (link.rate, link.latency)
@@ -175,7 +192,7 @@ fn send(shared: &Shared, stream: &mut TcpStream, body: &[u8]) -> std::io::Result
     std::thread::sleep(latency);
     let mut rest = body;
     while !rest.is_empty() {
-        let room = held(shared);
+        let room = held(shared, path);
         let cut = *shared
             .drop_at
             .lock()
@@ -204,23 +221,45 @@ fn send(shared: &Shared, stream: &mut TcpStream, body: &[u8]) -> std::io::Result
     Ok(())
 }
 
-/// The bytes an answer may write before the hold, at least one: waits
-/// while the hold is reached.
-fn held(shared: &Shared) -> usize {
+/// The bytes an answer for `path` may write before the hold, at least
+/// one: waits while the hold is reached, counted in [`Serve::waiting`].
+fn held(shared: &Shared, path: &str) -> usize {
     let mut hold = shared.hold.lock().unwrap_or_else(PoisonError::into_inner);
-    loop {
+    let mut counted = false;
+    let room = loop {
         let sent = shared.sent.load(Ordering::SeqCst);
         match *hold {
             Some(at) if sent >= at => {
+                if !counted {
+                    counted = true;
+                    count_waiting(shared, path, true);
+                }
                 hold = shared
                     .released
                     .wait(hold)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            Some(at) => return usize::try_from(at - sent).unwrap_or(usize::MAX),
-            None => return usize::MAX,
+            Some(at) => break usize::try_from(at - sent).unwrap_or(usize::MAX),
+            None => break usize::MAX,
         }
+    };
+    if counted {
+        count_waiting(shared, path, false);
     }
+    room
+}
+
+/// One more or one fewer answer for `path` stopped at the hold.
+fn count_waiting(shared: &Shared, path: &str, more: bool) {
+    let mut waiting = shared
+        .waiting
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let n = waiting.entry(path.to_owned()).or_insert(0);
+    *n = match more {
+        true => *n + 1,
+        false => n.saturating_sub(1),
+    };
 }
 
 /// Wait for `len` bytes' time on the shared link of `rate` bytes a second,
@@ -312,7 +351,7 @@ fn answer(shared: &Shared, mut stream: TcpStream) -> std::io::Result<()> {
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{len}\r\nConnection: close\r\n\r\n",
                 body.len()
             )?;
-            send(shared, &mut stream, body)
+            send(shared, &path, &mut stream, body)
         }
         Some(_) => write!(
             stream,
@@ -323,7 +362,7 @@ fn answer(shared: &Shared, mut stream: TcpStream) -> std::io::Result<()> {
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
             )?;
-            send(shared, &mut stream, &file)
+            send(shared, &path, &mut stream, &file)
         }
     }
 }
