@@ -92,11 +92,16 @@ Before `just ci-gate`, `scripts/ci-gate.sh` exports
 `leviculum-std` (`a_wide_key_that_cannot_be_narrowed_is_a_fault` and
 `a_narrow_key_on_a_read_only_directory_is_usable`) set up their
 condition in a child process inside its own user and mount namespace,
-with the key's directory bound read-only. Where the kernel refuses that
-namespace with EPERM, as a container under the default seccomp profile
-does, such a test fails, unless this variable is exactly `1`: then it
+with the key's directory bound read-only. Where the kernel refuses any
+step of that set-up with EPERM (`unshare`, writing the `uid_map`,
+making `/` private, the bind, or the read-only remount; a container
+under the default seccomp profile already refuses `unshare`), such a
+test fails, and its failure line names the refused step ("the child's
+set-up failed at <step>"), unless this variable is exactly `1`: then it
 passes without having tested anything and writes a `SKIPPED <test>`
-line to stderr. A third test of the same family,
+line, naming the same step, to stderr. An EPERM that comes after the
+whole set-up succeeded, from the exec itself, is not a set-up step and
+is never skipped. A third test of the same family,
 `a_relative_path_under_a_deleted_working_directory_is_a_fault`, uses no
 namespace: its child only changes into a fresh directory and removes
 it (`chdir` and `rmdir`, no privilege needed), and the test asserts

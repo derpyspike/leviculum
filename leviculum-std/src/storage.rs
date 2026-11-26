@@ -3216,16 +3216,23 @@ mod check_storage_usable_tests {
     const ALLOW_NO_USERNS: &str = "LEV_ALLOW_NO_USERNS";
 
     /// The names of the steps a `pre_exec` set-up records in a `SetupStep`,
-    /// by index; 0 means it recorded none.
+    /// by index; 0 means it recorded none, `SETUP_DONE` that every step
+    /// succeeded.
     #[cfg(target_os = "linux")]
-    const SETUP_STEPS: [&str; 6] = [
+    const SETUP_STEPS: [&str; 7] = [
         "the set-up",
         "unshare",
         "uid_map",
         "making / private",
         "bind",
         "remount",
+        "set-up done",
     ];
+
+    /// The index a `pre_exec` set-up records once its last step succeeded:
+    /// an EPERM after it comes from the exec, not from the set-up (2106).
+    #[cfg(target_os = "linux")]
+    const SETUP_DONE: u8 = 6;
 
     /// One byte of memory shared across the fork, into which a `pre_exec`
     /// set-up writes the index of the step it is about to take. An error from
@@ -3270,11 +3277,15 @@ mod check_storage_usable_tests {
             unsafe { std::ptr::write_volatile(self.0.as_ptr(), index) }
         }
 
-        fn name(&self) -> &'static str {
+        /// The index last recorded.
+        fn index(&self) -> u8 {
             // SAFETY: the byte is mapped for the life of `self`.
-            let index = unsafe { std::ptr::read_volatile(self.0.as_ptr()) };
+            unsafe { std::ptr::read_volatile(self.0.as_ptr()) }
+        }
+
+        fn name(&self) -> &'static str {
             SETUP_STEPS
-                .get(usize::from(index))
+                .get(usize::from(self.index()))
                 .copied()
                 .unwrap_or(SETUP_STEPS[0])
         }
@@ -3293,7 +3304,9 @@ mod check_storage_usable_tests {
     /// before the exec. When the kernel refuses what `pre_exec` asks for
     /// with EPERM the test cannot set up its condition: that panics, naming
     /// the step `step` recorded, unless `ALLOW_NO_USERNS` is set to 1, which
-    /// skips it with `Ok(false)` and says so. A child counts as passed only
+    /// skips it with `Ok(false)` and says so. Once `step` reads
+    /// `SETUP_DONE` an error is the exec's and comes back as `Err`. A child
+    /// counts as passed only
     /// when its output shows exactly one test that ran and passed; anything
     /// else panics with its stdout.
     #[cfg(target_os = "linux")]
@@ -3313,6 +3326,9 @@ mod check_storage_usable_tests {
         unsafe { command.pre_exec(pre_exec) };
         let output = match command.output() {
             Ok(output) => output,
+            // Every set-up step succeeded: the EPERM is the exec's own, and
+            // naming the last step would blame one that worked (2106).
+            Err(e) if step.is_some_and(|s| s.index() == SETUP_DONE) => return Err(e),
             Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
                 let failed = step.map_or(SETUP_STEPS[0], SetupStep::name);
                 if std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1") {
@@ -3470,6 +3486,74 @@ mod check_storage_usable_tests {
         .fold(0, |ms, (_, flag)| ms | flag)
     }
 
+    /// 2106: each `ST_*` bit maps to its own `MS_*` flag and to nothing
+    /// else; `ST_RDONLY` is not carried (the remount sets `MS_RDONLY`
+    /// itself). The coder host's `/tmp` exercises only NOSUID and NODEV, so
+    /// a wrong pair for the others would pass every other gate here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_locked_flag_maps_to_its_own_mount_flag() {
+        assert_eq!(ST_RELATIME, 0x1000, "the kernel's ST_RELATIME");
+        let pairs = [
+            (libc::ST_NOSUID, libc::MS_NOSUID),
+            (libc::ST_NODEV, libc::MS_NODEV),
+            (libc::ST_NOEXEC, libc::MS_NOEXEC),
+            (libc::ST_NOATIME, libc::MS_NOATIME),
+            (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+            (ST_RELATIME, libc::MS_RELATIME),
+            (libc::ST_RDONLY, 0),
+        ];
+        for (st, ms) in pairs {
+            assert_eq!(locked_mount_flags(st), ms, "ST bit {st:#x}");
+        }
+        assert_eq!(locked_mount_flags(0), 0);
+        let all_st = pairs.iter().fold(0, |acc, (st, _)| acc | st);
+        assert_eq!(
+            locked_mount_flags(all_st),
+            libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOEXEC
+                | libc::MS_NOATIME
+                | libc::MS_NODIRATIME
+                | libc::MS_RELATIME
+        );
+    }
+
+    /// 2106: an EPERM that comes after the whole set-up succeeded (from the
+    /// exec itself) is not a set-up failure, so `run_child` must hand it back
+    /// as an error instead of blaming the last step it recorded (the
+    /// remount). The closure runs the real set-up and then fails as an exec
+    /// refused with EPERM would; where the host refuses the namespace and
+    /// the opt-out is set, the set-up skip is the only other answer allowed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_eperm_after_the_set_up_is_not_blamed_on_the_remount() {
+        if std::env::var_os(CHILD_DIR).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (step, mut set_up) = bind_read_only(dir.path());
+        let result = run_child(
+            "storage::check_storage_usable_tests::no_test_has_this_name_2106",
+            dir.path(),
+            Some(&step),
+            move || {
+                set_up()?;
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            },
+        );
+        match result {
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}"),
+            Ok(ran) => {
+                assert!(!ran, "the child cannot have run");
+                assert!(
+                    std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1"),
+                    "skipped without the opt-out"
+                );
+            }
+        }
+    }
+
     /// A `pre_exec` closure that puts the child in its own user and mount
     /// namespace, mapped to the caller's uid and gid, with `dir` bound
     /// read-only onto itself and the mount flags of `dir` kept, and the
@@ -3528,6 +3612,7 @@ mod check_storage_usable_tests {
                     libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | kept,
                     std::ptr::null(),
                 ))?;
+                marker.set(SETUP_DONE);
             }
             Ok(())
         };

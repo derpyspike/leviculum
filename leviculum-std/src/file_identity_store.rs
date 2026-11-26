@@ -345,7 +345,7 @@ mod tests {
                     "{test} with {value:?}: the test did not run and fail\n{text}"
                 );
                 assert!(
-                    text.contains("cannot set up the child's condition here"),
+                    text.contains("the child's set-up failed at unshare"),
                     "{test} with {value:?}: failed for another reason\n{text}"
                 );
                 assert!(
