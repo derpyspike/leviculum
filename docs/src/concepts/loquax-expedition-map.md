@@ -105,7 +105,7 @@ not in the tree). Total about 166 KB beside today's 209 KB.
   the draw scratch in RAM is not measured.
 - Since order 1933 desktop users do see Protomaps' own Natural Earth
   zooms: the autoload asks from `MIN_ZOOM`
-  (`loquax/src/ui/viewload.rs:61`), z3, and a view loads `VIEW_BELOW`
+  (`loquax/src/ui/viewload.rs:62`), z3, and a view loads `VIEW_BELOW`
   (`loquax/src/ui/map.rs:132`), three zooms above its own, so a world
   view fills with the source's coarse tiles. Only below z3, the pure
   globe, is the world view ours alone. (Before 1933 nothing was asked
