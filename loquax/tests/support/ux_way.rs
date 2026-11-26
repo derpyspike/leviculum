@@ -676,20 +676,21 @@ fn play_with(
         walk.tape_clock = Some(*t);
         inputs.push((*t, rec.line(), walk.frames.len()));
         applied.push(walk.now_ms());
-        // A rest is the rest's own time, whatever of the wheel's timer is
-        // left: its steps are not the glide's (order 2028).
-        if matches!(rec, Rec::Rest { .. }) {
+        // A rest, a settle, a drain or a recovery steps on its own and
+        // only shows what earlier inputs asked for.
+        let inert = matches!(
+            rec,
+            Rec::Rest { .. } | Rec::Settle(..) | Rec::Drain(_) | Rec::Recover
+        );
+        // Each is its own time, whatever of the wheel's timer is left:
+        // its steps are not the glide's (order 2028 for the rest, 2091
+        // for the other three).
+        if inert {
             walk.end_wheel();
         }
         let before = walk.view_key();
         apply_rec(&mut walk, rec).map_err(|e| format!("the record at {t} ms: {e}"))?;
         walk.tape_clock = None;
-        // A rest, a drain or a recovery steps on its own and only shows
-        // what earlier inputs asked for.
-        let inert = matches!(
-            rec,
-            Rec::Rest { .. } | Rec::Settle(..) | Rec::Drain(_) | Rec::Recover
-        );
         effects.push(before.filter(|b| !inert && walk.view_key().as_ref() != Some(b)));
     }
     walk.run(4);
@@ -1348,7 +1349,7 @@ fn dump_a_way() {
 /// lost an input fails.
 #[test]
 fn a_played_way_matches_its_recording() {
-    for name in ["patchwork", "settle-ladder"] {
+    for name in ["patchwork", "settle-ladder", "every-record"] {
         let path = ways_dir().join(format!("{name}.uxt"));
         let text = std::fs::read_to_string(&path).expect("the committed way");
         let way = parse_way(name, &text).unwrap_or_else(|e| panic!("{e}"));
@@ -1583,7 +1584,7 @@ fn the_committed_ways_land_their_inputs_on_time() {
 /// The committed ways are as repeatable as the small one.
 #[test]
 fn a_committed_way_played_twice_writes_the_same_frames() {
-    for name in ["patchwork", "settle-ladder"] {
+    for name in ["patchwork", "settle-ladder", "every-record"] {
         let a = play_committed(name);
         let b = play_committed(name);
         let (fa, _) = frames_tsv(&a);
@@ -1881,6 +1882,21 @@ fn audit_a_dump_keeps_its_start_window() {
     let text = format!("{HEAD_480}10 resize 400x300\n20 rest a 300 free\n");
     let played = play(&parse_way("dump", &text).expect("parses"), None, None).expect("plays");
     assert_eq!(played.walk.head.size, (480, 360));
+}
+
+/// Order 2091: a settle, a drain or a recovery that starts before the
+/// wheel's rest timer fired is not the wheel's glide. Its steps were
+/// booked as wheel steps until the timer, and past it, because nothing
+/// inside the record ended the booking.
+#[test]
+fn a_record_inside_the_wheels_timer_is_not_booked_as_wheel_steps() {
+    for rec in ["settle 13 8", "drain 2000"] {
+        let text = format!("{HEAD_480}100 wheel 1000 240 180\n116 {rec}\n");
+        let played =
+            play(&parse_way("wheel-then", &text).expect("parses"), None, None).expect("plays");
+        // The one step between the notch and the record is the glide's.
+        assert_eq!(played.walk.wheel_steps, 1, "{rec}");
+    }
 }
 
 #[test]
