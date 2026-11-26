@@ -1,8 +1,12 @@
 # Loquax: N homes under one identity
 
 Status: concept, decided by Lew on 2026-11-01 and 2026-11-02 (study 1296,
-order 1338, Refs #232). Nothing of the N-home model is built yet; the
-experiments E1 to E3 run today as periculum cells, red by design. The
+order 1338, Refs #232). Nothing of the N-home model is built yet. The
+experiments' cells for E1, E2, E3 and E5 are parked in periculum's
+`parked/` since 2026-11-22 (periculum 5556936, "Park the N-home cells
+until home-to-home sync exists"), so no corpus runs them; E5's stock
+control `loquax_homes_lost_stock` runs in `regression/` and E4's two
+cells in `hardware/`. The
 study with every claim checked line by line is
 `docs/drafts/mailbox-for-friends-study-2026-11.md`. A single home, as
 it runs today, is [the home node](loquax-home-node.md); how a phone
@@ -93,10 +97,12 @@ What exists today for one home and carries over:
 
 ## The experiments
 
-The study's experiments run on today's code first, as the negative
+The study's experiments ran on today's code first, as the negative
 baseline, in periculum's `regression/` (orders 1304 and 1512) and, for E4,
-its `hardware/` corpus. Every red cell is a registered known red against
-#232, with what clears it and what falsifies it; E5's control is green:
+its `hardware/` corpus. Since 2026-11-22 the cells that can only be red
+until home-to-home sync exists wait in periculum's `parked/`, each with
+its row in `parked/PARKED.tsv` naming #232; E5's control stays in
+`regression/` and is green:
 
 | Cell | Experiment | Red today at |
 |---|---|---|

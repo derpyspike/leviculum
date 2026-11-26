@@ -1150,9 +1150,11 @@ by our own server. Today there is none in operation: the default source
 is the Protomaps daily build (`PROTOMAPS_BUILDS`
 (`leviculum-mapcut/src/http.rs:17`)), which that project discourages as
 hotlinking ([Loquax: the map](loquax-map.md), "The autoload"); `lnmapd`
-is designed ([map data over Reticulum](loquax-map-over-reticulum.md))
-and not built, and `leviculum.network/maps/` answered 404 on
-2026-11-11.
+is built ([the map server](map-server.md)): it serves a store over HTTP
+(`lnmapd/src/serve.rs#router`) and as the `lev.maps` destination
+(`lnmapd/src/node.rs#MapNode`), but no client fetches from it yet (no
+code under `loquax/` or `leviculum-map*/` names it), and
+`leviculum.network/maps/` answered 404 on 2026-11-11.
 
 **The server is a setting (decided).** By default it is ours; a user
 may name another. The setting is the server's Reticulum address, and

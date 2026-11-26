@@ -279,8 +279,12 @@ same tree without and with the `photos` feature.
   256 KB a transfer (`PROPAGATION_LIMIT`,
   `reference/LXMF/LXMF/LXMRouter.py:55`). Since 1288 a `phone` photo is
   at most 250 000 bytes, so it fits; an `original` can be refused there.
-- **Progress in the bubble** while a photo uploads is not built: the
-  request resource's progress is not yet plumbed to the scene.
+- **Progress in the bubble** while a photo uploads is built (1662), no
+  longer open: the bubble keeps a `loquax/src/ui/transfer.rs#Transfer`,
+  fed by the engine's resource progress (`loquax/src/engine.rs#Engine::say_progress`)
+  and a client's `/send` to its mailbox (`loquax/src/home/runner.rs#send_home`);
+  `loquax/src/ui.rs#a_files_progress_is_in_its_bubble_while_it_goes`
+  pins it.
 - **HEIC** from a phone's camera is refused; the `image` crate has no HEIC
   decoder. Android could hand JPEG through its own decoder, against the
   rule that the pixels are Rust's.

@@ -15,7 +15,10 @@ proposed.** Slice (a), positions in the model shown as text, is built
 `leviculum-map`, the region tool `leviculum-map-tool`, the region file and
 its size measurement, is built (2026-10-27, leviculum 1062); slice (c),
 the terminal's map, is built (leviculum 1065); slice (d), the window's map,
-is built (2026-10-28, leviculum 1084); slice (e), the M9's, is not. The measurement it rests on is
+is built (2026-10-28, leviculum 1084); slice (e), the M9's, is built
+(2026-11-03, leviculum 1375, `loquax-m9/src/map.rs#Map`, with the regions
+read from flash by `leviculum-esp/src/flash.rs#Stores::load_regions`).
+The measurement it rests on is
 `docs/drafts/map-measurement-2026-10.md`; the decisions it rests on are the
 toolkit ([A GUI toolkit for the desktop and the M9](gui-toolkit.md),
 option B) and the vector path with our own filler (handheld-messenger.md,

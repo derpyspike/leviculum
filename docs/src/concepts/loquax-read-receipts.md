@@ -8,7 +8,9 @@ the switch with its reciprocity, and the home node signing the receipts of
 its devices. The
 study behind it is the reviewer's `2026-10-31-lesebestaetigungen-konzept`
 (German, every claim cited); this page keeps what is decided and points at
-the code as it stands. Groups are parked.
+the code as it stands. Groups are built too (orders 1307 and 1466, the
+"Groups" row below and section 6): a group's home sends each writer the
+group status (`loquax/src/home/group.rs#status_after_proof`).
 
 Read receipts are a Leviculum extension. Sideband, Columba, Ratspeak,
 NomadNet and MeshChat keep working unchanged and do not notice it: nothing

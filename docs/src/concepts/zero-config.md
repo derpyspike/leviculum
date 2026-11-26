@@ -7,8 +7,10 @@ This page records the design as decided, the facts it rests on, the
 measurements the cells took before any of it was built, and the order it
 is built in.
 
-Steps 1 to 4 are built (below), and lnsd writes its first-start file
-(open question 1, decided); nothing after them is. Citations into this tree are against
+Steps 1 to 6 are built (below; step 5, serial, is
+`leviculum-std/src/auto_serial.rs`, step 6, Bluetooth, is
+`leviculum-std/src/auto_bluetooth.rs`), and lnsd writes its first-start
+file (open question 1, decided). Citations into this tree are against
 master at the commit that adds the page; citations into the Python
 reference are against the pinned `reference/Reticulum` (1.3.5). The
 cells live in periculum (`regression/`, periculum `cb51b8c`), so they

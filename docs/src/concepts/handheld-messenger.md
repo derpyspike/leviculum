@@ -50,7 +50,10 @@ map as decided on 2026-10-25, and what is open.
   terminal-free, because the next frontend after the TUI is firmware. The
   shape #232 asks for is a `no_std + alloc` core crate, a store behind a
   trait the core owns, effects as data, and a cross-compile gate. That
-  core crate does not exist yet. [Loquax:
+  core exists: it is the `loquax` crate without its `std` feature
+  (`loquax/src/lib.rs`, held by `just loquax-core-no-std`), its effects
+  are data (`loquax/src/ui.rs#UiEffect`), and the M9's frontend
+  `loquax-m9` builds on it with `default-features = false`. [Loquax:
   architecture](loquax-architecture.md), section 4, has the terminal-free
   requirement it extends.
 - **`lnomad`'s core/frontend boundary (#219).** It is the same

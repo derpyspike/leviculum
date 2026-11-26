@@ -1,6 +1,10 @@
 # Loquax: the home node
 
-Status: slices 1 and 2 built (orders 1101 and 1106, Refs #232). The research and the
+Status: slices 1, 2, 4 and 5 built (from orders 1101 and 1106 on, Refs
+#232), the QR code in the GUI (`loquax/src/gui.rs#QrCanvas`) and the move
+to another device (`loquax/src/home/handover.rs`) with them; of slice 3
+the wake is built (`loquax/src/home/wake.rs`), the rest waits ("Slices"
+below). The research and the
 critique behind it are the draft `docs/drafts/home-node-2026-10.md` (order
 1096); this page keeps what is decided and what is built.
 

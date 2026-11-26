@@ -110,7 +110,9 @@ What enforces it today:
 with its devices' port, a client that never paired asking `/about`,
 `/pages`, `/send` and a pull over a real link, the refusals in the
 mailbox's log with its hash, the store unchanged, and the paired device's
-answers in the same cell. Owed by order 1677.
+answers in the same cell. Written by order 1680: the cell is periculum's
+`regression/loquax_mailbox_unpaired_device_gets_nothing.toml` (periculum
+f0d1755, 2026-11-11).
 
 ## M4. Rendezvous is the mesh's job
 

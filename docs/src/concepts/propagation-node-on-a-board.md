@@ -808,8 +808,10 @@ the two rates that decide the stamp cost and the phone drain.
 
 1. **Store region and mount — done.** The log format was chosen against
    the internal flash in 59c36129 and given its region, its linker
-   symbols and its boot-time mount in 81fcb46e. Nothing stores messages
-   in it: no LXMF, nothing announced. The gap gate prints the remaining
+   symbols and its boot-time mount in 81fcb46e. Since part 3 of #384 the
+   propagation role stores LXMF messages in it and announces itself: the
+   board's engine is `leviculum-nrf/src/pn.rs#Engine`, over the record-log
+   adapters of `leviculum-nrf/pn-store`. The gap gate prints the remaining
    headroom for both bins on every `just fast`.
 2. **The erase storm under BLE and LoRa load, on the rig — owed, and it
    is the next batch.** The instrument is in the firmware already

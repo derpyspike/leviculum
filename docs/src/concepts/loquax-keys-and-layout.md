@@ -13,14 +13,16 @@ The table in section 3, the four changes to slice one it asks for
 (section 3, Compose) were decided by Lew on 2026-10-26 at 18:15, and slice
 1 of section 7, the keymap, is built (leviculum 1030). The layout in
 section 5 is Lew's (2026-10-26: Signal's shape in text mode, ours right,
-theirs left) and slice 2, the chat layout, is built in monochrome
-(leviculum 1033; section 5, "Built", names where it differs). Slice 4,
+theirs left) and slice 2, the chat layout, is built (leviculum 1033 in
+monochrome, its colour half leviculum 1042; section 5, "Built", names
+where it differs). Slice 3, the mouse, is built (leviculum 1036). Slice 4,
 the search, is built (leviculum 1041; section 5, "Built 2026-10-26, the
 search", names where it differs). Slice 5, names from announces, is
 built (leviculum 1047; section 5, "Built 2026-10-26, names", names where
-it differs). The slice
+it differs). Slice 6, history, is built (leviculum 1049). The slice
 order in section 7 is the plan the later slices are ordered from. The
-colour part of section 5 ("Colour") is proposed, not decided.
+colour part of section 5 ("Colour") was decided by Lew on 2026-10-26 and
+is built: the token table is `leviculum-ui/src/tokens.rs#tokens`.
 
 ## 1. The principles (Lew, 2026-10-26)
 

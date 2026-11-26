@@ -1,7 +1,14 @@
 # lnomad everywhere: the browser on the four targets
 
-Status: plan, 2026-11-01 (order 1228, Lew's goal of 2026-10-31). Docs
-only; no product code changed. `lnomad` runs on the four targets Loquax
+Status: plan of 2026-11-01 (order 1228, Lew's goal of 2026-10-31);
+slices 0 to 4a are built (section 5 logs each one): the browser draws
+through a scene (`lnomad/src/app/scene.rs`), its keys are a table
+(`lnomad/src/app/keys.rs`), it has a window (`lnomad/src/gui.rs`), its
+core builds without `std` (`just lnomad-core-no-std`), and Loquax hosts
+it as the Browse tab on the terminal, the window and Android
+(`loquax/src/ui/browse.rs`). Slice 4b, the M9 tab, is not built: the
+parity table says "the M9 has no Browse tab"
+(`loquax/src/ui/inventory.rs#INVENTORY`). `lnomad` runs on the four targets Loquax
 runs on (the Linux terminal, a Linux window, Android, the ThinkNode M9)
 from one code base, with the controls and the operating concepts of the
 messenger, so that no piece of work is done twice. The contract it rides
