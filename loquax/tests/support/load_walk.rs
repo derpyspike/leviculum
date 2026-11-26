@@ -3340,6 +3340,25 @@ pub fn wheel_in_rested(rate: u64, latency: u64, from: u8, to: u8, inject: Inject
     walk
 }
 
+/// [`wheel_in_rested`] from z12 to z14 on the walk's virtual clock
+/// (order 2096), each answer `latency` ms late on the modelled link. At
+/// 40 ms the first z12 box is still loading when the wheel reaches z13,
+/// so z12's boxes for the rest of the view stay queued as boxes for
+/// elsewhere, and the last box of z13 lands just before the wheel to z14:
+/// the order of things the wall-clock session met on a loaded host, here
+/// on every run.
+pub fn wheel_in_rested_virtual(latency: u64) -> Walk {
+    let mut walk = Walk::new("wheel-rested-virtual", 0, latency, 12, Inject::None);
+    walk.go_virtual();
+    let bound = walk.fill_bound();
+    for z in 13..=14u8 {
+        walk.wheel(1000, 14);
+        walk.rest(&format!("z{z}"), true);
+    }
+    walk.drain(bound);
+    walk
+}
+
 /// The same without waiting: steps faster than loads finish (session 2).
 pub fn wheel_in_rushed(rate: u64, latency: u64) -> Walk {
     let tag = if rate == 0 { "" } else { "-slow" };
@@ -4308,6 +4327,24 @@ fn the_load_walk_holds_its_rules() {
         "the load walk's rules failed:\n{}",
         failed.join("\n")
     );
+}
+
+/// Order 2096: `wheel-rested`'s `screen_first` was red now and then in
+/// full bin-suite runs. The view's scheduler decided nothing for
+/// [`loquax::ui::viewload::DECIDE_MS`] after a landing's decision while
+/// the wheel moved, so the loader started the old plan's boxes for
+/// elsewhere while the new zoom's screen lacked. On the virtual clock
+/// that order of events is the same on every run.
+#[test]
+#[ignore = "red on demand until the scheduler decides at a new zoom (order 2096)"]
+fn a_wheel_into_a_new_zoom_starts_nothing_off_screen_while_the_screen_lacks() {
+    let walk = wheel_in_rested_virtual(40);
+    let verdicts = rules(&walk);
+    let rule = verdicts
+        .iter()
+        .find(|v| v.rule == "screen_first")
+        .expect("the screen_first verdict");
+    assert!(rule.pass, "screen_first: {} ({})", rule.value, rule.note);
 }
 
 /// The positive controls: each fault injected into the walk itself must

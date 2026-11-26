@@ -917,6 +917,37 @@ mod tests {
         }
     }
 
+    /// Order 2096: a wheel that crosses into a zoom the regions do not
+    /// hold decides at once, however young the last decision. Until then
+    /// the moving view waited out [`DECIDE_MS`] behind a decision a
+    /// landing had made just before the wheel, and the loader started
+    /// the old plan's boxes for elsewhere while the screen lacked
+    /// (`screen_first` in the load walk's `wheel-rested`).
+    #[test]
+    #[ignore = "red on demand until the scheduler decides at a new zoom (order 2096)"]
+    fn a_wheel_into_a_new_zoom_decides_at_once() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let (at, held) = (cell.centre(), region(cell.bounds(), (10, 13)));
+        let mut loads = ViewLoads::new();
+        let z13 = Viewport::new(at, 13, 480, 320);
+        let first = loads.decide(&z13, &[held], 1000, false, None);
+        assert_eq!(first.map(|w| w.share), Some(0.0), "z13 is held");
+        // The wheel's glide, a frame later, at the next zoom.
+        let z14 = Viewport::new(at, 14, 480, 320);
+        let next = loads
+            .decide(&z14, &[held], 1030, true, None)
+            .expect("a new zoom decides while the wheel moves");
+        assert_eq!(next.share, 1.0);
+        assert_eq!(
+            next.here.first().map(|w| w.reason),
+            Some(LoadReason::Screen)
+        );
+        // The same zoom, panned under the glide, still waits its turn.
+        let mut panned = z14;
+        panned.pan(40, 0);
+        assert!(loads.decide(&panned, &[held], 1060, true, None).is_none());
+    }
+
     #[test]
     fn a_cells_box_is_its_tile() {
         let cell = Cell { z: 1, x: 1, y: 0 };
