@@ -788,29 +788,6 @@ mod tests {
         key
     }
 
-    /// Audit 2086: the `first_hop_timeout` answer is bounded where it is
-    /// decoded. A sane answer is kept to the millisecond, an absurd one is
-    /// cut to the ceiling, and what is not a duration is refused.
-    #[test]
-    fn a_first_hop_answer_is_bounded_where_it_is_decoded() {
-        use leviculum_core::constants::MAX_FIRST_HOP_TIMEOUT_MS;
-        let decode = |v: serde_json::Value| first_hop_timeout_ms_from_answer(&v);
-        assert_eq!(decode(serde_json::json!(8.276)), Some(8_276));
-        assert_eq!(
-            decode(serde_json::json!(MAX_FIRST_HOP_TIMEOUT_MS / 1000)),
-            Some(MAX_FIRST_HOP_TIMEOUT_MS)
-        );
-        for absurd in [1e300, f64::MAX, 1e15] {
-            assert_eq!(
-                decode(serde_json::json!(absurd)),
-                Some(MAX_FIRST_HOP_TIMEOUT_MS),
-                "answer {absurd}"
-            );
-        }
-        assert_eq!(decode(serde_json::json!(-1.0)), None);
-        assert_eq!(decode(serde_json::json!("6")), None);
-    }
-
     static RPC_TEST_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     /// Create a minimal ReticulumNode and extract its inner Arc<Mutex<StdNodeCore>>,
@@ -2185,5 +2162,28 @@ mod tests {
                 "interface {case}: name mismatch"
             );
         }
+    }
+
+    /// Audit 2086: the `first_hop_timeout` answer is bounded where it is
+    /// decoded. A sane answer is kept to the millisecond, an absurd one is
+    /// cut to the ceiling, and what is not a duration is refused.
+    #[test]
+    fn a_first_hop_answer_is_bounded_where_it_is_decoded() {
+        use leviculum_core::constants::MAX_FIRST_HOP_TIMEOUT_MS;
+        let decode = |v: serde_json::Value| first_hop_timeout_ms_from_answer(&v);
+        assert_eq!(decode(serde_json::json!(8.276)), Some(8_276));
+        assert_eq!(
+            decode(serde_json::json!(MAX_FIRST_HOP_TIMEOUT_MS / 1000)),
+            Some(MAX_FIRST_HOP_TIMEOUT_MS)
+        );
+        for absurd in [1e300, f64::MAX, 1e15] {
+            assert_eq!(
+                decode(serde_json::json!(absurd)),
+                Some(MAX_FIRST_HOP_TIMEOUT_MS),
+                "answer {absurd}"
+            );
+        }
+        assert_eq!(decode(serde_json::json!(-1.0)), None);
+        assert_eq!(decode(serde_json::json!("6")), None);
     }
 }
