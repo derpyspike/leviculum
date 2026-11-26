@@ -22,7 +22,9 @@
 //!   during the pan too: one decision every [`DECIDE_MS`] while it moves,
 //!   counted from the last decision, so motion never restarts the wait;
 //!   every frame at rest decides, and so does the first frame at a new
-//!   zoom, moving or not (order 2096).
+//!   zoom that a wheel notch or a zoom step brought (order 2096; order
+//!   2098: [`ViewLoads::stepped`], one such decision per step told, so a
+//!   pinch that flips the zoom back and forth keeps the throttle).
 //! - The cells next to the screen, those in the pan's direction first, and
 //!   while the view moves only those, come after the cells on screen.
 //! - A region cut under an old layer profile holds nothing (1707); a
@@ -53,6 +55,9 @@ pub const CELL_DEEPEST: u8 = DEEPEST_LOAD + 1 - CELL_ABOVE;
 pub const GAP_SHARE: f64 = 0.10;
 /// While the view moves, one decision this often.
 pub const DECIDE_MS: u64 = 250;
+/// The most zoom steps [`ViewLoads::stepped`] keeps: a wheel turned
+/// against the zoom's floor or ceiling tells steps that move nothing.
+const MAX_STEPS: u32 = 4;
 /// Below this zoom nothing is asked for by itself: the view is the
 /// globe, drawn from the world outline. From here up every view loads
 /// its own levels, coarse and tiny at the world zooms (1933: the whole
@@ -481,6 +486,9 @@ pub struct ViewLoads {
     /// The regions of the last decision, and how many of them were
     /// complete: a region that finished arriving decides again (1527).
     regions: (usize, usize),
+    /// Zoom steps told ([`ViewLoads::stepped`]) that no decision at a
+    /// new zoom has used yet (order 2098).
+    steps: u32,
 }
 
 impl ViewLoads {
@@ -488,10 +496,21 @@ impl ViewLoads {
         Self::default()
     }
 
+    /// A wheel notch or a zoom step (a key, a button) moved the view's
+    /// zoom by `steps` whole steps: that many frames that reach a new
+    /// zoom while the view moves decide at once, without waiting out
+    /// [`DECIDE_MS`] (order 2098). A pinch tells nothing, so a pinch
+    /// that flips the zoom back and forth decides no more often than a
+    /// pan. Steps a moving frame did not use are dropped by the next
+    /// frame at rest.
+    pub fn stepped(&mut self, steps: u32) {
+        self.steps = self.steps.saturating_add(steps).min(MAX_STEPS);
+    }
+
     /// The decision for the frame of `view` at `now_ms`, or none: the
-    /// view moves at the last decision's zoom and the last decision is
-    /// younger than [`DECIDE_MS`], or the view and the regions are those
-    /// of the last decision.
+    /// view moves, the last decision is younger than [`DECIDE_MS`], and
+    /// no zoom step told ([`ViewLoads::stepped`]) brought it to a new
+    /// zoom; or the view and the regions are those of the last decision.
     pub fn decide(
         &mut self,
         view: &Viewport,
@@ -500,6 +519,11 @@ impl ViewLoads {
         moving: bool,
         heading: Option<(f64, f64)>,
     ) -> Option<ViewWants> {
+        // A frame at rest ends the steps: one a moving frame did not use
+        // lifts nothing later.
+        if !moving {
+            self.steps = 0;
+        }
         let key = (view.centre, view.zoom(), view.size());
         let count = (
             regions.len(),
@@ -508,18 +532,24 @@ impl ViewLoads {
         if self.decided == Some(key) && self.regions == count {
             return None;
         }
-        // A new zoom is a new screen: its boxes are none of the last
-        // decision's, so it decides at once, motion or not (order 2096).
-        // The wait is for a pan's stream of small moves, and a wheel
-        // crosses a zoom once per notch.
-        let new_zoom = self.decided.is_some_and(|d| d.1 != key.1);
+        // A new zoom a wheel notch or a zoom step brought is a new
+        // screen: its boxes are none of the last decision's, so it
+        // decides at once (order 2096). Only a step told counts (order
+        // 2098): a pinch resting at a half step flips the zoom on every
+        // frame, and each flip deciding would re-plan the loader at the
+        // frame rate. The wait is for a pan's or a pinch's stream of
+        // small moves.
+        let stepped = self.steps > 0 && self.decided.is_some_and(|d| d.1 != key.1);
         if moving
-            && !new_zoom
+            && !stepped
             && self
                 .decided_ms
                 .is_some_and(|at| now_ms.saturating_sub(at) < DECIDE_MS)
         {
             return None;
+        }
+        if stepped {
+            self.steps -= 1;
         }
         self.decided_ms = Some(now_ms);
         self.decided = Some(key);
@@ -939,7 +969,8 @@ mod tests {
         let z13 = Viewport::new(at, 13, 480, 320);
         let first = loads.decide(&z13, &[held], 1000, false, None);
         assert_eq!(first.map(|w| w.share), Some(0.0), "z13 is held");
-        // The wheel's glide, a frame later, at the next zoom.
+        // The wheel's notch, and its glide a frame later at the next zoom.
+        loads.stepped(1);
         let z14 = Viewport::new(at, 14, 480, 320);
         let next = loads
             .decide(&z14, &[held], 1030, true, None)
@@ -968,5 +999,152 @@ mod tests {
             y: 8191,
         };
         assert!(last.bounds().east >= 1_799_000_000);
+    }
+
+    /// Audit of order 2096 (attack): a pinch whose fingers rest at a half
+    /// step flips the tile zoom 12/13 on every frame. The moving throttle
+    /// must still bound the decisions: the first one, one per DECIDE_MS,
+    /// and one for each of the two levels.
+    #[test]
+    fn audit_a_zoom_flipping_at_a_half_step_keeps_the_moving_throttle() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let at = cell.centre();
+        let held = region(cell.bounds(), (10, 13));
+        let mut loads = ViewLoads::new();
+        let frames: u64 = 60;
+        let frame_ms: u64 = 16;
+        let mut decided: u64 = 0;
+        for i in 0..frames {
+            let z = if i % 2 == 0 { 12 } else { 13 };
+            let view = Viewport::new(at, z, 480, 320);
+            if loads
+                .decide(&view, &[held], 1000 + i * frame_ms, true, None)
+                .is_some()
+            {
+                decided += 1;
+            }
+        }
+        let bound = 1 + (frames * frame_ms) / DECIDE_MS + 2;
+        assert!(
+            decided <= bound,
+            "{decided} decisions in {} ms of a held pinch, bound {bound}",
+            frames * frame_ms
+        );
+    }
+
+    /// Audit of order 2096 (attack, slower jitter): the zoom flips every
+    /// third frame for two seconds, as a hand trembling at z12.5 does.
+    /// The decisions stay within one per DECIDE_MS plus the first and
+    /// one per level.
+    #[test]
+    fn audit_a_pinch_back_and_forth_across_one_boundary_is_throttled() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let at = cell.centre();
+        let held = region(cell.bounds(), (10, 13));
+        let mut loads = ViewLoads::new();
+        let frames: u64 = 125;
+        let frame_ms: u64 = 16;
+        let mut decided: u64 = 0;
+        for i in 0..frames {
+            let z = if (i / 3) % 2 == 0 { 12 } else { 13 };
+            let view = Viewport::new(at, z, 480, 320);
+            if loads
+                .decide(&view, &[held], 5000 + i * frame_ms, true, None)
+                .is_some()
+            {
+                decided += 1;
+            }
+        }
+        let bound = 1 + (frames * frame_ms) / DECIDE_MS + 2;
+        assert!(decided <= bound, "{decided} decisions, bound {bound}");
+    }
+
+    /// Audit of order 2096, positive control for the bound: a wheel
+    /// z12 -> z13 -> z14 -> z15, one frame per notch while moving, decides
+    /// on the first frame at each new zoom; a pan at that zoom inside
+    /// DECIDE_MS decides nothing. Order 2098: each notch is told to the
+    /// scheduler, as the window's wheel does.
+    #[test]
+    fn audit_a_monotone_wheel_decides_once_per_new_zoom() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let at = cell.centre();
+        let held = region(cell.bounds(), (10, 13));
+        let mut loads = ViewLoads::new();
+        assert!(loads
+            .decide(&Viewport::new(at, 12, 480, 320), &[held], 1000, false, None)
+            .is_some());
+        let mut now = 1000;
+        for z in 13..=15u8 {
+            now += 16;
+            loads.stepped(1);
+            let view = Viewport::new(at, z, 480, 320);
+            assert!(
+                loads.decide(&view, &[held], now, true, None).is_some(),
+                "z{z} decides on its first frame"
+            );
+            let mut panned = Viewport::new(at, z, 480, 320);
+            panned.pan(10, 0);
+            now += 16;
+            assert!(
+                loads.decide(&panned, &[held], now, true, None).is_none(),
+                "z{z} panned inside DECIDE_MS waits"
+            );
+        }
+    }
+
+    /// Order 2098: a step told is used once. After a notch's new zoom
+    /// decided, the zoom flipping back and forth under a pinch waits out
+    /// [`DECIDE_MS`] again; and a decision at rest drops the steps no
+    /// moving frame used, so a notch against the zoom's floor does not
+    /// lift the throttle for a later pinch.
+    #[test]
+    fn a_step_lifts_the_throttle_once() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let (at, held) = (cell.centre(), region(cell.bounds(), (10, 13)));
+        let (z12, z13) = (
+            Viewport::new(at, 12, 480, 320),
+            Viewport::new(at, 13, 480, 320),
+        );
+        let mut loads = ViewLoads::new();
+        assert!(loads.decide(&z12, &[held], 1000, false, None).is_some());
+        loads.stepped(1);
+        assert!(loads.decide(&z13, &[held], 1016, true, None).is_some());
+        assert!(
+            loads.decide(&z12, &[held], 1032, true, None).is_none(),
+            "the step was used"
+        );
+        // A notch that moved nothing, then a frame at rest, then a pinch.
+        loads.stepped(1);
+        let mut rested = z13;
+        rested.pan(10, 0);
+        assert!(loads.decide(&rested, &[held], 2000, false, None).is_some());
+        assert!(
+            loads.decide(&z12, &[held], 2016, true, None).is_none(),
+            "the rest dropped the unused step"
+        );
+    }
+
+    /// Order 2098 (reviewer's rule): a pinch that moves on into the next
+    /// zoom, with no wheel notch or zoom step behind it, keeps the moving
+    /// throttle. Only a discrete step decides at once at its new zoom; a
+    /// pinch's crossing waits out [`DECIDE_MS`] like a pan.
+    #[test]
+    fn a_pinch_into_a_new_zoom_keeps_the_moving_throttle() {
+        let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
+        let (at, held) = (cell.centre(), region(cell.bounds(), (10, 13)));
+        let mut loads = ViewLoads::new();
+        let z12 = Viewport::new(at, 12, 480, 320);
+        assert!(loads.decide(&z12, &[held], 1000, true, None).is_some());
+        let z13 = Viewport::new(at, 13, 480, 320);
+        assert!(
+            loads.decide(&z13, &[held], 1016, true, None).is_none(),
+            "a pinch's crossing inside DECIDE_MS waits"
+        );
+        assert!(
+            loads
+                .decide(&z13, &[held], 1000 + DECIDE_MS, true, None)
+                .is_some(),
+            "and decides once DECIDE_MS has passed"
+        );
     }
 }

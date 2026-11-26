@@ -2053,8 +2053,12 @@ impl App {
         let (cx, cy) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
         let z = i64::from(self.view.zoom_milli());
         match cmd {
-            MapCmd::ZoomIn => self.zoom_to(z + 1000, cx, cy),
-            MapCmd::ZoomOut => self.zoom_to(z - 1000, cx, cy),
+            MapCmd::ZoomIn | MapCmd::ZoomOut => {
+                let by = if cmd == MapCmd::ZoomIn { 1000 } else { -1000 };
+                self.zoom_to(z + by, cx, cy);
+                // A zoom step: its new zoom decides at once (order 2098).
+                self.loads.stepped(1);
+            }
             MapCmd::Pan(dx, dy) => {
                 let eighth =
                     |side: u32, by: i8| i32::from(by) * i32::try_from(side / 8).unwrap_or(0);
@@ -3097,6 +3101,10 @@ impl App {
                     .map_or(self.view.zoom_milli(), |g| g.to.zoom_milli());
                 let from = self.view;
                 self.zoom_to(i64::from(goal) + i64::from(by), f64::from(x), f64::from(y));
+                // Each whole notch is a zoom step whose new zoom decides
+                // at once (order 2098); a touchpad's small turns are not,
+                // and keep the moving throttle as a pinch does.
+                self.loads.stepped(by.unsigned_abs() / 1000);
                 let to = self.view;
                 self.view = from;
                 self.glide = (to != from).then_some(Glide {

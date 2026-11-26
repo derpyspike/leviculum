@@ -1102,8 +1102,16 @@ config, #471) says the map works without a step. Decided 2026-10-27
   within two tiles of the screen, those in the pan's direction first, and
   while the view moves only those (from z12). One decision every 250 ms
   while the view moves, counted from the last decision, so the frames of
-  a pan never restart the wait; every new frame at rest decides; the same
-  view and regions again decide nothing. The loader orders its queue by
+  a pan or a pinch never restart the wait; every new frame at rest
+  decides; and a frame that reaches a new zoom a wheel notch or a zoom
+  key brought decides at once, moving or not (orders 2096, 2098). The
+  window tells the scheduler each whole notch and each zoom key as one
+  step, and each step lifts the wait for one decision only; a touchpad's
+  small turns and a pinch tell nothing, and a frame at rest drops the
+  steps no moving frame used. So a pinch resting at a half step, whose
+  zoom flips back and forth on every frame, still decides at most once
+  every 250 ms, and a wheel decides at most once more per notch. The
+  same view and regions again decide nothing. The loader orders its queue by
   that decision: a box asked for by hand (a place, the pins, "load this
   area"), then the screen's, then the ones next to it, then those the
   view left, of which it keeps the newest eight. A load runs a round of
