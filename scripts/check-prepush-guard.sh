@@ -284,6 +284,166 @@ run_hook "$elsewhere" origin "$PUBLIC_URL" \
     "refs/heads/master $elsewhere_head refs/heads/master $ZERO"
 expect_pass "a clean tree pushing HEAD passes the guard"
 
+# --- land-gate witness ---------------------------------------------------------
+# The lander pushes only commits the land gate passed (`just standard`, the
+# forge rebuild, the conformance corpus), and a green gate leaves a witness
+# file named after the full sha. Repeating Tier 0 on such a push held the forge
+# connection open for about 55 minutes on 2026-11-25 and proved nothing new.
+# These cases run the hook PAST the guards, so Tier 0 itself is stubbed: HOME
+# points at a scratch directory whose ~/.local/bin (which the hook prepends to
+# PATH) holds a `woodpecker-cli` that passes and a `just` that only prints a
+# marker. The hook's real lint and `just fast` lines run, against stubs, and
+# the marker says whether Tier 0 would have run.
+fake_home="$WORK/home"
+mkdir -p "$fake_home/.local/bin"
+printf '#!/bin/sh\nexit 0\n' >"$fake_home/.local/bin/woodpecker-cli"
+printf '#!/bin/sh\necho "TIER0-RAN $*"\n' >"$fake_home/.local/bin/just"
+chmod +x "$fake_home/.local/bin/woodpecker-cli" "$fake_home/.local/bin/just"
+gated_dir="$WORK/gated"
+mkdir -p "$gated_dir"
+
+# run_full_hook <repo> <remote> <url> <ref-line>...  (no guard-only stop)
+run_full_hook() {
+    local repo="$1" remote="$2" url="$3"
+    shift 3
+    local lines=""
+    local line
+    for line in "$@"; do lines+="$line"$'\n'; done
+    set +e
+    out="$(cd "$repo" && printf '%s' "$lines" |
+        env -u LEV_PREPUSH_GUARD_ONLY HOME="$fake_home" \
+            LEV_GATED_DIR="$gated_dir" \
+            bash "$HOOK" "$remote" "$url" 2>&1)"
+    rc=$?
+    set -e
+}
+
+# write_witness <dir> <file sha> <sha= value> <tree= value>
+write_witness() {
+    mkdir -p "$1"
+    printf 'sha=%s\ntree=%s\nat=2026-11-26T09:00:00+01:00\nlabel=land-test\n' \
+        "$3" "$4" >"$1/$2"
+}
+
+SKIPPED="passed the land gate at 2026-11-26T09:00:00+01:00; Tier 0 not repeated"
+
+expect_skip() {
+    local what="$1"
+    if [ "$rc" -ne 0 ]; then
+        bad "$what: exited $rc, expected Tier 0 skipped"
+    elif grep -qF "TIER0-RAN" <<<"$out"; then
+        bad "$what: Tier 0 ran"
+    elif ! grep -qF "$SKIPPED" <<<"$out"; then
+        bad "$what: Tier 0 did not run, but the hook never said '$SKIPPED'"
+    else
+        ok "$what"
+    fi
+}
+
+expect_tier0() {
+    local what="$1"
+    if [ "$rc" -ne 0 ]; then
+        bad "$what: exited $rc, expected Tier 0 to run and pass"
+    elif ! grep -qF "TIER0-RAN fast" <<<"$out"; then
+        bad "$what: Tier 0 (just fast) did not run"
+    elif grep -qF "passed the land gate" <<<"$out"; then
+        bad "$what: the hook claimed a land-gate skip"
+    else
+        ok "$what"
+    fi
+}
+
+witness_repo="$(scratch_repo witness)"
+w_head="$(git -C "$witness_repo" rev-parse HEAD)"
+w_tree="$(git -C "$witness_repo" rev-parse "$w_head^{tree}")"
+w_prev_tree="$(git -C "$witness_repo" rev-parse "HEAD~1^{tree}")"
+w_master="refs/heads/master $w_head refs/heads/master $ZERO"
+
+# 3. No witness: Tier 0 runs, exactly as before.
+run_full_hook "$witness_repo" origin "$PUBLIC_URL" "$w_master"
+expect_tier0 "no witness: Tier 0 runs"
+
+# 1. A witness whose sha and tree match the pushed commit: Tier 0 skipped.
+write_witness "$gated_dir" "$w_head" "$w_head" "$w_tree"
+run_full_hook "$witness_repo" origin "$PUBLIC_URL" "$w_master"
+expect_skip "a matching witness skips Tier 0"
+
+run_full_hook "$witness_repo" hamster "$HOST_URL" "$w_master"
+expect_skip "a matching witness skips Tier 0 host-to-host too"
+
+# The default directory, when LEV_GATED_DIR is unset, hangs off HOME.
+default_gated="$fake_home/.local/state/leviculum-ci/gated"
+write_witness "$default_gated" "$w_head" "$w_head" "$w_tree"
+set +e
+out="$(cd "$witness_repo" && printf '%s\n' "$w_master" |
+    env -u LEV_PREPUSH_GUARD_ONLY -u LEV_GATED_DIR HOME="$fake_home" \
+        bash "$HOOK" origin "$PUBLIC_URL" 2>&1)"
+rc=$?
+set -e
+expect_skip "without LEV_GATED_DIR the witness is read under HOME"
+rm -rf "$default_gated"
+
+# 2. Positive control: the witness names the right sha but a different tree
+# (here the parent commit's). A hook that trusts the sha alone skips here.
+write_witness "$gated_dir" "$w_head" "$w_head" "$w_prev_tree"
+run_full_hook "$witness_repo" origin "$PUBLIC_URL" "$w_master"
+expect_tier0 "a witness with the wrong tree: Tier 0 runs"
+
+# A file under the pushed sha's name whose sha= line names another commit.
+write_witness "$gated_dir" "$w_head" "$(git -C "$witness_repo" rev-parse HEAD~1)" "$w_tree"
+run_full_hook "$witness_repo" origin "$PUBLIC_URL" "$w_master"
+expect_tier0 "a witness whose sha= line differs: Tier 0 runs"
+
+# 4. A valid witness, but the push is not (only) master.
+write_witness "$gated_dir" "$w_head" "$w_head" "$w_tree"
+run_full_hook "$witness_repo" origin "$PUBLIC_URL" \
+    "refs/tags/v1.2.3 $w_head refs/tags/v1.2.3 $ZERO"
+expect_tier0 "a witnessed sha pushed as a tag: Tier 0 runs"
+
+run_full_hook "$witness_repo" hamster "$HOST_URL" \
+    "refs/heads/feature $w_head refs/heads/feature $ZERO"
+expect_tier0 "a witnessed sha pushed to another branch: Tier 0 runs"
+
+run_full_hook "$witness_repo" origin "$PUBLIC_URL" "$w_master" \
+    "refs/tags/v1.2.3 $w_head refs/tags/v1.2.3 $ZERO"
+expect_tier0 "master plus a tag in one push: Tier 0 runs"
+
+# 5. A dirty tree is still refused by the tree guard, witness or not.
+echo "half-finished port" >>"$witness_repo/file.txt"
+run_full_hook "$witness_repo" origin "$PUBLIC_URL" "$w_master"
+expect_refusal "a dirty tree with a witness is still refused" \
+    "uncommitted tracked changes"
+git -C "$witness_repo" checkout -q -- file.txt
+
+# Positive control for case 2: a copy of the hook with the tree comparison
+# removed trusts the sha alone, and must skip the wrong-tree witness. If the
+# sed finds nothing to remove, the control is vacuous and fails.
+sha_only_hook="$WORK/sha-only-pre-push"
+sed '/prepush_witness_tree.*prepush_gated=false/d' "$HOOK" >"$sha_only_hook"
+chmod +x "$sha_only_hook"
+CHECKS=$((CHECKS + 1))
+if cmp -s "$sha_only_hook" "$HOOK"; then
+    FAILURES=$((FAILURES + 1))
+    echo "[prepush-guard] FAIL    positive control: found no tree comparison to" >&2
+    echo "[prepush-guard]         remove in the hook; the control is vacuous" >&2
+else
+    echo "[prepush-guard] ok      positive control: removed the tree comparison"
+fi
+write_witness "$gated_dir" "$w_head" "$w_head" "$w_prev_tree"
+real_hook="$HOOK"
+HOOK="$sha_only_hook"
+run_full_hook "$witness_repo" origin "$PUBLIC_URL" "$w_master"
+HOOK="$real_hook"
+CHECKS=$((CHECKS + 1))
+if [ "$rc" -eq 0 ] && grep -qF "$SKIPPED" <<<"$out"; then
+    echo "[prepush-guard] ok      positive control: the sha-only hook skips the wrong-tree witness"
+else
+    FAILURES=$((FAILURES + 1))
+    echo "[prepush-guard] FAIL    positive control: the sha-only copy did not skip;" >&2
+    echo "[prepush-guard]         the wrong-tree case above proves nothing" >&2
+    printf '%s\n' "${out:-}" | sed 's|^|[prepush-guard]         |' >&2
+fi
+
 # --- the remedy the refusals print -------------------------------------------
 # A refusal is only as good as the recipe it hands you. The one these guards
 # printed until 2026-09-11 — `git clone . /tmp/push-tree && checkout <sha>` —

@@ -172,9 +172,16 @@ and a test never sleeps for "long enough" and then checks.
 ## Before pushing
 
 Nothing to type. `git push` triggers `.githooks/pre-push`, which lints
-the Woodpecker pipelines (`.githooks/pre-push:204`) and then runs
-`just fast` (Tier 0, `.githooks/pre-push:207`). A red Tier 0 aborts the
+the Woodpecker pipelines (`.githooks/pre-push:250`) and then runs
+`just fast` (Tier 0, `.githooks/pre-push:253`). A red Tier 0 aborts the
 push — fix, commit, and push again.
+
+One push skips Tier 0: a push that moves only `master`, to a commit the
+land gate passed. A green land gate leaves a witness file named after
+the full sha in `$LEV_GATED_DIR` (default
+`~/.local/state/leviculum-ci/gated`), and the hook trusts it only when
+its `sha=` and `tree=` lines match the pushed commit. The guards below
+still run first.
 
 Three cheap guards run before those minutes are spent. Two are about
 what reaches a public forge: only `master` and tags go to Codeberg

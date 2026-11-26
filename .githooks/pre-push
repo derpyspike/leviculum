@@ -184,6 +184,52 @@ done <<< "$prepush_refs"
 # `just fast` runs it. It is a test hook, never set in normal use.
 [ "${LEV_PREPUSH_GUARD_ONLY:-0}" = "1" ] && exit 0
 
+# --- land-gate witness: a gated master push does not repeat Tier 0 -----------
+# The lander pushes only commits the land gate passed (`just standard`, the
+# forge rebuild, the conformance corpus). Running `just fast` again on such a
+# push is a second, smaller workspace run over the same tree: on 2026-11-25 it
+# took about 55 minutes and held the forge connection open the whole time.
+# A green land gate leaves a witness, one file per commit named after the
+# full sha, with lines sha=, tree=, at= and label=.
+#
+# The witness only counts when it describes exactly this push: every ref the
+# push moves is refs/heads/master (deletions aside), the file's sha= is the
+# pushed sha, and its tree= is that commit's tree. The tree comparison is what
+# makes the file evidence rather than a name: a witness that only matched by
+# sha would vouch for whatever content later sat under a reused file name.
+# Anything else, a tag or another branch included, falls through to Tier 0
+# exactly as before. The guards above have already run and still refuse.
+#
+# The directory comes from the environment, with a default under HOME, so no
+# host's layout is written into the hook. scripts/check-prepush-guard.sh
+# drives every case.
+prepush_gated_dir="${LEV_GATED_DIR:-$HOME/.local/state/leviculum-ci/gated}"
+prepush_gated=false
+prepush_gated_sha=""
+prepush_gated_at=""
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+    [ -z "$remote_ref" ] && continue
+    case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+    if [ "$remote_ref" != "refs/heads/master" ] || [ ! -f "$prepush_gated_dir/$local_sha" ]; then
+        prepush_gated=false
+        break
+    fi
+    prepush_witness="$prepush_gated_dir/$local_sha"
+    prepush_witness_sha="$(sed -n 's/^sha=//p' "$prepush_witness" | head -n 1)"
+    prepush_witness_tree="$(sed -n 's/^tree=//p' "$prepush_witness" | head -n 1)"
+    prepush_tree="$(git rev-parse --verify --quiet "$local_sha^{tree}" || true)"
+    prepush_gated=true
+    [ "$prepush_witness_sha" = "$local_sha" ] || prepush_gated=false
+    [ -n "$prepush_tree" ] && [ "$prepush_witness_tree" = "$prepush_tree" ] || prepush_gated=false
+    [ "$prepush_gated" = true ] || break
+    prepush_gated_sha="$local_sha"
+    prepush_gated_at="$(sed -n 's/^at=//p' "$prepush_witness" | head -n 1)"
+done <<< "$prepush_refs"
+if [ "$prepush_gated" = true ]; then
+    echo "pre-push: $prepush_gated_sha passed the land gate at $prepush_gated_at; Tier 0 not repeated"
+    exit 0
+fi
+
 # git runs hooks with the login shell's PATH, not an interactive one, so
 # ~/.local/bin — where woodpecker-cli is installed — is absent and the bare
 # name resolved to nothing. Prepend it, then resolve the name explicitly:
