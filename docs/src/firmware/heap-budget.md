@@ -58,7 +58,7 @@ The field T114 on ed0754e4 (2026-10-07) printed `node_box=31152` and
 | `path_requests` | 46 B a slot | 8 | 368 | measured |
 | `discovery_path_requests` | 56 B a slot | 4 | 224 | measured |
 | `dest_ratchet_keys` | `Vec` header, 42 B a slot | 4 | 168 | measured |
-| rest of `NodeCore` (transport, node state) | | | 1 720 | node box less storage |
+| rest of `NodeCore` (transport, node state) | | | 1 784 | node box less storage, 31 752 − 29 968 |
 | Endpoint links: boxed `Link` + link-map share | 2 632 + 64 = 2 696 | 4 | 10 784 | `LINK_BYTES` (asserted), `LINK_MAP_BYTES_PER_LINK` |
 | BLE sessions: `LINK_OUT` 4 × 564, pump 2 × 564, defragmenter 564 | 3 948 | 4 | 15 792 | `SESSION_BUDGET_BYTES` |
 | Propagation role | | 1 | 22 144 | `ROLE_BUDGET_BYTES` |
