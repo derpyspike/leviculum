@@ -2822,7 +2822,7 @@ mod tests {
     /// had kept whole. No name blinks out at the end of a pinch.
     #[test]
     fn a_pinch_that_comes_to_rest_draws_the_same_names_on_any_host() {
-        use leviculum_map::ladder::BUDGET_US;
+        use leviculum_map::ladder::{Ladder, BUDGET_US};
         let (w, h) = (1224u32, 2197u32);
         let start = ExactView::new(
             project(LatLon::from_degrees(43.7731, 11.2560)),
@@ -2877,9 +2877,21 @@ mod tests {
             }
             let pinch = drawn(&frames);
             assert!(!pinch.is_empty(), "the pinch draws names");
-            for _ in 0..200 {
-                frames.ladder.observe(Pass::Ground, us);
-                frames.ladder.observe(Pass::Labels, us);
+            // The host's costs are set, every pass's, on a ladder that
+            // measured nothing: the passes between the ground and the
+            // names cost nothing here. Topping up only the ground and the
+            // names left the others at what this machine's clock had
+            // measured, and the ground's average settles up to 7 us under
+            // `BUDGET_US`: a pins pass measured at 8 us did not fit the
+            // first frame at rest and the second ran only the pins, not
+            // the names (red once in a loaded workspace run, 2026-11-26).
+            frames.ladder = Ladder::default();
+            for pass in Pass::ALL {
+                let cost = match pass {
+                    Pass::Ground | Pass::Labels => us,
+                    _ => 0,
+                };
+                frames.ladder.observe(pass, cost);
             }
             let first = frames.frame(&at(now + 16, pinched(15_400), false));
             assert_eq!(first.shows.zoom_milli(), 15_400, "at rest, the exact zoom");
