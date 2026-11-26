@@ -287,9 +287,21 @@ async fn first_hop_timeout(
     )
     .await
     {
-        Ok(value) => value.as_f64().unwrap_or(DEFAULT_PER_HOP_TIMEOUT as f64),
+        Ok(value) => first_hop_secs_from_answer(&value),
         Err(_) => DEFAULT_PER_HOP_TIMEOUT as f64,
     }
+}
+
+/// The daemon's `first_hop_timeout` answer in seconds, the flat
+/// `DEFAULT_PER_HOP_TIMEOUT` for an answer that is not a number.
+fn first_hop_secs_from_answer(value: &serde_json::Value) -> f64 {
+    value.as_f64().unwrap_or(DEFAULT_PER_HOP_TIMEOUT as f64)
+}
+
+/// How long a path or proof wait lasts: the `-t` timeout, else the default
+/// plus the daemon's first-hop answer (rnprobe.py:84, :134).
+fn wait_budget(timeout: Option<f64>, first_hop_secs: f64) -> Duration {
+    Duration::from_secs_f64(timeout.unwrap_or(DEFAULT_TIMEOUT + first_hop_secs).max(0.0))
 }
 
 /// The `-v` "via `<hash>` on `<ifname>`" suffix (rnprobe.py:124-128), asked of
@@ -364,10 +376,8 @@ async fn probe(
         );
         let _ = std::io::stdout().flush();
 
-        let budget = timeout.unwrap_or(
-            DEFAULT_TIMEOUT + first_hop_timeout(instance_name, authkey, dest_hash).await,
-        );
-        let deadline = Instant::now() + Duration::from_secs_f64(budget.max(0.0));
+        let first_hop_secs = first_hop_timeout(instance_name, authkey, dest_hash).await;
+        let deadline = Instant::now() + wait_budget(timeout, first_hop_secs);
         let mut spinner = Spinner::new();
         while !node.has_path(dest_hash) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -458,10 +468,8 @@ async fn probe(
         let _ = std::io::stdout().flush();
 
         // rnprobe.py:134-142: wait for the proof, bounded like the path wait.
-        let budget = timeout.unwrap_or(
-            DEFAULT_TIMEOUT + first_hop_timeout(instance_name, authkey, dest_hash).await,
-        );
-        let deadline = Instant::now() + Duration::from_secs_f64(budget.max(0.0));
+        let first_hop_secs = first_hop_timeout(instance_name, authkey, dest_hash).await;
+        let deadline = Instant::now() + wait_budget(timeout, first_hop_secs);
         let mut spinner = Spinner::new();
         let delivered = loop {
             let now = Instant::now();
@@ -531,6 +539,29 @@ async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit 2086: the daemon's `first_hop_timeout` answer is untrusted. An
+    /// absurd one such as `1e300` s must give a finite wait within the
+    /// shared ceiling, not a `Duration::from_secs_f64` panic.
+    #[test]
+    fn audit2086_an_absurd_first_hop_answer_gives_a_finite_budget() {
+        use leviculum_core::constants::{ESTABLISHMENT_TIMEOUT_PER_HOP_MS, MAX_FIRST_HOP_EXTRA_MS};
+        let ceiling_secs = DEFAULT_TIMEOUT
+            + (MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS) as f64 / 1000.0;
+        for answer in [1e300, f64::MAX] {
+            let first_hop = first_hop_secs_from_answer(&serde_json::json!(answer));
+            let budget = std::panic::catch_unwind(|| wait_budget(None, first_hop));
+            let budget = budget.unwrap_or_else(|_| panic!("answer {answer}: the wait panicked"));
+            assert!(
+                budget.as_secs_f64() <= ceiling_secs,
+                "answer {answer}: wait {budget:?} exceeds the ceiling {ceiling_secs} s"
+            );
+        }
+        // Control: a sane answer is waited for as the reference does.
+        let sane = first_hop_secs_from_answer(&serde_json::json!(8.276));
+        let wait = wait_budget(None, sane).as_secs_f64();
+        assert!((wait - 20.276).abs() < 0.001, "sane wait {wait} s");
+    }
 
     #[test]
     fn full_names_split_like_app_and_aspects_from_name() {
