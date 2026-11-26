@@ -740,14 +740,19 @@ impl Frames {
         if ask.time_zones.is_some() && ask.radar.is_none() {
             screenmap::draw_time_zones(rgba, w, h, &drawn, wblend.as_ref(), scale, theme);
         }
-        // Placed anew only where the rung or the view at rest has them;
-        // otherwise the names ride along as the sprites they were.
-        let place = layers.has(Pass::Labels);
         // The screen's view and its margins: where a frame at rest at this
         // zoom places its names, and the frame drawn unless the frontend
         // scales it.
         let mut exact = view.on_whole_pixel();
         exact.resize(fw, fh);
+        // Placed anew only where the rung or the view at rest has them;
+        // otherwise the names ride along as the sprites they were. A
+        // gesture that holds the last frame's view places them whatever
+        // its rung (the audit of 2111): at the lowest rung a pinch that
+        // stopped at a new zoom kept the old zoom's names, and its first
+        // frame at rest drew those where a host at the full rung drew the
+        // pinch's own. It costs one frame: placed at this zoom, they ride.
+        let place = layers.has(Pass::Labels) || (ask.moving && self.last_view == Some(exact));
         if !names_off && !ask.moving && place {
             // At rest the names are placed anew over the frame, at the
             // exact scale, after the pins, and kept in world terms; asked
@@ -3248,5 +3253,93 @@ mod tests {
             crossing.len(),
             crossing.join("\n")
         );
+    }
+
+    /// Audit of 2111: the rung that the pinch's moving frames run at
+    /// comes from the real clock (`motion_frame`, mapframe.rs:986). On a
+    /// slow host it may be the lowest rung, on a quick host the full one.
+    /// The two frames at rest after the pinch must draw the same names
+    /// whatever rung the pinch ran at. The pinch holds its last view
+    /// before it ends, as the pinch test above does; a gesture that holds
+    /// its view places its names at any rung. Red before that rule: at
+    /// rung 2 the first frame at rest drew 8 of the old zoom's names at
+    /// 16x16 boxes against the quick host's 15 at 15x15.
+    #[test]
+    fn audit_2111_the_pinch_rung_decides_nothing_at_rest() {
+        use leviculum_map::ladder::{Ladder, BUDGET_US};
+        let (w, h) = (1224u32, 2197u32);
+        let start = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            15 * MILLI,
+            w,
+            h,
+        );
+        let pinched = |z: u32| {
+            let mut v = start;
+            v.zoom_about(z, f64::from(w) / 2.0, f64::from(h) / 2.0);
+            v
+        };
+        let at = |now: u64, view: ExactView, moving: bool| Ask {
+            now_ms: Some(now),
+            scaled_while_moving: true,
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        type Seen = (String, u8, Vec<(i32, i32)>);
+        let drawn = |frames: &Frames| -> Vec<Seen> {
+            let mut drawn: Vec<Seen> = frames
+                .drawn_names()
+                .into_iter()
+                .filter(|n| n.alpha > 0)
+                .map(|n| {
+                    let sizes = n.boxes.iter().map(|b| (b.x1 - b.x0, b.y1 - b.y0)).collect();
+                    (n.text, n.alpha, sizes)
+                })
+                .collect();
+            drawn.sort();
+            drawn
+        };
+        let at_rest = |rung: u8, us: u32| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, start, false));
+                now += 1_000;
+            }
+            frames.hold_rung(Some(rung));
+            for z in [15_100, 15_200, 15_300, 15_400] {
+                frames.frame(&at(now, pinched(z), true));
+                now += 16;
+            }
+            for _ in 0..40 {
+                frames.frame(&at(now, pinched(15_400), true));
+                now += 1_000;
+            }
+            frames.ladder = Ladder::default();
+            for pass in Pass::ALL {
+                let cost = match pass {
+                    Pass::Ground | Pass::Labels => us,
+                    _ => 0,
+                };
+                frames.ladder.observe(pass, cost);
+            }
+            frames.frame(&at(now + 16, pinched(15_400), false));
+            let first = drawn(&frames);
+            frames.frame(&at(now + 32, pinched(15_400), false));
+            let second = drawn(&frames);
+            (first, second)
+        };
+        let (quick_first, quick_second) = at_rest(0, 0);
+        assert!(!quick_second.is_empty(), "the view at rest shows names");
+        for rung in [0u8, 1, 2] {
+            let (slow_first, slow_second) = at_rest(rung, BUDGET_US);
+            assert_eq!(
+                slow_first, quick_first,
+                "first frame at rest after a pinch at rung {rung}: slow (left), quick (right)"
+            );
+            assert_eq!(
+                slow_second, quick_second,
+                "second frame at rest after a pinch at rung {rung}: slow (left), quick (right)"
+            );
+        }
     }
 }
