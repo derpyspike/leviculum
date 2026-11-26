@@ -2755,44 +2755,29 @@ fn order2034_a_sync_to_a_pathless_selected_node_asks_once_then_proceeds() {
 
 /// Order 2034: a known propagation node whose identity was evicted is never
 /// forgotten for that reason and never asked for while idle. Its next
-/// announce recreates the identity, and the node is used again.
+/// announce recreates the identity, and the node is used again: selected,
+/// linked, and synced to `Complete` (audit 2086).
 #[test]
 fn order2034_an_evicted_node_stays_known_and_returns_with_its_announce() {
-    let client_identity = identity(5);
-    let client_identity_hash = *client_identity.hash();
-    let delivery =
-        LxmfNode::delivery_destination(identity_copy(&client_identity)).expect("delivery");
-    let propagation = PropagationTransport::destination(identity_copy(&client_identity))
-        .expect("propagation client");
-    let (mut client_node, clock) = node_and_clock();
-    let lxmf = LxmfNode::register(&mut client_node, delivery, LxmfNodeConfig::default())
-        .expect("register delivery");
-    let propagation = PropagationTransport::register(&mut client_node, propagation)
-        .expect("register propagation client");
-    let mut router = LxmfRouter::new(lxmf, client_identity_hash, RouterConfig::default());
-    router
-        .enable_propagation_client(propagation, PropagationClientConfig::default())
-        .expect("matching propagation identity");
-
-    let mut server_node = node();
-    let server_destination = Destination::new(
-        Some(identity(6)),
-        Direction::In,
-        DestinationType::Single,
-        APP_NAME,
-        &[PROPAGATION_ASPECT],
-    )
-    .expect("server propagation destination");
-    let server_hash = *server_destination.hash();
-    server_node.register_destination(server_destination);
+    let MailboxPair {
+        mut client,
+        mut server,
+        client_identity_hash,
+        client_clock,
+        ..
+    } = mailbox_pair();
+    let server_hash = server.propagation_destination;
 
     // The known node with no stored identity: the state an eviction leaves.
-    assert!(router.restore_known_propagation_node(KnownPropagationNode {
-        destination: server_hash,
-        announce: PropagationNodeAnnounce::decode(&propagation_announce())
-            .expect("propagation metadata"),
-    }));
-    assert!(client_node
+    assert!(client
+        .router
+        .restore_known_propagation_node(KnownPropagationNode {
+            destination: server_hash,
+            announce: PropagationNodeAnnounce::decode(&propagation_announce())
+                .expect("propagation metadata"),
+        }));
+    assert!(client
+        .node
         .storage()
         .get_identity(server_hash.as_bytes())
         .is_none());
@@ -2800,28 +2785,29 @@ fn order2034_an_evicted_node_stays_known_and_returns_with_its_announce() {
     // Idle ticks, including one past the 20 s request throttle: the node
     // stays known and nothing is asked for it.
     for step in [1_000u64, 20_001, 60_000] {
-        clock.set(clock.get() + step);
-        let ticked = router.tick(&mut client_node).expect("idle tick");
+        client_clock.set(client_clock.get() + step);
+        let ticked = client.router.tick(&mut client.node).expect("idle tick");
         assert!(
             ticked.core.actions.is_empty(),
             "an idle client asks the network for nothing"
         );
         assert!(
-            router.known_propagation_node(&server_hash).is_some(),
+            client.router.known_propagation_node(&server_hash).is_some(),
             "a node is never forgotten because something about it was evicted"
         );
     }
 
     // Its next announce arrives: the identity is back and the node is used.
-    let mut client = ClientHarness {
-        node: client_node,
-        router,
-        events: Vec::new(),
-    };
-    let announced = server_node
+    let announced = server
+        .node
         .announce_destination(&server_hash, Some(&propagation_announce()))
         .expect("fresh propagation announce");
-    client.receive(take_packets(announced.actions));
+    pump(
+        &mut client,
+        &mut server,
+        Vec::new(),
+        take_packets(announced.actions),
+    );
     assert!(client.router.known_propagation_node(&server_hash).is_some());
     assert!(client
         .node
@@ -2832,8 +2818,20 @@ fn order2034_an_evicted_node_stays_known_and_returns_with_its_announce() {
         .router
         .select_outbound_propagation_node(&mut client.node, Some(server_hash))
         .expect("the returned node is selectable");
-    let _ = client.absorb_router(selected);
+    let to_server = client.absorb_router(selected);
+    pump(&mut client, &mut server, to_server, Vec::new());
     assert_eq!(client.router.outbound_propagation_node(), Some(server_hash));
+
+    // A sync round with the returned node: a link, the list, the download,
+    // to `Complete`.
+    drain(&mut client, &mut server);
+    assert_eq!(server.identified, Some(client_identity_hash));
+    assert_eq!(server.list_requests, 1);
+    assert_eq!(server.download_requests, 1);
+    assert_eq!(
+        client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
 }
 
 /// The table a signed announce from any fresh identity writes to must have
