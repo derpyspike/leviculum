@@ -14,6 +14,11 @@ use std::process::Command;
 use leviculum_lxmf::propagation_store::PropagationStore;
 use leviculum_std::FilePropagationStore;
 
+// The generator's report is read the way leviculum-std's takeover test
+// reads it: only its prefixed data lines, never the reference's log.
+#[path = "../../leviculum-std/tests/support/lxmd_store_generator.rs"]
+mod lxmd_store_generator;
+
 #[test]
 fn a_fresh_start_creates_the_lxmd_path() {
     let data = tempfile::tempdir().expect("temp data dir");
@@ -98,9 +103,10 @@ fn the_default_data_dir_opens_the_store_lxmd_wrote() {
         "the reference refused to build its store:\n{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
-    let written_path = PathBuf::from(lines.pop().expect("the generator prints the store path"));
-    let written = lines.len();
+    let generated = lxmd_store_generator::parse(&stdout)
+        .unwrap_or_else(|e| panic!("the generator's report does not read: {e}\nstdout:\n{stdout}"));
+    let written_path = generated.store_dir;
+    let written = generated.written.len();
 
     // lnpnd's default: `--data-dir` unset means `<configdir>/storage`.
     let store_dir = lnpnd::message_store_dir(&configdir.path().join("storage")).expect("resolves");

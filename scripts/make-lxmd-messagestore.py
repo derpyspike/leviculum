@@ -11,8 +11,12 @@ file (`reference/LXMF/LXMF/LXMRouter.py:2512-2515`).
     python3 scripts/make-lxmd-messagestore.py <outdir>
 
 The Reticulum instance it starts has no interfaces, so nothing reaches a
-network.  Prints one `<transient_id_hex> <stamp_value> <size>` line per
-message written, then the store directory.
+network.  Prints one `lxmd-store-written <transient_id_hex> <stamp_value>
+<size>` line per message written, then `lxmd-store-path <store directory>`.
+
+The reference logs to stdout too (`RNS.log`, e.g. a starved stamp worker at
+`reference/LXMF/LXMF/LXStamper.py:349`), so a reader takes only the lines
+that carry the `lxmd-store-` prefix and must refuse one it cannot read.
 """
 
 import os
@@ -58,6 +62,19 @@ import LXMF.LXStamper as LXStamper
 # until both a zero-valued and a non-zero-valued message are in the store,
 # so the fixture carries the quirk rather than hiding it.
 MESSAGE_COUNT = 4
+
+# The prefix every data line carries; nothing the reference logs starts so.
+DATA_PREFIX = "lxmd-store-"
+
+
+def report(kind, fields):
+    """One data line, written under the lock `RNS.log` prints under
+    (`reference/Reticulum/RNS/__init__.py:95`), so a log line from another
+    thread cannot split it or land inside it."""
+    with RNS.logging_lock:
+        sys.stdout.write(f"{DATA_PREFIX}{kind} {fields}\n")
+        sys.stdout.flush()
+
 
 def main():
     if len(sys.argv) != 2:
@@ -140,8 +157,8 @@ def main():
         time.sleep(0.01)
 
     for transient_id, value, size in written:
-        print(f"{RNS.hexrep(transient_id, delimit=False)} {value} {size}")
-    print(router.messagepath)
+        report("written", f"{RNS.hexrep(transient_id, delimit=False)} {value} {size}")
+    report("path", router.messagepath)
     RNS.Reticulum.exit_handler()
     return 0
 
