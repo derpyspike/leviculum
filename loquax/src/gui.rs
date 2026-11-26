@@ -4383,9 +4383,15 @@ mod tests {
     /// the same names where the drag moved them, so where the two frames
     /// overlap they are the same pixels, 40 apart. The frame on screen
     /// moves with the pointer until the next lands, and the pins with it.
-    /// The same moving frame from frames that never rested places the
-    /// same names itself (1225). The control: frames that set no names
-    /// draw it without them, and differ there.
+    /// The same moving frame from frames that never rested places names
+    /// itself (1225), the ones a frame at rest at the moved view places.
+    /// Not the kept ones: since 2064 a name is placed wholly inside the
+    /// screen's pane or wholly in the margin, and the pane moved 40 px
+    /// with the drag, so a name the moved pane's edge would cut drops out
+    /// and one wholly inside it comes in (Via degli Alfani out, Via
+    /// Jacopo Nardi and Via della Pergola in). Most names stay. The
+    /// control: frames that set no names draw it without them, and
+    /// differ there.
     #[test]
     fn a_drag_keeps_the_names() {
         let pins = vec![pin(1, "alice", 43.7752, 11.2640)];
@@ -4430,7 +4436,23 @@ mod tests {
         let fresh = Mutex::new(florence());
         draw(&fresh, moved.order.clone());
         let placed = fresh.lock().unwrap_or_else(PoisonError::into_inner).names();
-        assert_eq!(placed, named, "a moving frame places its own names");
+        let still = Order {
+            moving: false,
+            ..moved.order.clone()
+        };
+        let resting = Mutex::new(florence());
+        draw(&resting, still);
+        let at_rest = resting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .names();
+        assert_eq!(
+            placed, at_rest,
+            "a moving frame places its own names, as a frame at rest there"
+        );
+        let kept = placed.iter().filter(|n| named.contains(n)).count();
+        assert!(kept >= 5, "{placed:?} shares {kept} names with {named:?}");
+        assert_ne!(placed, named, "the pane moved with the drag");
         let mut ground = florence();
         ground.set_names_off(true);
         let control = draw(&Mutex::new(ground), moved.order.clone());
@@ -9050,8 +9072,12 @@ mod tests {
     /// a drag past its margin leaves it until the next frame lands, shows
     /// the map's ground in the dark theme where it does not reach, the
     /// land a frame is cleared to, and not the window's ground; pixel for
-    /// pixel the golden. The control: the half the frame covers is the
-    /// map, not the ground.
+    /// pixel the golden. The golden holds the names as 2064 places them:
+    /// the rest frame keeps a name wholly inside its screen or wholly in
+    /// the margin, so "Via Jacopo Nardi", which crossed the screen's right
+    /// edge at rest, is not drawn, and "Via della Mattonaia" sits wholly
+    /// above the bottom edge instead of cut by it. The control: the half
+    /// the frame covers is the map, not the ground.
     #[test]
     fn a_map_half_off_its_frame_shows_its_ground_not_black() {
         let (w, h) = (480u32, 320u32);
