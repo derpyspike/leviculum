@@ -357,12 +357,19 @@ impl Ladder {
     /// another while their measured costs fit one budget together, at
     /// least one, a pass not measured yet counted as free; and the passes
     /// skipped for memory, which count as run.
+    ///
+    /// `through`, when given, and every pass before it run on this frame
+    /// whatever the budget (memory still skips them): what the screen
+    /// shows would otherwise differ by host on the first frame at rest,
+    /// such as names placed at another zoom than the frame's (LV-1011).
     pub fn rest_plan(
         &self,
         done: Layers,
         free: usize,
         bytes: impl Fn(Pass) -> usize,
+        through: Option<Pass>,
     ) -> (Layers, Layers) {
+        let owed = |run: Layers| through.is_some_and(|t| !run.has(t));
         let (mut run, mut skipped) = (done, Layers::NONE);
         let spent: u32 = Pass::ALL
             .iter()
@@ -380,7 +387,7 @@ impl Ladder {
                 }
                 Rest::Run(p) => {
                     let cost = self.pass_us(p).unwrap_or(0);
-                    if added && spent.saturating_add(cost) > BUDGET_US {
+                    if added && !owed(run) && spent.saturating_add(cost) > BUDGET_US {
                         break;
                     }
                     spent = spent.saturating_add(cost);
@@ -543,7 +550,7 @@ mod tests {
         l.observe(Pass::Buildings, BUDGET_US / 2);
         l.observe(Pass::Labels, BUDGET_US);
         let none = |_| 0;
-        let (first, skipped) = l.rest_plan(Layers::NONE, usize::MAX, none);
+        let (first, skipped) = l.rest_plan(Layers::NONE, usize::MAX, none, None);
         assert_eq!(skipped, Layers::NONE);
         let want = Layers::NONE
             .with(Pass::Ground)
@@ -551,17 +558,43 @@ mod tests {
             .with(Pass::Pins)
             .with(Pass::Tracks);
         assert_eq!(first, want, "what fits one budget, in order");
-        let (second, _) = l.rest_plan(first, usize::MAX, none);
+        let (second, _) = l.rest_plan(first, usize::MAX, none, None);
         assert_eq!(
             second,
             first.with(Pass::Buildings),
             "at least one more a frame"
         );
-        let (third, _) = l.rest_plan(second, usize::MAX, none);
+        let (third, _) = l.rest_plan(second, usize::MAX, none, None);
         assert_eq!(third, second.with(Pass::Labels));
-        let (fourth, _) = l.rest_plan(third, usize::MAX, none);
+        let (fourth, _) = l.rest_plan(third, usize::MAX, none, None);
         assert_eq!(fourth, Layers::ALL, "the smoothing, not measured yet");
         assert_eq!(l.rest_step(fourth, usize::MAX, none), Rest::Full);
+    }
+
+    #[test]
+    fn a_pass_owed_at_rest_runs_whatever_the_budget() {
+        let mut l = Ladder::new();
+        l.observe(Pass::Ground, BUDGET_US);
+        l.observe(Pass::Labels, BUDGET_US);
+        let none = |_| 0;
+        let (plain, _) = l.rest_plan(Layers::NONE, usize::MAX, none, None);
+        assert!(
+            !plain.has(Pass::Labels),
+            "a budget's ground holds the names"
+        );
+        let (owed, _) = l.rest_plan(Layers::NONE, usize::MAX, none, Some(Pass::Labels));
+        let want = Pass::ALL
+            .iter()
+            .take_while(|&&p| p != Pass::Smooth)
+            .fold(Layers::NONE, |l, &p| l.with(p));
+        assert_eq!(owed, want, "through the names, not past them");
+        // Memory still skips an owed pass.
+        let bytes = |p| match p {
+            Pass::Labels => 4 << 20,
+            _ => 0,
+        };
+        let (_, skipped) = l.rest_plan(Layers::NONE, 1 << 20, bytes, Some(Pass::Labels));
+        assert_eq!(skipped, Layers::NONE.with(Pass::Labels));
     }
 
     #[test]
@@ -574,7 +607,7 @@ mod tests {
         let done = Layers::of_rung(2);
         assert_eq!(l.rest_step(done, 1 << 20, bytes), Rest::Skip(Pass::Labels));
         assert_eq!(l.rest_step(done, 8 << 20, bytes), Rest::Run(Pass::Labels));
-        let (run, skipped) = l.rest_plan(Layers::NONE, 1 << 20, bytes);
+        let (run, skipped) = l.rest_plan(Layers::NONE, 1 << 20, bytes, None);
         assert_eq!(run, Layers::ALL, "the rest runs, nothing measured");
         assert_eq!(skipped, Layers::NONE.with(Pass::Labels));
     }

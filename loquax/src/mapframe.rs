@@ -1038,11 +1038,23 @@ impl Frames {
             Pass::Labels => names,
             _ => 0,
         };
+        // Names on screen placed at another zoom than this frame's are
+        // placed anew on it whatever the budget (LV-1011): a pinch at the
+        // lowest rung placed none while it moved, and a first frame at
+        // rest that ran the ground only drew the old zoom's names at the
+        // old size where a quick host drew the new zoom's. The set and
+        // sizes of the names must not depend on the host; how far each
+        // has faded in may.
+        let stale = !self.names_off
+            && self
+                .set_view
+                .is_some_and(|v| v.zoom_milli() != ask.view.zoom_milli());
+        let through = stale.then_some(Pass::Labels);
         // A held rung is a measuring tool's or a test's: its frame at
         // rest is the full one at once.
         let (run, skipped) = match self.ladder.held() {
             Some(_) => self.ladder.rest_all(free, bytes),
-            None => self.ladder.rest_plan(self.rest_done, free, bytes),
+            None => self.ladder.rest_plan(self.rest_done, free, bytes, through),
         };
         self.rest_done = run;
         self.rest_skipped = self.rest_skipped.union(skipped);
@@ -3342,5 +3354,95 @@ mod tests {
                 "second frame at rest after a pinch at rung {rung}: slow (left), quick (right)"
             );
         }
+    }
+
+    /// Audit of 2113: 45c684818 places names at any rung only when a
+    /// moving frame repeats the last view. A pinch released straight
+    /// from motion has no such frame. Its first two frames at rest must
+    /// still draw the same names at the same box sizes whatever rung the
+    /// pinch ran at (LV-1011): names on screen placed at another zoom
+    /// than the frame's make the rest plan run the names pass.
+    ///
+    /// The fade alpha is not compared, not even whether it is above 0:
+    /// it is exempt from "the rung decides nothing at rest". A name a
+    /// fast host placed during the motion is further into its fade than
+    /// the same name a slow host placed only at rest; which names are
+    /// drawn, and at what size, must match on every host, how far each
+    /// has faded in need not.
+    #[test]
+    fn audit_2113_a_pinch_released_from_motion_rests_alike_at_any_rung() {
+        use leviculum_map::ladder::{Ladder, BUDGET_US};
+        let (w, h) = (1224u32, 2197u32);
+        let start = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            15 * MILLI,
+            w,
+            h,
+        );
+        let pinched = |z: u32| {
+            let mut v = start;
+            v.zoom_about(z, f64::from(w) / 2.0, f64::from(h) / 2.0);
+            v
+        };
+        let at = |now: u64, view: ExactView, moving: bool| Ask {
+            now_ms: Some(now),
+            scaled_while_moving: true,
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        type Seen = (String, Vec<(i32, i32)>);
+        // The names the frame holds, placed and leaving, at any alpha:
+        // the frame skips a name at 0, and one a slow host places at
+        // rest starts its fade there where a quick host's is part way in.
+        let drawn = |frames: &Frames| -> Vec<Seen> {
+            let sizes = |s: &mapnames::Sprite| -> Seen {
+                let sizes = s.boxes.iter().map(|b| (b.x1 - b.x0, b.y1 - b.y0)).collect();
+                (s.text.clone(), sizes)
+            };
+            let mut drawn: Vec<Seen> = frames
+                .names
+                .iter()
+                .chain(frames.leaving.iter().map(|l| &l.sprite))
+                .map(sizes)
+                .collect();
+            drawn.sort();
+            drawn
+        };
+        let at_rest = |rung: u8| {
+            let mut frames = florence();
+            let mut now = 0u64;
+            for _ in 0..40 {
+                frames.frame(&at(now, start, false));
+                now += 1_000;
+            }
+            frames.hold_rung(Some(rung));
+            // Every moving frame a new zoom: no frame repeats the last view.
+            for z in [15_100, 15_200, 15_300, 15_400] {
+                frames.frame(&at(now, pinched(z), true));
+                now += 16;
+            }
+            frames.ladder = Ladder::default();
+            for pass in Pass::ALL {
+                let cost = match pass {
+                    Pass::Ground | Pass::Labels => BUDGET_US,
+                    _ => 0,
+                };
+                frames.ladder.observe(pass, cost);
+            }
+            frames.frame(&at(now + 16, pinched(15_400), false));
+            let first = drawn(&frames);
+            frames.frame(&at(now + 32, pinched(15_400), false));
+            let second = drawn(&frames);
+            (first, second)
+        };
+        let (full_first, full_second) = at_rest(0);
+        let (low_first, low_second) = at_rest(2);
+        assert_eq!(
+            low_first, full_first,
+            "first frame at rest after a pinch released from motion: rung 2 (left), rung 0 (right)"
+        );
+        assert_eq!(
+            low_second, full_second,
+            "second frame at rest after a pinch released from motion: rung 2 (left), rung 0 (right)"
+        );
     }
 }
