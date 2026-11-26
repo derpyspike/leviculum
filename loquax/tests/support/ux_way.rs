@@ -1898,11 +1898,12 @@ fn audit_a_dump_keeps_its_start_window() {
 /// Order 2091: a settle, a drain or a recovery that starts before the
 /// wheel's rest timer fired is not the wheel's glide. Its steps were
 /// booked as wheel steps until the timer, and past it, because nothing
-/// inside the record ended the booking.
+/// inside the record ended the booking. The `net up` before the wheel
+/// gives the recovery its fault's end, so it steps at all (order 2093).
 #[test]
 fn a_record_inside_the_wheels_timer_is_not_booked_as_wheel_steps() {
-    for rec in ["settle 13 8", "drain 2000"] {
-        let text = format!("{HEAD_480}100 wheel 1000 240 180\n116 {rec}\n");
+    for rec in ["settle 13 8", "drain 2000", "recover"] {
+        let text = format!("{HEAD_480}90 net up\n100 wheel 1000 240 180\n116 {rec}\n");
         let played =
             play(&parse_way("wheel-then", &text).expect("parses"), None, None).expect("plays");
         // The one step between the notch and the record is the glide's.

@@ -530,7 +530,9 @@ pub struct Walk {
     /// Steps taken while a finger dragged.
     pub drag_steps: u64,
     /// The longest such step, milliseconds: drawing included, since the
-    /// walk draws inside its step as the window's worker does.
+    /// walk draws inside its step as the window's worker does; the
+    /// player's waits for the loader ([`Walk::await_loader`]) excluded,
+    /// since a window does not wait for its loads (order 2091).
     pub drag_gap_max: u64,
     /// A wheel step's glide runs right now (audit of 1943).
     wheeling: bool,
@@ -549,10 +551,12 @@ pub struct Walk {
     /// Pictures of moving frames ([`Walk::shoot`]): a label and the
     /// screen's pixels.
     pub shots: Vec<(String, Vec<u8>, f64)>,
-    /// The last step's length, milliseconds, drawing included.
+    /// The last step's length, milliseconds, drawing included and the
+    /// player's waits for the loader ([`Walk::await_loader`]) excluded.
     pub last_step_ms: u64,
-    /// Every step's length, microseconds, drawing included: the render
-    /// walk's window variant takes its frame times from it.
+    /// Every step's length, microseconds, drawing included and the
+    /// player's waits for the loader ([`Walk::await_loader`]) excluded:
+    /// the render walk's window variant takes its frame times from it.
     pub step_us: Vec<u64>,
     /// Keep every n-th drag step's frame as a picture named after the
     /// prefix ([`Walk::shoot`]).
@@ -3626,8 +3630,9 @@ fn zoom_out_from_a_detailed_visit_loads_only_the_view_levels() {
 /// the two rungs cut no box and fetch 0 bytes.
 /// Order 2091: the player's wait for the loader on a virtual clock is
 /// not the step's. With the wait made [`SLOW_LOADER_MS`] long, no step
-/// of the wheel's glide may be booked with it: every step waits at least
-/// twice, so a booking that includes it reads twice that.
+/// of the wheel's glide may be booked with it: a single wait charged to
+/// a step already reads [`SLOW_LOADER_MS`], so both bounds sit below one
+/// wait (order 2093).
 #[test]
 fn the_players_wait_for_the_loader_is_not_charged_to_the_step() {
     let mut walk = Walk::new("slow-loader", 0, 0, 12, Inject::SlowLoader);
@@ -3635,12 +3640,12 @@ fn the_players_wait_for_the_loader_is_not_charged_to_the_step() {
     walk.wheel(1000, 2);
     assert_eq!(walk.wheel_steps, 2);
     assert!(
-        walk.wheel_gap_max < 2 * SLOW_LOADER_MS,
+        walk.wheel_gap_max < SLOW_LOADER_MS,
         "a wheel step booked {} ms, the loader's wait included",
         walk.wheel_gap_max
     );
     assert!(
-        walk.step_us.iter().all(|&us| us < 2_000 * SLOW_LOADER_MS),
+        walk.step_us.iter().all(|&us| us < 1_000 * SLOW_LOADER_MS),
         "a step's time includes the loader's wait: {:?}",
         walk.step_us
     );
