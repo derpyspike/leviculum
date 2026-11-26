@@ -3256,7 +3256,8 @@ mod tests {
     }
 
     /// Audit of 2111: the rung that the pinch's moving frames run at
-    /// comes from the real clock (`motion_frame`, mapframe.rs:986). On a
+    /// comes from the real clock (`motion_frame` in
+    /// `loquax/src/mapframe.rs#Frames::draw`). On a
     /// slow host it may be the lowest rung, on a quick host the full one.
     /// The two frames at rest after the pinch must draw the same names
     /// whatever rung the pinch ran at. The pinch holds its last view
