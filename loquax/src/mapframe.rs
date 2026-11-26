@@ -2865,6 +2865,13 @@ mod tests {
                 frames.frame(&at(now, start, false));
                 now += 1_000;
             }
+            // The rung the pinch's moving frames run at is held, the same
+            // for both hosts: left to the ladder it comes from the frame
+            // times this machine's clock measures (`motion_frame`), and a
+            // loaded run that drops one host's pinch to the lowest rung,
+            // which places no names, changed what that host drew on its
+            // first frame at rest (the audit of 2111).
+            frames.hold_rung(Some(0));
             for z in [15_100, 15_200, 15_300, 15_400] {
                 frames.frame(&at(now, pinched(z), true));
                 now += 16;
@@ -2875,16 +2882,21 @@ mod tests {
                 assert_eq!(shot.shows.zoom_milli(), 15_000, "the pinch draws the step");
                 now += 1_000;
             }
+            frames.hold_rung(None);
             let pinch = drawn(&frames);
             assert!(!pinch.is_empty(), "the pinch draws names");
-            // The host's costs are set, every pass's, on a ladder that
-            // measured nothing: the passes between the ground and the
+            // The host's inputs are the pinch's rung, held above, and its
+            // costs, set here, every pass's, on a ladder that measured
+            // nothing: the passes between the ground and the
             // names cost nothing here. Topping up only the ground and the
             // names left the others at what this machine's clock had
             // measured, and the ground's average settles up to 7 us under
             // `BUDGET_US`: a pins pass measured at 8 us did not fit the
             // first frame at rest and the second ran only the pins, not
             // the names (red once in a loaded workspace run, 2026-11-26).
+            // The fresh ladder also forgets the gesture, so the first frame
+            // at rest ends none: what it plans reads no rung and no gesture
+            // (`rest_plan`), only these costs.
             frames.ladder = Ladder::default();
             for pass in Pass::ALL {
                 let cost = match pass {
