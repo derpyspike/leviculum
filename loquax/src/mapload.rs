@@ -3189,6 +3189,20 @@ mod tests {
             .any(|s| matches!(s, Step::Done { want, .. } if want.bounds == w.bounds))
     }
 
+    /// Wait until every load thread of `loader` has ended or waits at its
+    /// gate (order 2120): a test that looks after this sees the state a
+    /// test thread the scheduler starved would see, not the window it
+    /// happened to sample on a fast host.
+    fn every_load_at_rest(loader: &Loader) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !loader.running.iter().all(|r| {
+            r.ended.load(AtomicOrdering::Acquire) || r.gate.parked.load(AtomicOrdering::Acquire)
+        }) {
+            assert!(Instant::now() < deadline, "a load never came to rest");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn state_of(loader: &Loader, w: &MapWant) -> Option<LoadState> {
         loader
             .report(0)
@@ -3390,20 +3404,35 @@ mod tests {
         let (a, b) = (nth(2), nth(3));
         loader.schedule(vec![a.clone()], Vec::new(), 0);
         loader.schedule(vec![b.clone()], Vec::new(), 10);
-        serve.release();
-        let a_file = || {
-            std::fs::read_dir(dir.path())
-                .expect("dir")
-                .filter_map(|e| e.ok())
-                .any(|e| auto_bounds(&e.file_name().to_string_lossy()) == Some(a.bounds))
+        // b waits at its gate until the test has seen a paused with its
+        // file (order 2120): released together, b's landing claimed that
+        // file whenever it came before the test looked, which a test
+        // thread starved on a two-CPU runner could not promise.
+        let gate_of = |w: &MapWant| {
+            loader
+                .running
+                .iter()
+                .find(|r| r.want.bounds == w.bounds)
+                .map(|r| Arc::clone(&r.gate))
+                .expect("a running load")
         };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !(a_file()
-            && matches!(state_of(&loader, &a), Some(LoadState::Paused { bytes, .. }) if bytes > 0))
-        {
-            assert!(Instant::now() < deadline, "a never paused with its file");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let b_gate = gate_of(&b);
+        b_gate.set(Hold::Pause);
+        serve.release();
+        // The observer runs last: it looks only once no load thread can
+        // move on, the worst a starved test thread sees.
+        every_load_at_rest(&loader);
+        let a_file = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .filter_map(|e| e.ok())
+            .any(|e| auto_bounds(&e.file_name().to_string_lossy()) == Some(a.bounds));
+        let a_state = state_of(&loader, &a);
+        assert!(
+            a_file && matches!(a_state, Some(LoadState::Paused { bytes, .. }) if bytes > 0),
+            "a paused with its file: state {a_state:?}, file {a_file}, a's gate {:?}",
+            *gate_of(&a).hold.lock().expect("hold")
+        );
+        b_gate.set(Hold::Run);
         let steps = poll_until(&mut loader, 20, |s| {
             landed(s, &b)
                 && s.contains(&Step::Held {
