@@ -827,6 +827,13 @@ impl Loader {
     /// when it is told to pause: a round under way still reports (order
     /// 2091). A load that waits on the source counts only while every
     /// read under way is one the source holds.
+    ///
+    /// With no counted read under way, the held answers belong to no load
+    /// (a client that ended or timed out while its answer was held), and
+    /// nothing the loader does waits on them: settled (order 2093). While
+    /// counted reads are under way the match stays exact: an answer held
+    /// for no load cannot be told from one held for a load, so the walk
+    /// waits rather than settle on a read still at work.
     pub fn threads_settled(&self, held: usize) -> bool {
         let mut reading = 0;
         for r in &self.running {
@@ -840,7 +847,7 @@ impl Loader {
                 n => reading += n,
             }
         }
-        reading == held
+        reading == 0 || reading == held
     }
 
     /// Whether a load runs or waits for what the user looks at: a box
@@ -3319,6 +3326,49 @@ mod tests {
         }
         assert!(loader.running[0].gate.parked.load(AtomicOrdering::Acquire));
         assert!(!loader.running[0].ended.load(AtomicOrdering::Acquire));
+    }
+
+    /// Order 2093: an answer the source holds that no counted read waits
+    /// on (its client ended or timed out) leaves nothing for the loader
+    /// to do. With every load ended, `threads_settled` says so at once;
+    /// before, the held answer outnumbered the reads for ever and the
+    /// walk's settle wait ran into its 60 s assert.
+    #[test]
+    fn a_held_answer_with_no_reader_left_does_not_keep_the_loader_unsettled() {
+        use std::io::Write as _;
+        let serve = Serve::start(vec![("o.pmtiles".into(), FIXTURE.to_vec())]).expect("serve");
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut loader = Loader::new(
+            Maps::new(Some(dir.path().to_path_buf())),
+            Source::Url(serve.url("o.pmtiles")),
+            1 << 30,
+        );
+        let a = nth(2);
+        loader.schedule(vec![a.clone()], Vec::new(), 0);
+        poll_until(&mut loader, 0, |s| landed(s, &a));
+        assert!(loader.threads_settled(0), "every load has ended");
+        // A client the loader does not count asks now, and the source
+        // holds its answer: nobody reads it any more.
+        serve.hold_at(serve.sent());
+        let url = serve.url("o.pmtiles");
+        let rest = url.strip_prefix("http://").expect("an http url");
+        let (host, path) = rest.split_once('/').expect("a path");
+        let mut gone = std::net::TcpStream::connect(host).expect("connect");
+        write!(gone, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").expect("ask");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while serve.waiting("o.pmtiles") == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the answer never reached the hold"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            loader.threads_settled(serve.waiting("o.pmtiles")),
+            "an answer held for no live reader keeps the loader unsettled"
+        );
+        serve.release();
+        drop(gone);
     }
 
     /// A paused load's file is in the maps directory, an autoloaded region
