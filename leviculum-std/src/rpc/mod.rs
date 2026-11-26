@@ -369,9 +369,14 @@ pub(crate) fn parse_rpc_key(value: &str) -> Option<Vec<u8>> {
 /// by `handlers::first_hop_timeout_secs`). Truncated to the millisecond, the
 /// floor [`leviculum_core::link::Link`] applies when it prices the same term
 /// from a bitrate, so the two routes to one figure agree.
-pub(crate) fn first_hop_timeout_ms_from_answer(answer: &serde_json::Value) -> Option<u64> {
+///
+/// The answer is untrusted, so it is bounded here, where it enters, by the
+/// one rule for it ([`leviculum_core::constants::clamp_first_hop_timeout_ms`]):
+/// every reader (the link, the packet receipt, `lnprobe`) gets a finite value.
+pub fn first_hop_timeout_ms_from_answer(answer: &serde_json::Value) -> Option<u64> {
     let secs = answer.as_f64()?;
-    (secs.is_finite() && secs >= 0.0).then_some((secs * 1000.0) as u64)
+    (secs.is_finite() && secs >= 0.0)
+        .then(|| leviculum_core::constants::clamp_first_hop_timeout_ms((secs * 1000.0) as u64))
 }
 
 /// Wall-clock cap on the shared-instance RPC handshake + request/response.
@@ -781,6 +786,29 @@ mod tests {
         let mut key = [0u8; 32];
         key.copy_from_slice(&hash);
         key
+    }
+
+    /// Audit 2086: the `first_hop_timeout` answer is bounded where it is
+    /// decoded. A sane answer is kept to the millisecond, an absurd one is
+    /// cut to the ceiling, and what is not a duration is refused.
+    #[test]
+    fn a_first_hop_answer_is_bounded_where_it_is_decoded() {
+        use leviculum_core::constants::MAX_FIRST_HOP_TIMEOUT_MS;
+        let decode = |v: serde_json::Value| first_hop_timeout_ms_from_answer(&v);
+        assert_eq!(decode(serde_json::json!(8.276)), Some(8_276));
+        assert_eq!(
+            decode(serde_json::json!(MAX_FIRST_HOP_TIMEOUT_MS / 1000)),
+            Some(MAX_FIRST_HOP_TIMEOUT_MS)
+        );
+        for absurd in [1e300, f64::MAX, 1e15] {
+            assert_eq!(
+                decode(serde_json::json!(absurd)),
+                Some(MAX_FIRST_HOP_TIMEOUT_MS),
+                "answer {absurd}"
+            );
+        }
+        assert_eq!(decode(serde_json::json!(-1.0)), None);
+        assert_eq!(decode(serde_json::json!("6")), None);
     }
 
     static RPC_TEST_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

@@ -756,4 +756,44 @@ pub const BLE_MAX_CONNECTIONS: usize = 7;
 /// - Rounded up to the next quarter hour: 900 000 ms (15 min).
 ///
 /// Every sane answer sits far below this and is stored unchanged.
+///
+/// Deviation: the reference applies no bound. A Python client takes its
+/// daemon's answer as given, for a link (`reference/Reticulum/RNS/Link.py:283`)
+/// and for a packet receipt (`Packet.py:433-434`), and the daemon prices it
+/// from whatever bitrate an interface declares (`Transport.py:2700-2703`). An
+/// honest answer from a daemon whose next-hop interface runs below about
+/// 4.4 bps (one 500-byte MTU, 4 000 bits, in more than 900 s) is therefore
+/// cut to the ceiling here, so such a link or receipt gives up sooner than a
+/// Python client would. This is accepted under the deviation rule: the wire
+/// is unchanged, a sane answer is kept as it is, and the gain is that an
+/// absurd answer can no longer hold a link slot forever, stall a receipt for
+/// millennia, or crash a client on an overflow. No radio the stack drives
+/// is that slow.
 pub const MAX_FIRST_HOP_EXTRA_MS: u64 = 900_000;
+
+/// Ceiling on a whole `first_hop_timeout` answer (milliseconds): the
+/// [`MAX_FIRST_HOP_EXTRA_MS`] term plus the one per-hop timeout the answer
+/// already contains (`Transport.py:2700-2703`).
+pub const MAX_FIRST_HOP_TIMEOUT_MS: u64 = MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS;
+
+/// A shared instance's `first_hop_timeout` answer, bounded by
+/// [`MAX_FIRST_HOP_TIMEOUT_MS`]. The one rule for that answer: the std
+/// decoder applies it where the answer leaves the RPC, and the two core
+/// entry points that take an answer from any caller, the link
+/// (`Link::set_first_hop_timeout_ms`) and the packet receipt
+/// (`Transport::record_shared_instance_first_hop_timeout`), apply it again.
+///
+/// An answer at or below the ceiling is returned unchanged and logs
+/// nothing; one past it is cut to the ceiling and logs once, with the raw
+/// and the clamped value.
+pub fn clamp_first_hop_timeout_ms(first_hop_timeout_ms: u64) -> u64 {
+    if first_hop_timeout_ms > MAX_FIRST_HOP_TIMEOUT_MS {
+        crate::tracing::warn!(
+            raw_ms = first_hop_timeout_ms,
+            clamped_extra_ms = MAX_FIRST_HOP_EXTRA_MS,
+            "first-hop timeout answer clamped"
+        );
+        return MAX_FIRST_HOP_TIMEOUT_MS;
+    }
+    first_hop_timeout_ms
+}

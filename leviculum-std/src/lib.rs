@@ -124,8 +124,8 @@ pub use reticulum::Reticulum;
 /// Client for the shared-instance RPC socket (`rnstatus`/`rnpath` protocol).
 /// Used by `lnstest diag` to query a running `lnsd`/`rnsd`.
 pub use rpc::{
-    rpc_authenticates, rpc_drop_path, rpc_query, rpc_query_hash_param, rpc_query_transport_tables,
-    TRANSPORT_TABLE_NAMES,
+    first_hop_timeout_ms_from_answer, rpc_authenticates, rpc_drop_path, rpc_query,
+    rpc_query_hash_param, rpc_query_transport_tables, TRANSPORT_TABLE_NAMES,
 };
 /// Durable atomic write of a file that is no secret (order 1972).
 pub use storage::atomic_write_durable;

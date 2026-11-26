@@ -43,12 +43,12 @@ use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
 use crate::constants::{
-    ED25519_SIGNATURE_SIZE, ESTABLISHMENT_RESPONDER_BONUS_MS, ESTABLISHMENT_TIMEOUT_PER_HOP_MS,
-    KEEPALIVE_INITIATOR_BYTE, KEEPALIVE_PAYLOAD_SIZE, KEEPALIVE_RESPONDER_BYTE,
-    LINK_KEEPALIVE_MAX_RTT, LINK_KEEPALIVE_MIN_SECS, LINK_KEEPALIVE_SECS,
-    LINK_KEEPALIVE_TIMEOUT_FACTOR, LINK_STALE_FACTOR, LINK_STALE_GRACE_SECS,
-    MAX_FIRST_HOP_EXTRA_MS, MS_PER_SECOND, MTU, PROOF_DATA_SIZE, SIGNALING_MODE_MASK,
-    SIGNALING_MODE_SHIFT, SIGNALING_MTU_MASK, TRUNCATED_HASHBYTES, US_PER_MS, X25519_KEY_SIZE,
+    clamp_first_hop_timeout_ms, ED25519_SIGNATURE_SIZE, ESTABLISHMENT_RESPONDER_BONUS_MS,
+    ESTABLISHMENT_TIMEOUT_PER_HOP_MS, KEEPALIVE_INITIATOR_BYTE, KEEPALIVE_PAYLOAD_SIZE,
+    KEEPALIVE_RESPONDER_BYTE, LINK_KEEPALIVE_MAX_RTT, LINK_KEEPALIVE_MIN_SECS, LINK_KEEPALIVE_SECS,
+    LINK_KEEPALIVE_TIMEOUT_FACTOR, LINK_STALE_FACTOR, LINK_STALE_GRACE_SECS, MS_PER_SECOND, MTU,
+    PROOF_DATA_SIZE, SIGNALING_MODE_MASK, SIGNALING_MODE_SHIFT, SIGNALING_MTU_MASK,
+    TRUNCATED_HASHBYTES, US_PER_MS, X25519_KEY_SIZE,
 };
 use crate::crypto::{derive_key, truncated_hash};
 use crate::destination::{DestinationHash, ProofStrategy};
@@ -1281,8 +1281,9 @@ impl Link {
     /// stored extra is the answer minus one per-hop timeout: an answer of
     /// exactly the per-hop default (the daemon knows no bitrate) adds nothing.
     pub(crate) fn set_first_hop_timeout_ms(&mut self, first_hop_timeout_ms: u64) {
-        // Clamped to a finite ceiling: see `first_hop_extra_clamped`.
-        self.first_hop_timeout_extra_ms = first_hop_extra_clamped(first_hop_timeout_ms);
+        // Clamped to a finite ceiling, the one rule for this answer.
+        self.first_hop_timeout_extra_ms = clamp_first_hop_timeout_ms(first_hop_timeout_ms)
+            .saturating_sub(ESTABLISHMENT_TIMEOUT_PER_HOP_MS);
     }
 
     /// The establishment jitter this link drew, in permille of the base
@@ -2918,31 +2919,10 @@ impl Link {
     }
 }
 
-/// The first-hop term [`Link::set_first_hop_timeout_ms`] stores for a
-/// shared instance's `first_hop_timeout` answer: the answer minus one
-/// per-hop timeout, clamped to [`MAX_FIRST_HOP_EXTRA_MS`].
-///
-/// The answer is attacker-sized, and without the clamp a saturated one gave
-/// a window that never ends, so the pending link held its slot forever.
-/// With it every link gets a finite window and times out. A clamped answer
-/// logs once, here, with the raw and the clamped value; a sane answer is
-/// returned unchanged and logs nothing.
-fn first_hop_extra_clamped(first_hop_timeout_ms: u64) -> u64 {
-    let extra = first_hop_timeout_ms.saturating_sub(ESTABLISHMENT_TIMEOUT_PER_HOP_MS);
-    if extra > MAX_FIRST_HOP_EXTRA_MS {
-        crate::tracing::warn!(
-            raw_ms = first_hop_timeout_ms,
-            clamped_extra_ms = MAX_FIRST_HOP_EXTRA_MS,
-            "link: first-hop timeout answer clamped"
-        );
-    }
-    extra.min(MAX_FIRST_HOP_EXTRA_MS)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::{LINK_MTU_MIN, MTU};
+    use crate::constants::{LINK_MTU_MIN, MAX_FIRST_HOP_EXTRA_MS, MTU};
     use crate::destination::DestinationHash;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -4924,6 +4904,31 @@ mod tests {
             lines[0].contains(&alloc::format!("clamped_extra_ms={MAX_FIRST_HOP_EXTRA_MS}")),
             "{}",
             lines[0]
+        );
+    }
+
+    /// The one rule for a `first_hop_timeout` answer: exactly the ceiling
+    /// is kept, one past it is cut to the ceiling, the extremes too.
+    #[test]
+    fn the_first_hop_clamp_keeps_the_ceiling_and_cuts_one_past() {
+        use crate::constants::MAX_FIRST_HOP_TIMEOUT_MS;
+        assert_eq!(
+            MAX_FIRST_HOP_TIMEOUT_MS,
+            MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS
+        );
+        assert_eq!(clamp_first_hop_timeout_ms(0), 0);
+        assert_eq!(clamp_first_hop_timeout_ms(8_276), 8_276);
+        assert_eq!(
+            clamp_first_hop_timeout_ms(MAX_FIRST_HOP_TIMEOUT_MS),
+            MAX_FIRST_HOP_TIMEOUT_MS
+        );
+        assert_eq!(
+            clamp_first_hop_timeout_ms(MAX_FIRST_HOP_TIMEOUT_MS + 1),
+            MAX_FIRST_HOP_TIMEOUT_MS
+        );
+        assert_eq!(
+            clamp_first_hop_timeout_ms(u64::MAX),
+            MAX_FIRST_HOP_TIMEOUT_MS
         );
     }
 

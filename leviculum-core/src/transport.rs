@@ -11140,7 +11140,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// Reticulum.py:1607-1625). The answer stands for
     /// [`SHARED_INSTANCE_FIRST_HOP_ANSWER_TTL_MS`]; expired answers are
     /// dropped here, so the map holds only destinations sent to within the
-    /// last minute.
+    /// last minute. The answer is stored bounded by
+    /// [`crate::constants::clamp_first_hop_timeout_ms`].
     pub fn record_shared_instance_first_hop_timeout(
         &mut self,
         dest_hash: [u8; TRUNCATED_HASHBYTES],
@@ -11152,7 +11153,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.shared_instance_first_hop_answers.insert(
             dest_hash,
             (
-                first_hop_timeout_ms,
+                // The answer is untrusted: the one rule bounds it, as for a link.
+                crate::constants::clamp_first_hop_timeout_ms(first_hop_timeout_ms),
                 now.saturating_add(SHARED_INSTANCE_FIRST_HOP_ANSWER_TTL_MS),
             ),
         );
@@ -11195,7 +11197,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // Python Packet.py:433-434: get_first_hop_timeout(dest), asked of
         // the shared instance, + TIMEOUT_PER_HOP * hops_to(dest).
         if let Some(first_hop_ms) = self.shared_instance_first_hop_answer(dest_hash) {
-            return first_hop_ms + ESTABLISHMENT_TIMEOUT_PER_HOP_MS * (hops as u64);
+            return first_hop_ms
+                .saturating_add(ESTABLISHMENT_TIMEOUT_PER_HOP_MS.saturating_mul(hops as u64));
         }
 
         // first_hop_timeout: MTU * 8 * 1000 / bitrate + per_hop_timeout

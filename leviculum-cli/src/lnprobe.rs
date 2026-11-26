@@ -292,10 +292,12 @@ async fn first_hop_timeout(
     }
 }
 
-/// The daemon's `first_hop_timeout` answer in seconds, the flat
-/// `DEFAULT_PER_HOP_TIMEOUT` for an answer that is not a number.
+/// The daemon's `first_hop_timeout` answer in seconds, decoded and bounded
+/// by the one rule for it ([`leviculum_std::first_hop_timeout_ms_from_answer`]),
+/// the flat `DEFAULT_PER_HOP_TIMEOUT` for an answer that is not a duration.
 fn first_hop_secs_from_answer(value: &serde_json::Value) -> f64 {
-    value.as_f64().unwrap_or(DEFAULT_PER_HOP_TIMEOUT as f64)
+    leviculum_std::first_hop_timeout_ms_from_answer(value)
+        .map_or(DEFAULT_PER_HOP_TIMEOUT as f64, |ms| ms as f64 / 1000.0)
 }
 
 /// How long a path or proof wait lasts: the `-t` timeout, else the default
