@@ -3215,17 +3215,92 @@ mod check_storage_usable_tests {
     #[cfg(target_os = "linux")]
     const ALLOW_NO_USERNS: &str = "LEV_ALLOW_NO_USERNS";
 
+    /// The names of the steps a `pre_exec` set-up records in a `SetupStep`,
+    /// by index; 0 means it recorded none.
+    #[cfg(target_os = "linux")]
+    const SETUP_STEPS: [&str; 6] = [
+        "the set-up",
+        "unshare",
+        "uid_map",
+        "making / private",
+        "bind",
+        "remount",
+    ];
+
+    /// One byte of memory shared across the fork, into which a `pre_exec`
+    /// set-up writes the index of the step it is about to take. An error from
+    /// `pre_exec` reaches the parent as a bare errno, so without it the parent
+    /// cannot say which step failed (2104: an EPERM from the remount read as
+    /// "no user namespaces").
+    #[cfg(target_os = "linux")]
+    struct SetupStep(std::ptr::NonNull<u8>);
+
+    // SAFETY: the byte is only ever read and written with volatile single-byte
+    // accesses, and the mapping lives until the last `Arc` drops.
+    #[cfg(target_os = "linux")]
+    unsafe impl Send for SetupStep {}
+    #[cfg(target_os = "linux")]
+    unsafe impl Sync for SetupStep {}
+
+    #[cfg(target_os = "linux")]
+    impl SetupStep {
+        fn new() -> std::io::Result<std::sync::Arc<Self>> {
+            // SAFETY: an anonymous shared mapping of one page, checked below.
+            let page = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    1,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if page == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            let byte = std::ptr::NonNull::new(page.cast::<u8>())
+                .ok_or_else(|| std::io::Error::other("mmap returned null"))?;
+            Ok(std::sync::Arc::new(Self(byte)))
+        }
+
+        /// Record step `index` of `SETUP_STEPS`; async-signal-safe.
+        fn set(&self, index: u8) {
+            // SAFETY: the byte is mapped for the life of `self`.
+            unsafe { std::ptr::write_volatile(self.0.as_ptr(), index) }
+        }
+
+        fn name(&self) -> &'static str {
+            // SAFETY: the byte is mapped for the life of `self`.
+            let index = unsafe { std::ptr::read_volatile(self.0.as_ptr()) };
+            SETUP_STEPS
+                .get(usize::from(index))
+                .copied()
+                .unwrap_or(SETUP_STEPS[0])
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for SetupStep {
+        fn drop(&mut self) {
+            // SAFETY: the mapping `new` made, unmapped once.
+            unsafe { libc::munmap(self.0.as_ptr().cast(), 1) };
+        }
+    }
+
     /// Run the test `name` again in a child process of this test binary,
     /// with `CHILD_DIR` set to `dir` and `pre_exec` run in the child just
     /// before the exec. When the kernel refuses what `pre_exec` asks for
-    /// with EPERM the test cannot set up its condition: that panics, unless
-    /// `ALLOW_NO_USERNS` is set to 1, which skips it with `Ok(false)` and
-    /// says so. A child counts as passed only when its output shows exactly
-    /// one test that ran and passed; anything else panics with its stdout.
+    /// with EPERM the test cannot set up its condition: that panics, naming
+    /// the step `step` recorded, unless `ALLOW_NO_USERNS` is set to 1, which
+    /// skips it with `Ok(false)` and says so. A child counts as passed only
+    /// when its output shows exactly one test that ran and passed; anything
+    /// else panics with its stdout.
     #[cfg(target_os = "linux")]
     fn run_child(
         name: &str,
         dir: &std::path::Path,
+        step: Option<&SetupStep>,
         pre_exec: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
     ) -> std::io::Result<bool> {
         use std::os::unix::process::CommandExt as _;
@@ -3239,20 +3314,21 @@ mod check_storage_usable_tests {
         let output = match command.output() {
             Ok(output) => output,
             Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                let failed = step.map_or(SETUP_STEPS[0], SetupStep::name);
                 if std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1") {
                     // Straight to the stream, past libtest's capture, so the
                     // skip shows in a gate log even when the test passes.
                     use std::io::Write as _;
                     let _ = writeln!(
                         std::io::stderr(),
-                        "SKIPPED {name}: cannot set up the child's condition here ({e}); \
+                        "SKIPPED {name}: the child's set-up failed at {failed} ({e}); \
                          {ALLOW_NO_USERNS}=1 allows the skip"
                     );
                     return Ok(false);
                 }
                 panic!(
-                    "{name}: cannot set up the child's condition here ({e}); \
-                     set {ALLOW_NO_USERNS}=1 to skip it on a host without user namespaces"
+                    "{name}: the child's set-up failed at {failed} ({e}); \
+                     set {ALLOW_NO_USERNS}=1 to skip it on a host that refuses this step"
                 );
             }
             Err(e) => return Err(e),
@@ -3290,6 +3366,7 @@ mod check_storage_usable_tests {
         let _ = run_child(
             "storage::check_storage_usable_tests::no_test_has_this_name_2076",
             dir.path(),
+            None,
             || Ok(()),
         );
     }
@@ -3355,10 +3432,12 @@ mod check_storage_usable_tests {
         std::fs::write(&identity, key).unwrap();
         std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o644)).unwrap();
 
+        let (step, pre_exec) = bind_read_only(dir.path());
         let ran = run_child(
             "storage::check_storage_usable_tests::a_wide_key_that_cannot_be_narrowed_is_a_fault",
             dir.path(),
-            bind_read_only(dir.path()),
+            Some(&step),
+            pre_exec,
         )
         .unwrap();
         if ran {
@@ -3367,26 +3446,65 @@ mod check_storage_usable_tests {
         }
     }
 
+    /// `ST_RELATIME` from the kernel's statfs.h; the libc crate has it for
+    /// glibc but not for musl, the workspace's default target.
+    #[cfg(target_os = "linux")]
+    const ST_RELATIME: libc::c_ulong = 0x1000;
+
+    /// The `MS_*` flags that carry the per-mount flags `statvfs` reports in
+    /// `f_flag`. A remount in a user namespace must keep every flag the
+    /// source mount has locked, or the kernel refuses it with EPERM (2104:
+    /// `/tmp` is a `nosuid,nodev` tmpfs on the coder host).
+    #[cfg(target_os = "linux")]
+    fn locked_mount_flags(f_flag: libc::c_ulong) -> libc::c_ulong {
+        [
+            (libc::ST_NOSUID, libc::MS_NOSUID),
+            (libc::ST_NODEV, libc::MS_NODEV),
+            (libc::ST_NOEXEC, libc::MS_NOEXEC),
+            (libc::ST_NOATIME, libc::MS_NOATIME),
+            (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+            (ST_RELATIME, libc::MS_RELATIME),
+        ]
+        .into_iter()
+        .filter(|(st, _)| f_flag & st != 0)
+        .fold(0, |ms, (_, flag)| ms | flag)
+    }
+
     /// A `pre_exec` closure that puts the child in its own user and mount
     /// namespace, mapped to the caller's uid and gid, with `dir` bound
-    /// read-only onto itself.
+    /// read-only onto itself and the mount flags of `dir` kept, and the
+    /// `SetupStep` it records each step in.
     #[cfg(target_os = "linux")]
     fn bind_read_only(
         dir: &std::path::Path,
-    ) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
+    ) -> (
+        std::sync::Arc<SetupStep>,
+        impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
         // SAFETY: `geteuid` and `getegid` take no arguments and cannot fail.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let uid_map = format!("0 {uid} 1");
         let gid_map = format!("0 {gid} 1");
         let target = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
-        move || {
+        // Taken before the fork: `statvfs` is not async-signal-safe.
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `target` is NUL-terminated and `stat` a valid out-pointer.
+        cvt(unsafe { libc::statvfs(target.as_ptr(), stat.as_mut_ptr()) }).unwrap();
+        // SAFETY: `statvfs` returned 0, so it filled the struct.
+        let kept = locked_mount_flags(unsafe { stat.assume_init() }.f_flag);
+        let step = SetupStep::new().unwrap();
+        let marker = std::sync::Arc::clone(&step);
+        let pre_exec = move || {
             // SAFETY: only async-signal-safe calls on prepared data.
             unsafe {
+                marker.set(1);
                 cvt(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+                marker.set(2);
                 write_proc_file(c"/proc/self/setgroups", b"deny")?;
                 write_proc_file(c"/proc/self/uid_map", uid_map.as_bytes())?;
                 write_proc_file(c"/proc/self/gid_map", gid_map.as_bytes())?;
                 let none = std::ptr::null();
+                marker.set(3);
                 cvt(libc::mount(
                     none,
                     c"/".as_ptr(),
@@ -3394,6 +3512,7 @@ mod check_storage_usable_tests {
                     libc::MS_REC | libc::MS_PRIVATE,
                     std::ptr::null(),
                 ))?;
+                marker.set(4);
                 cvt(libc::mount(
                     target.as_ptr(),
                     target.as_ptr(),
@@ -3401,16 +3520,18 @@ mod check_storage_usable_tests {
                     libc::MS_BIND,
                     std::ptr::null(),
                 ))?;
+                marker.set(5);
                 cvt(libc::mount(
                     none,
                     target.as_ptr(),
                     none,
-                    libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+                    libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | kept,
                     std::ptr::null(),
                 ))?;
             }
             Ok(())
-        }
+        };
+        (step, pre_exec)
     }
 
     /// 2073: the twin of the test above. An owner-only key on the same
@@ -3446,10 +3567,12 @@ mod check_storage_usable_tests {
         std::fs::write(&identity, key).unwrap();
         std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600)).unwrap();
 
+        let (step, pre_exec) = bind_read_only(dir.path());
         let ran = run_child(
             "storage::check_storage_usable_tests::a_narrow_key_on_a_read_only_directory_is_usable",
             dir.path(),
-            bind_read_only(dir.path()),
+            Some(&step),
+            pre_exec,
         )
         .unwrap();
         if ran {
@@ -3482,6 +3605,7 @@ mod check_storage_usable_tests {
         let ran = run_child(
             "storage::check_storage_usable_tests::a_relative_path_under_a_deleted_working_directory_is_a_fault",
             &gone,
+            None,
             move || {
                 // SAFETY: `path` is NUL-terminated and prepared before fork.
                 unsafe {
