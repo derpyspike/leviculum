@@ -2,9 +2,11 @@
 
 Status: concept, decided by Lew on 2026-11-01 and 2026-11-02 (study 1296,
 order 1338, Refs #232). Nothing of the N-home model is built yet. The
-experiments' cells for E1, E2, E3 and E5 are parked in periculum's
-`parked/` since 2026-11-22 (periculum 5556936, "Park the N-home cells
-until home-to-home sync exists"), so no corpus runs them; E5's stock
+experiments' cells for E1, E2, E3 and E5 are in periculum's
+`regression/`, red by design, each with its row in
+`regression/KNOWN-REDS.toml` naming #232; parking them was taken back on
+2026-11-26 (periculum e347fab, reverting 5556936) until it is ordered
+again. E5's stock
 control `loquax_homes_lost_stock` runs in `regression/` and E4's two
 cells in `hardware/`. The
 study with every claim checked line by line is
@@ -99,10 +101,15 @@ What exists today for one home and carries over:
 
 The study's experiments ran on today's code first, as the negative
 baseline, in periculum's `regression/` (orders 1304 and 1512) and, for E4,
-its `hardware/` corpus. Since 2026-11-22 the cells that can only be red
-until home-to-home sync exists wait in periculum's `parked/`, each with
-its row in `parked/PARKED.tsv` naming #232; E5's control stays in
-`regression/` and is green:
+its `hardware/` corpus. The cells that can only be red until
+home-to-home sync exists are in periculum's `regression/`
+(`loquax_homes_partition.toml`, `loquax_homes_flap.toml`,
+`loquax_homes_flap_own_ratchets.toml`, `loquax_homes_ring.toml`,
+`loquax_homes_lost.toml`), each with its row in
+`regression/KNOWN-REDS.toml` naming #232; parking them was taken back on
+2026-11-26 (periculum e347fab, reverting 5556936) until it is ordered
+again. E5's control `loquax_homes_lost_stock` is in `regression/` too
+and is green:
 
 | Cell | Experiment | Red today at |
 |---|---|---|
