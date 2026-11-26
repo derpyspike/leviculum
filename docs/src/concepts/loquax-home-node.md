@@ -843,9 +843,10 @@ and the answer as a sent bubble.
 4. Multi-client state: `/mark`, read and sent state on every client.
    Built, without a retry for a mark the home node did not take.
 5. Pairing UX: the address in the code, the QR code in the terminal,
-   `revoke-token`, the combined code on the phone's join screen. Built;
-   the QR code in the GUI and the hand-over from a one-device setup are
-   open.
+   `revoke-token`, the combined code on the phone's join screen. Built,
+   and since then the QR code in the GUI (`loquax/src/gui.rs#QrCanvas`)
+   and the move to another device (`loquax/src/home/handover.rs`, 1281)
+   too.
 
 The rest of the plan (the M9 as a client, board sleep, Android) is in the
 draft's section 5.
