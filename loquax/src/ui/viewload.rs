@@ -21,7 +21,8 @@
 //!   [`GAP_SHARE`] asks for the cells under the uncovered part at once,
 //!   during the pan too: one decision every [`DECIDE_MS`] while it moves,
 //!   counted from the last decision, so motion never restarts the wait;
-//!   every frame at rest decides.
+//!   every frame at rest decides, and so does the first frame at a new
+//!   zoom, moving or not (order 2096).
 //! - The cells next to the screen, those in the pan's direction first, and
 //!   while the view moves only those, come after the cells on screen.
 //! - A region cut under an old layer profile holds nothing (1707); a
@@ -488,8 +489,9 @@ impl ViewLoads {
     }
 
     /// The decision for the frame of `view` at `now_ms`, or none: the
-    /// view moves and the last decision is younger than [`DECIDE_MS`], or
-    /// the view and the regions are those of the last decision.
+    /// view moves at the last decision's zoom and the last decision is
+    /// younger than [`DECIDE_MS`], or the view and the regions are those
+    /// of the last decision.
     pub fn decide(
         &mut self,
         view: &Viewport,
@@ -506,7 +508,13 @@ impl ViewLoads {
         if self.decided == Some(key) && self.regions == count {
             return None;
         }
+        // A new zoom is a new screen: its boxes are none of the last
+        // decision's, so it decides at once, motion or not (order 2096).
+        // The wait is for a pan's stream of small moves, and a wheel
+        // crosses a zoom once per notch.
+        let new_zoom = self.decided.is_some_and(|d| d.1 != key.1);
         if moving
+            && !new_zoom
             && self
                 .decided_ms
                 .is_some_and(|at| now_ms.saturating_sub(at) < DECIDE_MS)
@@ -924,7 +932,6 @@ mod tests {
     /// the old plan's boxes for elsewhere while the screen lacked
     /// (`screen_first` in the load walk's `wheel-rested`).
     #[test]
-    #[ignore = "red on demand until the scheduler decides at a new zoom (order 2096)"]
     fn a_wheel_into_a_new_zoom_decides_at_once() {
         let cell = Cell::of(project(LatLon::from_degrees(43.7756, 11.2600)), 10);
         let (at, held) = (cell.centre(), region(cell.bounds(), (10, 13)));

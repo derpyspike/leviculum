@@ -243,11 +243,3 @@
 # by sigusr1_census and census::tests, which run in the suite. Run it with
 # `just pn-growth-soak`.
 1    -p lnpnd --test pn_growth_soak
-
-# 0 -> 1 (2026-11-26, order 2096): a_wheel_into_a_new_zoom_decides_at_once
-# in ui/viewload.rs is the red-on-demand proof that the view's scheduler
-# waited out DECIDE_MS at a new zoom while the wheel moved. It leaves
-# #[ignore] with the fix in the next commit, and this line goes with it.
-# Its walk-level twin in the gui bin is outside this census (default
-# features only).
-1    -p loquax --lib

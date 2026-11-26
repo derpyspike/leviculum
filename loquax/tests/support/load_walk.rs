@@ -4336,7 +4336,6 @@ fn the_load_walk_holds_its_rules() {
 /// elsewhere while the new zoom's screen lacked. On the virtual clock
 /// that order of events is the same on every run.
 #[test]
-#[ignore = "red on demand until the scheduler decides at a new zoom (order 2096)"]
 fn a_wheel_into_a_new_zoom_starts_nothing_off_screen_while_the_screen_lacks() {
     let walk = wheel_in_rested_virtual(40);
     let verdicts = rules(&walk);
