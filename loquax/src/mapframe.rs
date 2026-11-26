@@ -733,7 +733,7 @@ impl Frames {
             );
             at = self.passed(Pass::Radar, at);
         }
-        let names_off = self.names_off || ask.radar.is_some();
+        let names_off = self.names_off_for(ask);
         // The time zone view (1684): its borders over the composed ground,
         // under the names, which are then the zones' clocks.
         self.painter.set_time_zones(ask.time_zones);
@@ -1045,7 +1045,7 @@ impl Frames {
         // old size where a quick host drew the new zoom's. The set and
         // sizes of the names must not depend on the host; how far each
         // has faded in may.
-        let stale = !self.names_off
+        let stale = !self.names_off_for(ask)
             && self
                 .set_view
                 .is_some_and(|v| v.zoom_milli() != ask.view.zoom_milli());
@@ -1493,6 +1493,14 @@ impl Frames {
     /// Place and draw no names, or again: a measuring tool's ground.
     pub fn set_names_off(&mut self, off: bool) {
         self.names_off = off;
+    }
+
+    /// `ask` places and draws no names: a measuring tool's ground, or
+    /// the radar, which shows no names. The drawing and the rest plan
+    /// both ask this, so names set at another zoom owe the names pass
+    /// nothing where no name is drawn (audit of 2117).
+    fn names_off_for(&self, ask: &Ask<'_>) -> bool {
+        self.names_off || ask.radar.is_some()
     }
 
     /// What the last frame that placed its names while it moved spent.
@@ -3430,12 +3438,33 @@ mod tests {
             }
             frames.frame(&at(now + 16, pinched(15_400), false));
             let first = drawn(&frames);
+            // What the first frame at rest placed: the zoom it placed at
+            // and the names, for the positive control below.
+            let set_at = frames.set_view.map(|v| v.zoom_milli());
+            let placed: Vec<String> = frames.names.iter().map(|s| s.text.clone()).collect();
             frames.frame(&at(now + 32, pinched(15_400), false));
             let second = drawn(&frames);
-            (first, second)
+            (first, second, set_at, placed)
         };
-        let (full_first, full_second) = at_rest(0);
-        let (low_first, low_second) = at_rest(2);
+        let (full_first, full_second, _, _) = at_rest(0);
+        let (low_first, low_second, low_set_at, low_placed) = at_rest(2);
+        // Positive control (audit of 2117): equal lists prove nothing if
+        // both are empty or both the old zoom's. The first frame at rest
+        // at rung 2 holds names, placed at the frame's zoom, among them
+        // one only the new zoom shows.
+        assert!(
+            !low_placed.is_empty(),
+            "the first frame at rest at rung 2 holds no name"
+        );
+        assert_eq!(
+            low_set_at,
+            Some(15_400),
+            "the first frame at rest at rung 2 holds names placed at another zoom"
+        );
+        assert!(
+            low_placed.iter().any(|t| t == "Via Fiesolana"),
+            "the first frame at rest at rung 2 lacks the new zoom's \"Via Fiesolana\": {low_placed:?}"
+        );
         assert_eq!(
             low_first, full_first,
             "first frame at rest after a pinch released from motion: rung 2 (left), rung 0 (right)"
@@ -3443,6 +3472,74 @@ mod tests {
         assert_eq!(
             low_second, full_second,
             "second frame at rest after a pinch released from motion: rung 2 (left), rung 0 (right)"
+        );
+    }
+
+    /// Audit of 2117: with the radar shown no name is placed nor drawn,
+    /// so names set at another zoom before the radar came up are no
+    /// reason to run the rest plan through the names pass. The first
+    /// frame at rest after a pinch under the radar keeps to the budget:
+    /// with the ground, the buildings and the names a full budget each,
+    /// it runs the ground and not the buildings or the names.
+    #[test]
+    fn audit_2117_the_radar_owes_no_names_at_rest() {
+        use leviculum_map::ladder::{Ladder, BUDGET_US};
+        let (w, h) = (1224u32, 2197u32);
+        let start = ExactView::new(
+            project(LatLon::from_degrees(43.7731, 11.2560)),
+            15 * MILLI,
+            w,
+            h,
+        );
+        let pinched = |z: u32| {
+            let mut v = start;
+            v.zoom_about(z, f64::from(w) / 2.0, f64::from(h) / 2.0);
+            v
+        };
+        let radar = crate::ui::radar::Radar {
+            centre: project(LatLon::from_degrees(43.7731, 11.2560)),
+            on: None,
+            step_m: 100,
+            rings: vec![100, 200, 300],
+            lang: crate::ui::strings::Lang::En,
+        };
+        let at = |now: u64, view: ExactView, moving: bool, radar| Ask {
+            now_ms: Some(now),
+            scaled_while_moving: true,
+            radar,
+            ..ask(view, moving, 1.0, MapTheme::Light)
+        };
+        let mut frames = florence();
+        let mut now = 0u64;
+        // Names set at zoom 15 while no radar shows.
+        for _ in 0..40 {
+            frames.frame(&at(now, start, false, None));
+            now += 1_000;
+        }
+        assert_eq!(
+            frames.set_view.map(|v| v.zoom_milli()),
+            Some(15 * MILLI),
+            "the names were set at the start's zoom"
+        );
+        // The radar comes up and the view is pinched to another zoom.
+        for z in [15_100, 15_200, 15_300, 15_400] {
+            frames.frame(&at(now, pinched(z), true, Some(&radar)));
+            now += 16;
+        }
+        frames.ladder = Ladder::default();
+        for pass in Pass::ALL {
+            let cost = match pass {
+                Pass::Ground | Pass::Buildings | Pass::Labels => BUDGET_US,
+                _ => 0,
+            };
+            frames.ladder.observe(pass, cost);
+        }
+        let first = frames.frame(&at(now + 16, pinched(15_400), false, Some(&radar)));
+        assert!(first.layers.has(Pass::Ground), "the ground runs");
+        assert!(
+            !first.layers.has(Pass::Buildings) && !first.layers.has(Pass::Labels),
+            "the first frame at rest under the radar ran over the budget: {:?}",
+            first.layers
         );
     }
 }
