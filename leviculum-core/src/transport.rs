@@ -30346,6 +30346,49 @@ mod tests {
             );
         }
 
+        /// Audit 2086: the receipt path stores the same attacker-sized
+        /// `first_hop_timeout` answer as the link. An absurd answer must give a
+        /// receipt a finite timeout within the link's ceiling, neither a panic,
+        /// nor a wrap below the sane figure, nor a timeout of millennia.
+        #[test]
+        fn audit2086_an_absurd_first_hop_answer_gives_a_receipt_a_finite_timeout() {
+            use crate::constants::{
+                ESTABLISHMENT_TIMEOUT_PER_HOP_MS, MAX_FIRST_HOP_EXTRA_MS, TRUNCATED_HASHBYTES,
+            };
+            #[allow(unused_imports)]
+            use crate::traits::Storage as _;
+            let mut transport = crate::test_utils::test_transport();
+            let dest_hash = [0xE7; TRUNCATED_HASHBYTES];
+            transport.storage.set_path(
+                dest_hash,
+                crate::storage_types::PathEntry {
+                    hops: 2,
+                    next_hop: Some([0x44; TRUNCATED_HASHBYTES]),
+                    interface_index: 0,
+                    expires_ms: u64::MAX,
+                    random_blobs: alloc::vec::Vec::new(),
+                    via_peer: None,
+                },
+            );
+            // Control: a sane answer is priced as before.
+            transport.record_shared_instance_first_hop_timeout(dest_hash, 8_276);
+            assert_eq!(transport.compute_receipt_timeout(&dest_hash), 20_276);
+
+            let ceiling = MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS * 3;
+            for absurd in [u64::MAX, 1_000_000_000_000_000_000u64] {
+                transport.record_shared_instance_first_hop_timeout(dest_hash, absurd);
+                let t = transport.compute_receipt_timeout(&dest_hash);
+                assert!(
+                    t >= 20_276,
+                    "answer {absurd}: receipt timeout {t} wrapped below the sane figure"
+                );
+                assert!(
+                    t <= ceiling,
+                    "answer {absurd}: receipt timeout {t} exceeds the first-hop ceiling {ceiling}"
+                );
+            }
+        }
+
         #[test]
         fn test_receipt_timeout_multihop_unknown_bitrate() {
             let mut transport = test_transport();

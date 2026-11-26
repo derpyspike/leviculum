@@ -4927,6 +4927,37 @@ mod tests {
         );
     }
 
+    /// Audit 2086: an answer that lands exactly on the ceiling is stored
+    /// unchanged and must not log a clamp; one past it logs once.
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn audit2086_an_answer_on_the_ceiling_logs_nothing() {
+        let dest_hash = DestinationHash::new([0x43; TRUNCATED_HASHBYTES]);
+        let ((), logs) = crate::test_log_capture::with_captured_logs(|| {
+            let mut link = Link::new_outgoing(dest_hash, &mut OsRng);
+            link.set_first_hop_timeout_ms(
+                MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS,
+            );
+        });
+        assert!(
+            !logs.contains("first-hop timeout answer clamped"),
+            "an unclamped answer logged a clamp: {logs:?}"
+        );
+        let ((), logs) = crate::test_log_capture::with_captured_logs(|| {
+            let mut link = Link::new_outgoing(dest_hash, &mut OsRng);
+            link.set_first_hop_timeout_ms(
+                MAX_FIRST_HOP_EXTRA_MS + ESTABLISHMENT_TIMEOUT_PER_HOP_MS + 1,
+            );
+        });
+        assert_eq!(
+            logs.lines()
+                .filter(|l| l.contains("first-hop timeout answer clamped"))
+                .count(),
+            1,
+            "control: one past the ceiling logs once: {logs:?}"
+        );
+    }
+
     // ==================== RAW DATA PACKET TESTS ====================
 
     #[test]
