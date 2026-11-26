@@ -16,9 +16,11 @@ failed rule is judged against the known-failures ratchet
 failure and on a listed one that now passes; 2 when the list is
 refused.
 
-`--store` is only read: the way plays on a private copy. `--out` is
-emptied, so it must be empty or an earlier walk's output (it carries
-`.ux-walk-out`), and may not hold the store or the way.
+`--store` is only read: the way plays on a private copy, and it belongs
+to `--play` alone (refused with 2 elsewhere). `--out` is emptied, so it
+must be empty or an earlier walk's output (it carries `.ux-walk-out`),
+and may not hold the store or the way; the matrix's `--out` may not
+overlap `LOQUAX_UX_STORES` either.
 
 `--selftest` runs the format's own controls in release and fails unless
 exactly the tests of `loquax/tests/support/ux_way.rs` ran. A run that
@@ -28,7 +30,10 @@ verdict rows, is a failure.
 With no mode it walks the MATRIX (order 1991): every way of the book on
 each store its `stores` line declares, a store under `LOQUAX_UX_STORES`
 at both window sizes. A declared store that is absent FAILS with its
-name, and the summary counts the stores run. `--grow SEED --minutes N
+name, and the summary counts the stores run. A played cell with fewer or
+more verdict rows than `cells.tsv` counts, or none, fails, and so does a
+filter name that selects nothing; a run with no filter is complete for
+the ratchet (order 2094). `--grow SEED --minutes N
 --out DIR` leaves the store a seeded wander grows.
 
 Usage:
@@ -86,6 +91,35 @@ def refuse_out(out, store, way):
     return None
 
 
+def refuse_matrix_out(out, stores):
+    """Why the matrix may not empty `out` given the stores root, or None."""
+    if stores and (inside(stores, out) or inside(out, stores)):
+        return f"--out {out} and LOQUAX_UX_STORES {stores} overlap"
+    return None
+
+
+def cell_faults(cells, out, only_way, only_store):
+    """What makes the cells prove less than they claim: a played cell with
+    no verdict rows or fewer than `cells.tsv` counts, and a filter name
+    that selected nothing. One line each."""
+    faults = []
+    for c in cells:
+        if c["status"] != "played":
+            continue
+        name = f"{c['way']}--{c['store'].replace(':', '-')}--{c['window']}"
+        found = len(read_rows(os.path.join(out, name))) if os.path.isdir(
+            os.path.join(out, name)) else 0
+        if found == 0 or str(found) != c["verdicts"]:
+            faults.append(f"the cell {name} played but wrote {found} verdict rows, "
+                          f"cells.tsv counts {c['verdicts']}")
+    for flag, given, column in (("--only-way", only_way, "way"),
+                                ("--only-store", only_store, "store")):
+        for name in (given.split(",") if given else []):
+            if not any(c[column] == name for c in cells):
+                faults.append(f"{flag} {name} selected nothing")
+    return faults
+
+
 def cargo(filter_, env):
     cmd = ["cargo", "test", "--release", "-p", "loquax", "--features", "gui",
            "--bins", "--target", host(), filter_, "--", "--nocapture"]
@@ -130,7 +164,8 @@ def grow(args, env):
 
 def matrix(args, env):
     out = args.out
-    why = refuse_out(out, None, os.path.join(ROOT, "loquax", "tests", "ways"))
+    why = (refuse_matrix_out(out, os.environ.get("LOQUAX_UX_STORES"))
+           or refuse_out(out, None, os.path.join(ROOT, "loquax", "tests", "ways")))
     if why:
         print(f"FAIL {why}; nothing was touched")
         return 2
@@ -161,7 +196,8 @@ def matrix(args, env):
             rows.extend(read_rows(os.path.join(out, name)))
     refused = False
     try:
-        ok, lines = walk_ratchet.apply("ux-walk", "ux-walk", rows, complete=False)
+        complete = not (args.only_way or args.only_store)
+        ok, lines = walk_ratchet.apply("ux-walk", "ux-walk", rows, complete=complete)
     except walk_ratchet.ListError as err:
         ok, lines, refused = False, [f"ux-walk: the known-failures list is refused:\n{err}"], True
     with open(os.path.join(out, "summary.tsv"), "w") as f:
@@ -183,11 +219,14 @@ def matrix(args, env):
     missing = [c for c in cells if c["status"] != "played"]
     for c in missing:
         print(f"FAIL the way {c['way']}: store {c['store']} is {c['status']}")
+    faults = cell_faults(cells, out, args.only_way, args.only_store)
+    for fault in faults:
+        print(f"FAIL {fault}")
     stores = sorted({c["store"] for c in cells if c["status"] == "played"})
     failed = sum(r["verdict"] != "pass" for r in rows)
     print(f"stores run: {len(stores)} ({' '.join(stores)}); cells played: "
           f"{len(cells) - len(missing)}, missing or unplayable: {len(missing)}")
-    good = ok and not missing and done.returncode == 0 and bool(cells)
+    good = ok and not missing and not faults and done.returncode == 0 and bool(cells)
     print(f"{'PASS' if good else 'FAIL'} {len(rows)} verdicts, {failed} failed; {out}")
     if refused:
         return 2
@@ -212,6 +251,8 @@ def main():
         ap.error("--grow SEED and --minutes N go together")
     if args.grow is not None and (args.grow < 0 or args.minutes < 1 or not args.out):
         ap.error("--grow needs a seed >= 0, --minutes >= 1 and --out DIR")
+    if args.store and not args.play:
+        ap.error("--store DIR belongs to --play WAY")
     if modes and (args.only_way or args.only_store):
         ap.error("--only-way and --only-store belong to the matrix")
     env = dict(os.environ)

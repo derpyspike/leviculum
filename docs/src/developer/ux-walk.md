@@ -126,7 +126,9 @@ the `input_on_time` rule. Playing writes, under `--out` (default
 (a map directory as real use leaves it) instead of cutting the header's
 named recipe; the given directory is only read. `--out` is emptied, so
 it must be empty or an earlier walk's output (marked `.ux-walk-out`),
-and it may not equal or contain the store or the way.
+and it may not equal or contain the store or the way. `--store` belongs
+to `--play` alone: given with no mode, with `--grow` or with
+`--selftest` it is refused with exit 2 rather than ignored (order 2094).
 
 The command fails when no test ran, when the play stopped before its
 completion marker, and when it wrote no verdict rows.
@@ -163,6 +165,12 @@ the same walk, while a recording that lost an input must not.
 
 The command requires exactly the number of tests `ux_way.rs` declares.
 
+`just ux-walk-cli-selftest` checks the command line and the matrix's
+judgement without cargo (`scripts/ux_walk_cli_selftest.py`, order 2094):
+a fake run writes chosen cells and rows, and `--store` outside `--play`,
+a cell with missing rows, a filter that selects nothing, an `--out`
+over the stores and the ratchet's completeness are each decided.
+
 ## Recording a session
 
 Every `Walk` tapes its inputs. To dump a load-walk session as a way:
@@ -183,7 +191,14 @@ the book on each store its `stores` line declares and writes one
 directory a cell, `cells.tsv` and `summary.tsv`. A store under
 `LOQUAX_UX_STORES` runs at 2560x1377 and 3840x2097, both at scale 1;
 any other store runs at the way's own window. Pointer coordinates are
-not rescaled. `--only-way A,B` and `--only-store S,T` narrow the run.
+not rescaled. `--only-way A,B` and `--only-store S,T` narrow the run;
+a name in either that selects no cell fails the run and is named. A run
+with neither filter is a complete run for the known-failures ratchet, so
+a listed failure it no longer walks fails it. The matrix fails a played
+cell that wrote no verdict rows or another number than `cells.tsv`
+counts, and it refuses (exit 2, nothing removed) an `--out` that equals,
+holds or lies inside `LOQUAX_UX_STORES`. A lived store that holds no
+`.lmr` region is refused with its `lived:<name>` (order 2094).
 
 A way never writes into a fixture: the player copies the store into its
 scratch directory, read-only files included. A declared store that is
