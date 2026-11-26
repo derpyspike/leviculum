@@ -902,7 +902,8 @@ pub fn stores_root() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("LOQUAX_UX_STORES").map(PathBuf::from))
 }
 
-/// The directory of the lived store `name`, or an error that names it.
+/// The directory of the lived store `name`, or an error that names it:
+/// absent, or holding no `.lmr` region (order 2094).
 pub fn lived_dir(name: &str) -> Result<PathBuf, String> {
     let Some(root) = stores_root() else {
         return Err(format!(
@@ -913,6 +914,16 @@ pub fn lived_dir(name: &str) -> Result<PathBuf, String> {
     if !dir.is_dir() {
         return Err(format!(
             "the store lived:{name} is missing: no directory {}",
+            dir.display()
+        ));
+    }
+    let has_region = std::fs::read_dir(&dir)
+        .map_err(|e| format!("the store lived:{name} cannot be read: {e}"))?
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with(".lmr"));
+    if !has_region {
+        return Err(format!(
+            "the store lived:{name} holds no .lmr region: {}",
             dir.display()
         ));
     }
@@ -2289,6 +2300,24 @@ fn a_missing_store_is_named() {
     let e = play(&way, None, None).err().expect("an absent store");
     STORES_ROOT.with(|r| *r.borrow_mut() = None);
     assert!(e.contains("lived:gone-away"), "not named: {e}");
+}
+
+/// A lived store without a single `.lmr` region is no store: the play
+/// refuses it with its name instead of walking a fresh map (order 2094).
+#[test]
+fn a_lived_store_without_a_region_is_refused() {
+    let root = tempfile::tempdir().expect("root");
+    let bare = root.path().join("bare");
+    std::fs::create_dir(&bare).expect("bare");
+    std::fs::write(bare.join("notes.txt"), "no region here").expect("a stray file");
+    STORES_ROOT.with(|r| *r.borrow_mut() = Some(root.path().to_path_buf()));
+    let text = TINY_WAY.replacen("store fresh", "store lived:bare", 1);
+    let way = parse_way("t", &text).expect("parses");
+    let played = play(&way, None, None);
+    STORES_ROOT.with(|r| *r.borrow_mut() = None);
+    let e = played.err().expect("a store without a region");
+    assert!(e.contains("lived:bare"), "not named: {e}");
+    assert!(e.contains(".lmr"), "the reason is not given: {e}");
 }
 
 /// A way on a named store plays a copy: a read-only fixture keeps every
