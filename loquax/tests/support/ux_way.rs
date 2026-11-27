@@ -833,7 +833,7 @@ pub fn equivalent(
 }
 
 /// The rules judged on wall-clock step and draw times.
-const MEASURED_RULES: [&str; 2] = ["input_never_waits", "settle_draw_in_bound"];
+const MEASURED_RULES: [&str; 2] = super::load_walk::WALL_CLOCK_RULES;
 
 /// The presented frames of two walks, one by one: how many, the view
 /// each shows, and what each drew (tiles, memo rides, whole curved draws).

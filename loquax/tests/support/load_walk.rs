@@ -4174,6 +4174,7 @@ pub fn run_and_report(set: &str) -> Vec<String> {
     let out = std::env::var_os("LOQUAX_LOAD_WALK").map(std::path::PathBuf::from);
     let mut rows = String::new();
     let mut failed = Vec::new();
+    let mut counted = Vec::new();
     for (walk, verdicts) in run_set(set) {
         for v in &verdicts {
             eprintln!(
@@ -4185,12 +4186,22 @@ pub fn run_and_report(set: &str) -> Vec<String> {
                 v.limit,
                 v.note
             );
-            if !v.pass {
-                failed.push(format!(
-                    "{} {}: {} (limit {}) {}",
-                    v.session, v.rule, v.value, v.limit, v.note
-                ));
-            }
+        }
+        let (judged, wall) = judge(&verdicts);
+        failed.extend(judged);
+        counted.extend(wall);
+        for v in verdicts
+            .iter()
+            .filter(|v| WALL_CLOCK_RULES.contains(&v.rule))
+        {
+            eprintln!(
+                "load-walk wall-clock {} {}: {} ({}; limit {}) counted, not judged",
+                v.session,
+                v.rule,
+                if v.pass { "pass" } else { "over" },
+                v.value,
+                v.limit
+            );
         }
         write_out(&walk, &verdicts, out.as_deref(), &mut rows);
     }
@@ -4198,8 +4209,39 @@ pub fn run_and_report(set: &str) -> Vec<String> {
         std::fs::create_dir_all(out).expect("the out directory");
         std::fs::write(out.join(format!("rows-load-{set}.tsv")), &rows).expect("the rows");
     }
-    eprintln!("load-walk-complete {set}");
+    eprintln!(
+        "load-walk-complete {set}: judged failures {}; wall-clock failures {} (counted, not judged)",
+        failed.len(),
+        counted.len()
+    );
     failed
+}
+
+/// The rules whose value is the host's wall clock around a step or a
+/// draw (order 2134). The test host is shared: `input_never_waits` went
+/// red in 4 of 5 `just loquax-gui` runs beside other builds (order 2102,
+/// longest step 265 ms against 250 ms) for a reason no commit had. As
+/// `scripts/walk_ratchet.py`'s `WALL_CLOCK` does for the render walk,
+/// their failures are counted and printed and never decide the walk.
+pub const WALL_CLOCK_RULES: [&str; 2] = ["input_never_waits", "settle_draw_in_bound"];
+
+/// Split `verdicts`' failures into the judged ones, which fail the walk,
+/// and the counted wall-clock ones ([`WALL_CLOCK_RULES`]).
+pub fn judge(verdicts: &[Verdict]) -> (Vec<String>, Vec<String>) {
+    let mut judged = Vec::new();
+    let mut counted = Vec::new();
+    for v in verdicts.iter().filter(|v| !v.pass) {
+        let line = format!(
+            "{} {}: {} (limit {}) {}",
+            v.session, v.rule, v.value, v.limit, v.note
+        );
+        if WALL_CLOCK_RULES.contains(&v.rule) {
+            counted.push(line);
+        } else {
+            judged.push(line);
+        }
+    }
+    (judged, counted)
 }
 
 /// The selftest's cases: each walk-level fault and the rule it must turn
@@ -4332,6 +4374,39 @@ fn the_load_walk_holds_its_rules() {
         "the load walk's rules failed:\n{}",
         failed.join("\n")
     );
+}
+
+/// Order 2134: a wall-clock rule's failure is counted and printed, and
+/// never decides the walk; any other rule's failure does.
+#[test]
+fn a_wall_clock_rule_is_counted_and_a_judged_rule_decides() {
+    let verdict = |rule: &'static str, pass: bool| Verdict {
+        session: "s".to_string(),
+        rule,
+        pass,
+        value: "longest step 265 ms".to_string(),
+        limit: format!("{MOVING_GAP_MS} ms"),
+        note: String::new(),
+        image: String::new(),
+        zoom: String::new(),
+    };
+    let slow = [
+        verdict("input_never_waits", false),
+        verdict("settle_draw_in_bound", false),
+        verdict("no_spin", true),
+    ];
+    let (judged, counted) = judge(&slow);
+    assert!(judged.is_empty(), "{judged:?}");
+    assert_eq!(counted.len(), 2, "{counted:?}");
+    assert!(counted[0].contains("longest step 265 ms"), "{counted:?}");
+    let spun = [
+        verdict("input_never_waits", true),
+        verdict("no_spin", false),
+    ];
+    let (judged, counted) = judge(&spun);
+    assert_eq!(judged.len(), 1, "{judged:?}");
+    assert!(judged[0].contains("no_spin"), "{judged:?}");
+    assert!(counted.is_empty(), "{counted:?}");
 }
 
 /// Order 2096: `wheel-rested`'s `screen_first` was red now and then in
