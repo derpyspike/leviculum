@@ -4176,33 +4176,9 @@ pub fn run_and_report(set: &str) -> Vec<String> {
     let mut failed = Vec::new();
     let mut counted = Vec::new();
     for (walk, verdicts) in run_set(set) {
-        for v in &verdicts {
-            eprintln!(
-                "load-walk {} {}: {} ({}; limit {}) {}",
-                v.session,
-                v.rule,
-                if v.pass { "pass" } else { "FAIL" },
-                v.value,
-                v.limit,
-                v.note
-            );
-        }
-        let (judged, wall) = judge(&verdicts);
+        let (judged, wall) = load_walk_decision(&verdicts);
         failed.extend(judged);
         counted.extend(wall);
-        for v in verdicts
-            .iter()
-            .filter(|v| WALL_CLOCK_RULES.contains(&v.rule))
-        {
-            eprintln!(
-                "load-walk wall-clock {} {}: {} ({}; limit {}) counted, not judged",
-                v.session,
-                v.rule,
-                if v.pass { "pass" } else { "over" },
-                v.value,
-                v.limit
-            );
-        }
         write_out(&walk, &verdicts, out.as_deref(), &mut rows);
     }
     if let Some(out) = &out {
@@ -4217,12 +4193,59 @@ pub fn run_and_report(set: &str) -> Vec<String> {
     failed
 }
 
+/// [`run_and_report`]'s decision over one walk's verdicts: every verdict
+/// printed, then split by [`judge`] into the failures that fail the walk
+/// and the counted wall-clock ones (orders 2134, 2136).
+pub fn load_walk_decision(verdicts: &[Verdict]) -> (Vec<String>, Vec<String>) {
+    for v in verdicts {
+        eprintln!(
+            "load-walk {} {}: {} ({}; limit {}) {}",
+            v.session,
+            v.rule,
+            if v.pass { "pass" } else { "FAIL" },
+            v.value,
+            v.limit,
+            v.note
+        );
+    }
+    let decided = judge(verdicts);
+    for v in verdicts
+        .iter()
+        .filter(|v| WALL_CLOCK_RULES.contains(&v.rule))
+    {
+        eprintln!(
+            "load-walk wall-clock {} {}: {} ({}; limit {}) counted, not judged",
+            v.session,
+            v.rule,
+            if v.pass { "pass" } else { "over" },
+            v.value,
+            v.limit
+        );
+    }
+    decided
+}
+
 /// The rules whose value is the host's wall clock around a step or a
 /// draw (order 2134). The test host is shared: `input_never_waits` went
 /// red in 4 of 5 `just loquax-gui` runs beside other builds (order 2102,
 /// longest step 265 ms against 250 ms) for a reason no commit had. As
 /// `scripts/walk_ratchet.py`'s `WALL_CLOCK` does for the render walk,
 /// their failures are counted and printed and never decide the walk.
+/// `walk_ratchet.py` reads this const as its source for the load walk
+/// (order 2136), so `just load-walk` counts the same rules; keep it one
+/// line of `"name"` literals.
+///
+/// Two rules of the `short` set ([`wheel_in_rested`], [`pan_slow_fast`],
+/// neither on the virtual clock) also read the host's real clock through
+/// [`Walk::now_ms`] and stay judged: `view_filled_at_rest` against
+/// [`FILL_FAST_MS`] (15 s for a rest at full speed) and `nothing_lost`
+/// against [`STALL_MS`] (20 s without a box starting, ending or leaving).
+/// They bound a hang, not a speed: their red is a want the loader dropped
+/// or a load that stopped (the selftest's `drop-want` and `stuck-load`),
+/// which never ends however idle the host is, while host load moves a
+/// step by hundreds of milliseconds, two orders under those deadlines.
+/// Counting them would leave both faults unjudged in the set every
+/// `cargo test` runs.
 pub const WALL_CLOCK_RULES: [&str; 2] = ["input_never_waits", "settle_draw_in_bound"];
 
 /// Split `verdicts`' failures into the judged ones, which fail the walk,
@@ -4231,9 +4254,14 @@ pub fn judge(verdicts: &[Verdict]) -> (Vec<String>, Vec<String>) {
     let mut judged = Vec::new();
     let mut counted = Vec::new();
     for v in verdicts.iter().filter(|v| !v.pass) {
+        let picture = if v.image.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", v.image)
+        };
         let line = format!(
-            "{} {}: {} (limit {}) {}",
-            v.session, v.rule, v.value, v.limit, v.note
+            "{}{} {}: {} (limit {}) {}",
+            v.session, picture, v.rule, v.value, v.limit, v.note
         );
         if WALL_CLOCK_RULES.contains(&v.rule) {
             counted.push(line);
@@ -5200,17 +5228,22 @@ pub fn autoload_variant(out: &std::path::Path) -> Vec<String> {
     for walk in [zoom_out_from_visit(SLOW_RATE, 40), z6()] {
         let verdicts = rules(&walk);
         eprintln!("{}", frame_time_line(&walk));
-        for v in &verdicts {
-            if !v.pass {
-                failed.push(format!(
-                    "{} {} {}: {} (limit {}) {}",
-                    v.session, v.image, v.rule, v.value, v.limit, v.note
-                ));
-            }
-        }
+        failed.extend(autoload_decision(&verdicts));
         write_out(&walk, &verdicts, Some(out), &mut rows);
     }
     std::fs::write(out.join("rows-autoload.tsv"), rows).expect("the rows");
+    failed
+}
+
+/// [`autoload_variant`]'s decision over one scene's verdicts: the
+/// failures that fail the render walk's autoload scenes.
+/// Decided by [`judge`], as the load walk is (order 2136): a wall-clock
+/// rule's failure is printed as counted and does not fail the scene.
+pub fn autoload_decision(verdicts: &[Verdict]) -> Vec<String> {
+    let (failed, counted) = judge(verdicts);
+    for line in &counted {
+        eprintln!("autoload wall-clock {line} counted, not judged");
+    }
     failed
 }
 
@@ -5702,4 +5735,78 @@ fn the_loading_looks_side_by_side() {
     html.push_str("</table>");
     std::fs::write(out.join("looks.tsv"), rows).expect("the rows");
     std::fs::write(out.join("index.html"), html).expect("the sheet");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hand-built verdict: `rule` red or green.
+    fn verdict(rule: &'static str, pass: bool) -> Verdict {
+        Verdict {
+            session: "s".to_string(),
+            rule,
+            pass,
+            value: "longest step 265 ms".to_string(),
+            limit: format!("{MOVING_GAP_MS} ms"),
+            note: String::new(),
+            image: String::new(),
+            zoom: String::new(),
+        }
+    }
+
+    /// Order 2136: a real red `input_never_waits`, from the walk with the
+    /// slow frame injected, goes through [`run_and_report`]'s decision
+    /// counted and never among the failures.
+    #[test]
+    fn a_slow_frame_is_counted_and_never_judged() {
+        let verdicts = rules(&selftest_walk(Inject::SlowFrame));
+        let slow = verdicts
+            .iter()
+            .find(|v| v.rule == "input_never_waits")
+            .expect("the slow-frame walk yields an input_never_waits verdict");
+        assert!(!slow.pass, "the slow frame turns it red: {}", slow.value);
+        let (failed, counted) = load_walk_decision(&verdicts);
+        assert!(
+            failed.iter().all(|l| !l.contains("input_never_waits")),
+            "a wall-clock failure was judged: {failed:?}"
+        );
+        assert!(
+            counted.iter().any(|l| l.contains("input_never_waits")),
+            "the wall-clock failure was not counted: {counted:?}"
+        );
+    }
+
+    /// Order 2136, the twin: a deterministic rule's real failure
+    /// (`input_rides_the_memo` with the memo off) still fails the walk.
+    #[test]
+    fn a_missing_memo_is_judged() {
+        let verdicts = rules(&selftest_walk(Inject::NoMemo));
+        let (failed, counted) = load_walk_decision(&verdicts);
+        assert!(
+            failed.iter().any(|l| l.contains("input_rides_the_memo")),
+            "a deterministic failure escaped: failed {failed:?}, counted {counted:?}"
+        );
+        assert!(
+            counted.iter().all(|l| !l.contains("input_rides_the_memo")),
+            "a deterministic failure was counted as wall-clock: {counted:?}"
+        );
+    }
+
+    /// Order 2136: the render walk's autoload scenes decide as the load
+    /// walk does: a slow step is counted, a spin fails.
+    #[test]
+    fn the_autoload_scenes_count_a_slow_step_and_judge_a_spin() {
+        let slow = autoload_decision(&[
+            verdict("input_never_waits", false),
+            verdict("no_spin", true),
+        ]);
+        assert!(slow.is_empty(), "a wall-clock failure was judged: {slow:?}");
+        let spun = autoload_decision(&[
+            verdict("input_never_waits", true),
+            verdict("no_spin", false),
+        ]);
+        assert_eq!(spun.len(), 1, "{spun:?}");
+        assert!(spun[0].contains("no_spin"), "{spun:?}");
+    }
 }

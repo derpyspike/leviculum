@@ -20,8 +20,8 @@
 use std::path::{Path, PathBuf};
 
 use super::load_walk::{
-    rules, run_set, store_recipe, walk_for_way, write_out, Inject, StoreRecipe, Strip, Verdict,
-    ViewKey, Walk,
+    judge, rules, run_set, store_recipe, walk_for_way, write_out, Inject, StoreRecipe, Strip,
+    Verdict, ViewKey, Walk,
 };
 
 /// A way's header: what the walk is built from before any record plays.
@@ -1311,8 +1311,20 @@ fn the_ux_walk_plays_a_way() {
     let verdicts = way_rules(&played);
     write_play(&played, &verdicts, &out).expect("the outputs");
     eprintln!("ux-walk-complete {name}");
-    let mut failed = Vec::new();
-    for v in &verdicts {
+    let failed = way_decision(&verdicts);
+    assert!(
+        failed.is_empty(),
+        "the way's rules failed:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// The way test's decision over a play's verdicts: every verdict
+/// printed, and the failures that fail the play returned, decided by
+/// [`judge`] as the load walk is (order 2136): a wall-clock rule's
+/// failure is printed as counted and does not fail the play.
+fn way_decision(verdicts: &[Verdict]) -> Vec<String> {
+    for v in verdicts {
         eprintln!(
             "ux-walk {} {}: {} ({}; limit {}) {}",
             v.session,
@@ -1322,18 +1334,39 @@ fn the_ux_walk_plays_a_way() {
             v.limit,
             v.note
         );
-        if !v.pass {
-            failed.push(format!(
-                "{} {}: {} (limit {})",
-                v.session, v.rule, v.value, v.limit
-            ));
-        }
     }
-    assert!(
-        failed.is_empty(),
-        "the way's rules failed:\n{}",
-        failed.join("\n")
-    );
+    let (failed, counted) = judge(verdicts);
+    for line in &counted {
+        eprintln!("ux-walk wall-clock {line} counted, not judged");
+    }
+    failed
+}
+
+/// Order 2136: a play decides as the load walk does: a red wall-clock
+/// rule is counted, a red `no_spin` fails the play.
+#[test]
+fn a_way_counts_a_slow_step_and_judges_a_spin() {
+    let verdict = |rule: &'static str, pass: bool| Verdict {
+        session: "way".to_string(),
+        rule,
+        pass,
+        value: "longest step 265 ms".to_string(),
+        limit: "250 ms".to_string(),
+        note: String::new(),
+        image: String::new(),
+        zoom: String::new(),
+    };
+    let slow = way_decision(&[
+        verdict("input_never_waits", false),
+        verdict("no_spin", true),
+    ]);
+    assert!(slow.is_empty(), "a wall-clock failure was judged: {slow:?}");
+    let spun = way_decision(&[
+        verdict("input_never_waits", true),
+        verdict("no_spin", false),
+    ]);
+    assert_eq!(spun.len(), 1, "{spun:?}");
+    assert!(spun[0].contains("no_spin"), "{spun:?}");
 }
 
 /// Dump a session as a way: `LOQUAX_UX_WALK_DUMP=<set>:<file>` runs
