@@ -2824,6 +2824,26 @@ impl TestDaemon {
         Ok((state, last_result))
     }
 
+    /// The `Link.status` of the Python client's outbound propagation link
+    /// (`PENDING` 0x00 .. `CLOSED` 0x04, `RNS/Link.py:110-114`), `None`
+    /// while it has none.
+    pub async fn lxmf_propagation_link_status(&self) -> Result<Option<u64>, HarnessError> {
+        let result = self
+            .query("lxmf_propagation_link_status", serde_json::json!({}))
+            .await?;
+        Ok(result.as_u64())
+    }
+
+    /// Test-only: tear the Python client's propagation link down and keep
+    /// its router from cleaning the closed link up until the next
+    /// [`Self::lxmf_request_from_propagation_node`] has returned, so that
+    /// call meets a link that exists but is not ACTIVE.
+    pub async fn lxmf_close_propagation_link(&self) -> Result<(), HarnessError> {
+        self.query("lxmf_close_propagation_link", serde_json::json!({}))
+            .await?;
+        Ok(())
+    }
+
     /// Request ids (hex) the Python client's propagation link still holds as
     /// SENT although it already handled a response for them: responses the
     /// reference dropped because they arrived before it registered the
