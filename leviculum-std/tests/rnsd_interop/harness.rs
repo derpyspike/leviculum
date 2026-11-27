@@ -2823,6 +2823,55 @@ impl TestDaemon {
         let last_result = result.get("last_result").and_then(|v| v.as_u64());
         Ok((state, last_result))
     }
+
+    /// Request ids (hex) the Python client's propagation link still holds as
+    /// SENT although it already handled a response for them: responses the
+    /// reference dropped because they arrived before it registered the
+    /// request (`scripts/test_daemon.py`, `lxmf_propagation_stranded`).
+    pub async fn lxmf_propagation_stranded(&self) -> Result<Vec<String>, HarnessError> {
+        let result = self
+            .query("lxmf_propagation_stranded", serde_json::json!({}))
+            .await?;
+        result
+            .as_array()
+            .ok_or_else(|| HarnessError::ParseError("stranded is not a list".into()))?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| HarnessError::ParseError("stranded id is not hex".into()))
+            })
+            .collect()
+    }
+
+    /// Test-only: the next `count` packet requests of this daemon register
+    /// their receipt only after the response for them was handled, which
+    /// forces the reference to drop that response.
+    pub async fn lxmf_hold_request_registration(&self, count: u32) -> Result<(), HarnessError> {
+        self.query(
+            "lxmf_hold_request_registration",
+            serde_json::json!({ "count": count }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// One entry per held registration: true when the response was handled
+    /// before the receipt was registered, i.e. the forced race happened.
+    pub async fn lxmf_held_registrations(&self) -> Result<Vec<bool>, HarnessError> {
+        let result = self
+            .query("lxmf_held_registrations", serde_json::json!({}))
+            .await?;
+        result
+            .as_array()
+            .ok_or_else(|| HarnessError::ParseError("holds is not a list".into()))?
+            .iter()
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| HarnessError::ParseError("hold is not a bool".into()))
+            })
+            .collect()
+    }
 }
 
 /// Python LXMF client info returned by `lxmf_init`.

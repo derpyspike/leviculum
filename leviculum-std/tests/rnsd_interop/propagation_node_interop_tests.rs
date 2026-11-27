@@ -352,6 +352,20 @@ impl PnHost {
 /// store is empty after the confirmed fetch.
 #[tokio::test]
 async fn python_clients_upload_and_drain_through_our_propagation_node() {
+    upload_and_drain(false).await;
+}
+
+/// The drain above, with the reference's own race forced: the recipient
+/// registers its list request only after our response to it was handled,
+/// so the reference drops that response and its sync sits at
+/// `PR_REQUEST_SENT` with no failure (the nightly red of 2026-11-26,
+/// `state 0x4 None`). See `drain_one_message` for the mechanism.
+#[tokio::test]
+async fn the_drain_completes_when_the_reference_drops_a_response_that_beat_its_request() {
+    upload_and_drain(true).await;
+}
+
+async fn upload_and_drain(force_dropped_response: bool) {
     let hub = TestDaemon::start().await.expect("start hub daemon");
     let recipient = TestDaemon::start().await.expect("start recipient daemon");
     recipient
@@ -436,25 +450,24 @@ async fn python_clients_upload_and_drain_through_our_propagation_node() {
     }
 
     // The recipient drains its mailbox: list, fetch, confirm-purge.
-    recipient
-        .lxmf_request_from_propagation_node()
-        .await
-        .expect("recipient sync");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    loop {
-        let (state, last_result) = recipient
-            .lxmf_propagation_transfer_state()
+    if force_dropped_response {
+        recipient
+            .lxmf_hold_request_registration(1)
             .await
-            .expect("transfer state");
-        // PR_COMPLETE = 0x07 (LXMRouter.py:72).
-        if state == 0x07 && last_result == Some(1) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "recipient sync must complete with one message, state {state:#x} {last_result:?}"
+            .expect("hold the list request's registration");
+    }
+    let resyncs = drain_one_message(&mut host, &recipient).await;
+    if force_dropped_response {
+        assert_eq!(
+            recipient
+                .lxmf_held_registrations()
+                .await
+                .expect("held registrations"),
+            vec![true],
+            "the forced race must have happened: our response handled before \
+             the client registered its request"
         );
-        host.pump_until(Duration::from_millis(300), |_| false).await;
+        assert_eq!(resyncs, 1, "one dropped response, one re-sync");
     }
 
     // Delivered, with content intact and a valid signature against the
@@ -479,6 +492,71 @@ async fn python_clients_upload_and_drain_through_our_propagation_node() {
         1,
         "exactly one distinct upload accepted"
     );
+}
+
+/// Drive the recipient's sync until it is `PR_COMPLETE` with one message,
+/// pumping our node in between. Returns how many times it had to sync again.
+///
+/// The reference client can lose our answer for good. `Link.request` sends
+/// the request (`reference/Reticulum/RNS/Link.py:498`) before it registers
+/// the receipt in `link.pending_requests` (`:1389`); a response is handled
+/// on a thread of its own (`:1053-1054`) and dropped when no pending
+/// receipt matches it (`:906-925`). Our node answers on loopback in well
+/// under a millisecond (measured 2026-11-27: the response reached the
+/// client 0.35 ms after it registered the receipt, 0.69 ms after it began
+/// to send), so a client thread that is descheduled
+/// between the two steps loses the response. A packet request's timeout
+/// does nothing then, because `request_timed_out` acts only on a
+/// DELIVERED receipt (`:1426`), and `LXMRouter` stays at
+/// `PR_REQUEST_SENT` without a failure (`reference/LXMF/LXMF/LXMRouter.py`
+/// `:514-520`; `message_get_failed`, `:1651-1654`, is never called). The
+/// nightly of 2026-11-26 failed on exactly that, `state 0x4 None`.
+///
+/// The reference signals nothing, so the drain reads the client's own
+/// state instead: a request id still pending although its response was
+/// already handled was dropped. Only then does it sync again, as a user of
+/// the client would, once per dropped id. A request our node never
+/// answered is not stranded and still fails at the deadline.
+async fn drain_one_message(host: &mut PnHost, recipient: &TestDaemon) -> usize {
+    recipient
+        .lxmf_request_from_propagation_node()
+        .await
+        .expect("recipient sync");
+    let mut dropped = std::collections::BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let (state, last_result) = recipient
+            .lxmf_propagation_transfer_state()
+            .await
+            .expect("transfer state");
+        // PR_COMPLETE = 0x07 (LXMRouter.py:72).
+        if state == 0x07 && last_result == Some(1) {
+            return dropped.len();
+        }
+        // PR_REQUEST_SENT = 0x04 (LXMRouter.py:69).
+        if state == 0x04 {
+            let stranded = recipient
+                .lxmf_propagation_stranded()
+                .await
+                .expect("stranded requests");
+            let fresh: Vec<String> = stranded
+                .into_iter()
+                .filter(|id| !dropped.contains(id))
+                .collect();
+            if !fresh.is_empty() {
+                dropped.extend(fresh);
+                recipient
+                    .lxmf_request_from_propagation_node()
+                    .await
+                    .expect("recipient re-sync");
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "recipient sync must complete with one message, state {state:#x} {last_result:?}"
+        );
+        host.pump_until(Duration::from_millis(300), |_| false).await;
+    }
 }
 
 /// The reference client collects a mailbox our node can only serve in

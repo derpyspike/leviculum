@@ -2206,10 +2206,52 @@ class TestDaemon:
             # RUST side and this daemon is a genuine Python client.
             if self.lxmf_router is None:
                 return {"error": "lxmf not initialized"}
+            self._install_response_recorder()
             self.lxmf_router.request_messages_from_propagation_node(
                 self.lxmf_identity
             )
             return {"result": "ok"}
+
+        elif method == "lxmf_propagation_stranded":
+            # Request ids the client's propagation link holds as SENT although
+            # a response for them was already handled. The reference sends a
+            # request before it registers the receipt (RNS/Link.py:498 sends,
+            # :1389 appends to link.pending_requests), handles a response on a
+            # thread of its own (:1053-1054) and drops one that matches no
+            # pending receipt (:906-925). A packet request's timeout then does
+            # nothing, since request_timed_out acts only on DELIVERED (:1426),
+            # and LXMRouter stays at PR_REQUEST_SENT with no failure
+            # (LXMRouter.py:514-520, 1651-1654). Nothing in the reference
+            # signals the loss; this is the client's own state that shows it.
+            if self.lxmf_router is None:
+                return {"error": "lxmf not initialized"}
+            link = self.lxmf_router.outbound_propagation_link
+            if link is None:
+                return {"result": []}
+            handled = getattr(link, "_lev_handled_response_ids", set())
+            return {"result": [
+                receipt.request_id.hex()
+                for receipt in list(link.pending_requests)
+                if receipt.request_id in handled
+                and receipt.status == RNS.RequestReceipt.SENT
+            ]}
+
+        elif method == "lxmf_hold_request_registration":
+            # Test-only: the next `count` packet requests register their
+            # receipt only once the response for them was handled (or after
+            # `max_seconds`), which forces the race lxmf_propagation_stranded
+            # describes. The request leaves on the wire as before; only the
+            # reference's own registration step waits.
+            self._install_response_recorder()
+            self._install_registration_hold()
+            self.registration_hold_count = int(params.get("count", 1))
+            self.registration_hold_max_s = float(params.get("max_seconds", 20))
+            return {"result": self.registration_hold_count}
+
+        elif method == "lxmf_held_registrations":
+            # One entry per held registration: true when the response was
+            # handled before the receipt was registered (the forced race).
+            return {"result": list(self.registration_holds)}
 
         elif method == "lxmf_propagation_transfer_state":
             # PR_IDLE..PR_COMPLETE / PR_*failure constants (LXMRouter.py:65-78)
@@ -2227,6 +2269,51 @@ class TestDaemon:
 
         else:
             return {"error": f"Unknown method: {method}"}
+
+    def _install_response_recorder(self):
+        """Record, per link, every request id whose response the link has
+        handled, matched or not. The record is made AFTER the reference's
+        handle_response returns, which removes a matched receipt from
+        link.pending_requests (RNS/Link.py:923-925), so an id that is both
+        recorded and still pending was dropped. Wire behaviour is unchanged."""
+        if getattr(RNS.Link, "_lev_response_recorder", False):
+            return
+        orig_handle_response = RNS.Link.handle_response
+        def recorded_handle_response(link, request_id, *args, **kwargs):
+            try:
+                return orig_handle_response(link, request_id, *args, **kwargs)
+            finally:
+                if not hasattr(link, "_lev_handled_response_ids"):
+                    link._lev_handled_response_ids = set()
+                link._lev_handled_response_ids.add(request_id)
+        RNS.Link.handle_response = recorded_handle_response
+        RNS.Link._lev_response_recorder = True
+
+    def _install_registration_hold(self):
+        """See lxmf_hold_request_registration."""
+        if getattr(self, "_registration_hold_installed", False):
+            return
+        self._registration_hold_installed = True
+        self.registration_hold_count = 0
+        self.registration_hold_max_s = 20.0
+        self.registration_holds = []
+        daemon = self
+        orig_init = RNS.RequestReceipt.__init__
+        def held_init(receipt, link, *args, **kwargs):
+            packet_receipt = kwargs.get("packet_receipt")
+            if packet_receipt is not None and daemon.registration_hold_count > 0:
+                daemon.registration_hold_count -= 1
+                request_id = packet_receipt.truncated_hash
+                deadline = time.time() + daemon.registration_hold_max_s
+                handled = False
+                while time.time() < deadline:
+                    if request_id in getattr(link, "_lev_handled_response_ids", ()):
+                        handled = True
+                        break
+                    time.sleep(0.01)
+                daemon.registration_holds.append(handled)
+            orig_init(receipt, link, *args, **kwargs)
+        RNS.RequestReceipt.__init__ = held_init
 
     def _install_receipt_probe(self):
         """Codeberg #156 latency probe: timestamp PacketReceipt proof
