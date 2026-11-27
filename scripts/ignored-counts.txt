@@ -253,3 +253,14 @@
 # #[ignore] and this line. Run by hand: cargo test -p loquax --features
 # history --test mailbox_mesh -- --ignored a_restarted_mailbox_whose_screens
 1    -p loquax --test mailbox_mesh
+
+# 0 -> 2 (2026-11-28, order 2058): the globe on Lew's lived-in store.
+# a_jagged_ring_at_the_horizon_is_not_filled_round_the_disk (Blend::globe_ring
+# closes a ring that crosses the horizon several times the long way round
+# the limb, and the area fills the whole disk) and
+# the_world_zooms_stroke_no_road (profile::line_widths strokes major and
+# secondary roads at every zoom from 0) are the red reproducers of defects
+# whose fix is its own order. Red by design until then; the fix order
+# removes each #[ignore] and this line.
+# Run by hand: cargo test -p leviculum-map --test globe -- --ignored
+2    -p leviculum-map --test globe

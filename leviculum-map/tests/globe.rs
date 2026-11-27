@@ -532,3 +532,151 @@ fn nothing_sticks_out_of_the_disk_while_the_limb_is_in_view() {
         assert_eq!(out, 0, "{lat} N: {out} pixels drawn outside the disk");
     }
 }
+
+/// Order 2058, Lew's whole earth on his store of 2026-11-24: a jagged area
+/// ring near the horizon is cut to its near part, never filled round the
+/// disk. The ring is a forest edge in Mozambique (about 33 E, 19 S), ring
+/// 164 of tile z4 9/8 in `auto-0_0_1799999999_850511288-z1-4.lmr`, its
+/// points as the region painter grounds them, seen from 60 N 90 E at the
+/// globe's floor: 10 of its 79 points face the eye and it crosses the
+/// horizon several times. `globe_ring` joins each exit to the next entry
+/// by a limb arc in the ring's one overall sense; where an entry lies
+/// behind its exit in that sense the arc goes nearly all the way round,
+/// and the path came out twice the disk's area. Filled non-zero, as a
+/// region's areas are, that paints the forest's colour over the whole
+/// globe: the land drawn first vanished under it in the walk's picture.
+/// The ring spans about 3 by 4 degrees, so its near part is a sliver:
+/// every ring out of the cut stays under a hundredth of the disk.
+#[test]
+#[ignore = "order 2058: red until the fix order; run with --ignored"]
+fn a_jagged_ring_at_the_horizon_is_not_filled_round_the_disk() {
+    const JAGGED: [(u32, u32); 79] = [
+        (2535456768, 2403377536),
+        (2539126784, 2403377536),
+        (2544893952, 2399183232),
+        (2544369664, 2397610368),
+        (2541748224, 2400231808),
+        (2537553920, 2398658944),
+        (2537553920, 2400756096),
+        (2535981056, 2401804672),
+        (2534408192, 2397086080),
+        (2535456768, 2390794624),
+        (2537553920, 2388173184),
+        (2537029632, 2377163136),
+        (2539651072, 2373493120),
+        (2539126784, 2371920256),
+        (2537029632, 2372444544),
+        (2537029632, 2370347392),
+        (2539651072, 2369823104),
+        (2538602496, 2367201664),
+        (2542272512, 2360910208),
+        (2543845376, 2360385920),
+        (2543321088, 2376638848),
+        (2538602496, 2378211712),
+        (2540699648, 2378736000),
+        (2541223936, 2382406016),
+        (2542796800, 2379260288),
+        (2543845376, 2379784576),
+        (2544893952, 2382930304),
+        (2546991104, 2380308864),
+        (2548563968, 2382406016),
+        (2548563968, 2379784576),
+        (2551185408, 2380833152),
+        (2550661120, 2376114560),
+        (2546466816, 2374541696),
+        (2545942528, 2372444544),
+        (2551185408, 2371920256),
+        (2554331136, 2375065984),
+        (2555379712, 2374017408),
+        (2555904000, 2372968832),
+        (2552758272, 2370347392),
+        (2553282560, 2368250240),
+        (2555379712, 2368250240),
+        (2552758272, 2364055936),
+        (2554331136, 2362483072),
+        (2559049728, 2361434496),
+        (2561671168, 2364580224),
+        (2564292608, 2362483072),
+        (2564816896, 2366677376),
+        (2561671168, 2369823104),
+        (2563768320, 2369298816),
+        (2564292608, 2371920256),
+        (2566389760, 2365628800),
+        (2572681216, 2366153088),
+        (2574254080, 2368250240),
+        (2572681216, 2374541696),
+        (2567962624, 2381357440),
+        (2562719744, 2382406016),
+        (2556952576, 2378736000),
+        (2552233984, 2381357440),
+        (2555379712, 2384503168),
+        (2554855424, 2388697472),
+        (2557476864, 2389746048),
+        (2554331136, 2392367488),
+        (2554331136, 2394464640),
+        (2556428288, 2394988928),
+        (2556428288, 2397610368),
+        (2552233984, 2400756096),
+        (2551185408, 2405474688),
+        (2548039680, 2405474688),
+        (2548563968, 2408620416),
+        (2541748224, 2410193280),
+        (2538078208, 2407571840),
+        (2539651072, 2413863296),
+        (2534932480, 2414911872),
+        (2533359616, 2412290432),
+        (2536505344, 2411766144),
+        (2537553920, 2409668992),
+        (2535981056, 2408620416),
+        (2538078208, 2407047552),
+        (2537553920, 2404426112),
+    ];
+    let blend = Blend::new(at(60.0, 90.0), 3.888, 1206, 1206);
+    let ring: Vec<Point> = JAGGED.iter().map(|&(x, y)| Point { x, y }).collect();
+    let facing = ring.iter().filter(|&&p| blend.facing(p)).count();
+    assert!(
+        facing > 0 && facing < ring.len(),
+        "the ring crosses the horizon"
+    );
+    let mut out = Vec::new();
+    blend.globe_ring(&ring, &mut out);
+    // The disk in sub-pixels squared: sixteen to the pixel each way.
+    let disk = std::f64::consts::PI * blend.radius() * blend.radius() * 256.0;
+    for (k, r) in out.iter().enumerate() {
+        let twice: f64 = r
+            .iter()
+            .zip(r.iter().cycle().skip(1))
+            .map(|(a, b)| a.0 as f64 * b.1 as f64 - b.0 as f64 * a.1 as f64)
+            .sum();
+        let share = (twice / 2.0).abs() / disk;
+        assert!(
+            share < 0.01,
+            "ring {k} of {} out of the cut covers {share:.3} of the disk",
+            out.len()
+        );
+    }
+}
+
+/// Order 2058, Lew's whole earth on his store of 2026-11-24: orange
+/// roads over Europe, China and Mexico at world zoom. The cut keeps the
+/// source's highways and major roads in its zoom 3 and 4 tiles, and the
+/// region painter strokes a tile at the look of its own zoom
+/// (`draw.rs`, `ink.look(zoom, ..)`), whose widths come from
+/// [`line_widths`]: up to zoom 8 a major and a secondary road are a
+/// pixel wide, so the zoom 4 tiles the globe's floor reads (3.888 on
+/// his 1206 pixel wide window, read on the zoom 4 grid) draw every road
+/// they carry. The flat map at zoom 3 draws them too. At the zooms the
+/// globe's floor rounds to, no road is stroked.
+#[test]
+#[ignore = "order 2058: red until the fix order; run with --ignored"]
+fn the_world_zooms_stroke_no_road() {
+    use leviculum_map::profile::line_widths;
+    for z in 0..=4u8 {
+        let [_, path, minor, secondary, major, _] = line_widths(z);
+        assert_eq!(
+            [path, minor, secondary, major],
+            [0; 4],
+            "zoom {z} strokes roads (path, minor, secondary, major)"
+        );
+    }
+}
