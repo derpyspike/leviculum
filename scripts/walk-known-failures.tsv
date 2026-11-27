@@ -1188,8 +1188,9 @@ render-walk-quick	label_overlap	globe-erg-pinch-12-14-1224x2197-f013	4fa1fe818	o
 render-walk-quick	label_overlap	globe-erg-pinch-12-14-1224x2197-f014	4fa1fe818	order 1994
 render-walk-quick	label_overlap	globe-erg-pinch-12-14-1224x2197-f015	4fa1fe818	order 1994
 render-walk-quick	label_overlap	globe-erg-pinch-12-14-1224x2197-rest	4fa1fe818	order 1994
-load-walk	screen_first	load:in-out-in:1120x700	4fa1fe818	order 1994
-load-walk-quick	screen_first	load:in-out-in:1120x700	4fa1fe818	order 1994
+load-walk	screen_first	load:wheel-rested:1120x700	f3a22079d	order 2096
+load-walk	screen_first	load:wheel-rushed:1120x700	f3a22079d	order 2096
+load-walk-quick	screen_first	load:wheel-rested:1120x700	f3a22079d	order 2096
 render-walk	label_clear_of_controls	globe-ladder-1080x2400-florence-z20000	e28415b89	order 2064
 render-walk	label_clear_of_controls	globe-ladder-1224x2197-florence-z18000	e28415b89	order 2064
 render-walk	label_clear_of_controls	globe-ladder-2197x1224-florence-z20000	e28415b89	order 2064
