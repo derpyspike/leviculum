@@ -4229,11 +4229,14 @@ pub fn load_walk_decision(verdicts: &[Verdict]) -> (Vec<String>, Vec<String>) {
 /// draw (order 2134). The test host is shared: `input_never_waits` went
 /// red in 4 of 5 `just loquax-gui` runs beside other builds (order 2102,
 /// longest step 265 ms against 250 ms) for a reason no commit had. As
-/// `scripts/walk_ratchet.py`'s `WALL_CLOCK` does for the render walk,
+/// `scripts/walk_ratchet.py`'s `wall_clock()` does for the render walk,
 /// their failures are counted and printed and never decide the walk.
 /// `walk_ratchet.py` reads this const as its source for the load walk
-/// (order 2136), so `just load-walk` counts the same rules; keep it one
-/// line of `"name"` literals.
+/// (order 2136), so `just load-walk` counts the same rules. Its reader
+/// needs the declaration spelled `pub const WALL_CLOCK_RULES: [&str; N] =
+/// [...]` with `"name"` literals inside; line breaks do not matter (a
+/// rustfmt split reads the same), a change of the type spelling (say to
+/// `&[&str]`) makes the walks refuse their list (order 2138).
 ///
 /// Two rules of the `short` set ([`wheel_in_rested`], [`pan_slow_fast`],
 /// neither on the virtual clock) also read the host's real clock through

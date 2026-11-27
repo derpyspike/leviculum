@@ -36,7 +36,7 @@ failure:
   complete run fails on it, because an entry whose picture is gone can
   never heal and would stay forever.
 
-Wall-clock rules (`WALL_CLOCK`) are not ratcheted per picture: their value
+Wall-clock rules (`wall_clock()`) are not ratcheted per picture: their value
 is the host's wall clock around a draw, and the coder host is shared, so
 which keys fail changes from run to run with the other lanes' load. The
 phone's `frame_p95` of `globe-complete-z15-pan-1224x2197-rest` measured
@@ -48,14 +48,16 @@ failed the fourth. Listed per key, they made the walk red on most runs
 for a reason no commit had. Their failures are counted and printed, marked
 `wall-clock` in the summary, and never decide the run; the list refuses a
 line for one. Frame time is measured where the host is controlled
-(`just map-bench`, A/B in one run). `WALL_CLOCK` is the render walk's
+(`just map-bench`, A/B in one run). `wall_clock()` is the render walk's
 `frame_p95` plus the load walk's step and draw-time rules, read from
 `WALL_CLOCK_RULES` in loquax/tests/support/load_walk.rs, the list
 `cargo test` judges by, so the in-cargo walk and `just load-walk` count
 the same rules (order 2136).
 
 The list file is refused as a whole (exit 2 from the walk) when a line has
-the wrong number of cells, an unknown walk, no ref, or repeats a key.
+the wrong number of cells, an unknown walk, no ref, or repeats a key,
+and so is the judging when load_walk.rs or its `WALL_CLOCK_RULES` cannot
+be read (order 2138).
 
 Usage (the walks import it; standalone for the list's upkeep):
   python3 -I scripts/walk_ratchet.py --selftest
@@ -85,21 +87,30 @@ LOAD_WALK_RS = os.path.join(ROOT, "loquax", "tests", "support", "load_walk.rs")
 _RUST_LIST = re.compile(r"pub const WALL_CLOCK_RULES: \[&str; [0-9]+\] = \[([^\]]*)\];")
 
 
-def rust_wall_clock(path=LOAD_WALK_RS):
+def rust_wall_clock(path=None):
     """The rule names of load_walk.rs's `WALL_CLOCK_RULES`; ListError when
-    the const is gone or empty (a silent empty set would judge them again)."""
-    with open(path) as f:
-        m = _RUST_LIST.search(f.read())
+    the file is missing or unreadable or the const is gone or empty (a
+    silent empty set would judge them again)."""
+    path = path or LOAD_WALK_RS
+    try:
+        with open(path) as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise ListError(f"{os.path.relpath(path, ROOT)}: cannot read WALL_CLOCK_RULES ({e})") from e
+    m = _RUST_LIST.search(text)
     names = re.findall(r'"([a-z0-9_]+)"', m.group(1)) if m else []
     if not names:
         raise ListError(f"{os.path.relpath(path, ROOT)}: no WALL_CLOCK_RULES const to read")
     return set(names)
 
 
-# Rules whose value is a wall-clock time on the (shared) host: a listed key
-# that passes is counted, not failed (see the module's doc). `frame_p95` is
-# the render walk's own; the rest are the load walk's.
-WALL_CLOCK = {"frame_p95"} | rust_wall_clock()
+def wall_clock():
+    """Rules whose value is a wall-clock time on the (shared) host: a key of
+    one is counted, not judged (see the module's doc). `frame_p95` is the
+    render walk's own; the rest are the load walk's. Read when a walk is
+    judged, not at import, so a missing const takes the walks' refusal
+    path (ListError, exit 2) instead of a traceback (order 2138)."""
+    return {"frame_p95"} | rust_wall_clock()
 REF = re.compile(r"^(#[0-9]+|order [0-9]+)$")
 COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
 
@@ -115,6 +126,7 @@ def parse(text, origin="walk-known-failures.tsv"):
     """Entries {(walk, rule, subject): {first_seen, ref, line}}; ListError on any bad line."""
     entries = {}
     errors = []
+    wall = wall_clock()
     for n, line in enumerate(text.split("\n"), 1):
         if not line.strip() or line.startswith("#"):
             continue
@@ -131,7 +143,7 @@ def parse(text, origin="walk-known-failures.tsv"):
             errors.append(f"{origin}:{n}: an empty rule or subject")
         if not COMMIT.match(first):
             errors.append(f"{origin}:{n}: first_seen {first!r} is no commit hash")
-        if rule in WALL_CLOCK:
+        if rule in wall:
             errors.append(f"{origin}:{n}: {rule} is a wall-clock rule, counted by every run and "
                           "never listed (walk_ratchet.py's doc)")
         if not REF.match(ref):
@@ -161,9 +173,10 @@ def judge(walk, rows, entries, complete):
     `ok`, false when the run must fail."""
     seen = {}
     wall = set()
+    clock = wall_clock()
     for r in rows:
         k = (walk, r["rule"], subject(r))
-        if r["rule"] in WALL_CLOCK:
+        if r["rule"] in clock:
             if r["verdict"] != "pass":
                 wall.add(k)
             continue
@@ -249,6 +262,7 @@ def read_summary(path):
 
 def selftest():
     """Positive and negative controls over synthetic rows."""
+    global LOAD_WALK_RS
     good = "\t".join(["render-walk", "label_overlap", "globe-a", "4fa1fe818", "order 1994"])
     entries = parse(good)
 
@@ -323,6 +337,29 @@ def selftest():
         with open(rs, "w") as f:
             f.write("pub const WALL_CLOCK_RULES: [&str; 2] = [\"a_rule\", \"b_rule\"];\n")
         check("negative: WALL_CLOCK_RULES is read by name", rust_wall_clock(rs) == {"a_rule", "b_rule"})
+        # Order 2138: rustfmt may break the declaration over lines; only
+        # the `[&str; N]` type spelling is what the reader needs.
+        with open(rs, "w") as f:
+            f.write("pub const WALL_CLOCK_RULES: [&str; 3] = [\n"
+                    "    \"a_rule\",\n    \"b_rule\",\n    \"c_rule\",\n];\n")
+        check("negative: a multi-line, rustfmt-style WALL_CLOCK_RULES is read whole",
+              rust_wall_clock(rs) == {"a_rule", "b_rule", "c_rule"})
+        # Order 2138: a missing or unreadable load_walk.rs takes the walks'
+        # refusal path (ListError, exit 2), read when a walk is judged, not
+        # when the module is imported.
+        for what, bad in [("a missing load_walk.rs", os.path.join(d, "missing.rs")),
+                          ("a load_walk.rs that is a directory", d)]:
+            saved = LOAD_WALK_RS
+            LOAD_WALK_RS = bad
+            try:
+                apply("load-walk", "load-walk-quick", rows(("", "screen_first", "pass")), True)
+                check(f"{what} is refused when the walk is judged", False)
+            except ListError:
+                check(f"{what} is refused when the walk is judged", True)
+            except Exception as e:  # noqa: BLE001 - the control reports any other refusal
+                check(f"{what} is refused when the walk is judged (got {type(e).__name__})", False)
+            finally:
+                LOAD_WALK_RS = saved
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "known.tsv")
         r = rows(("globe-a", "label_overlap", "FAIL"), ("", "screen_first", "FAIL"), ("", "frame_p95", "FAIL"))
@@ -354,7 +391,12 @@ def main():
             print("walk-ratchet: --generate needs a known WALK, --commit and --ref '#N' or 'order N'",
                   file=sys.stderr)
             return 2
-        for line in generate(walk, read_summary(summary), args.commit, args.ref):
+        try:
+            lines = generate(walk, read_summary(summary), args.commit, args.ref)
+        except ListError as e:
+            print(f"walk-ratchet: {e}", file=sys.stderr)
+            return 2
+        for line in lines:
             print(line)
         return 0
     try:
