@@ -81,3 +81,54 @@ async fn without_lnsd_the_mailbox_runs_mesh_on_two_entries_and_a_restart_keeps_i
     mailbox.stop().await;
     two.stop().await;
 }
+
+/// The red of 2026-11-24 (order 2057, harness run at 643f480d) on demand.
+/// There the restarted mailbox bound its screens' listener on port 0 right
+/// after entry one stopped, the kernel handed it the port entry one's peer
+/// listener had just freed, and the mailbox's own node dialled entry one,
+/// reached its own screens' server, and called the rotation up on entry
+/// one: `HOME_RENDEZVOUS port=<one.peer> state="up" entry=0` 0.1 s after the
+/// restart, no `connection lost` after it, and entry two never dialled.
+/// Here the screens are put on that port on purpose. Red until the fix
+/// order; that order removes the `#[ignore]` and the census line.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "order 2057: red until the fix order; run with --ignored"]
+async fn a_restarted_mailbox_whose_screens_get_the_gone_entrys_port_reaches_entry_two() {
+    logs();
+    let one = Relay::start(&[]).await;
+    let two = Relay::start(&[]).await;
+    let servers = vec![entry(one.peer), entry(two.peer)];
+    let mailbox = Mailbox::start(servers.clone()).await;
+    let home = mailbox.home();
+    wait_until("the mailbox on entry one", 15, || one.node.has_path(&home)).await;
+
+    let dir = mailbox.stop_keeping().await;
+    let (peer, _) = one.stop().await;
+    let screens = bind_again(peer).await;
+    let mailbox = Mailbox::start_with_screens(dir, servers, false, screens).await;
+    wait_until("the restarted mailbox on entry two", 20, || {
+        two.node.has_path(&home)
+    })
+    .await;
+
+    mailbox.stop().await;
+    two.stop().await;
+}
+
+/// Bind `addr` once the stopped relay's listener has let it go: the node's
+/// runtime closes it in the background after `stop` returns.
+async fn bind_again(addr: std::net::SocketAddr) -> std::net::TcpListener {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::net::TcpListener::bind(addr) {
+            Ok(listener) => return listener,
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{addr} not free again within 5 s: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}

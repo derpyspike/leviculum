@@ -105,6 +105,19 @@ impl Mailbox {
     /// The mailbox on `dir`, which may hold one from before: `issue` the
     /// phone's token on the first start only, a restart keeps it.
     pub async fn start_in(dir: tempfile::TempDir, servers: Vec<String>, issue: bool) -> Self {
+        let screens = TcpListener::bind("127.0.0.1:0").expect("screens");
+        Self::start_with_screens(dir, servers, issue, screens).await
+    }
+
+    /// As [`Mailbox::start_in`], serving its own screens on `screens`, a
+    /// listener the caller bound: a cell can put it on a port number it
+    /// chooses, the one an entry server had a moment ago (order 2057).
+    pub async fn start_with_screens(
+        dir: tempfile::TempDir,
+        servers: Vec<String>,
+        issue: bool,
+        screens: TcpListener,
+    ) -> Self {
         let identity =
             loquax::identity::load_or_create(&dir.path().join("identity")).expect("identity");
         let address = loquax::engine::delivery_address(&identity).expect("address");
@@ -124,7 +137,7 @@ impl Mailbox {
                 home: dir.path().to_path_buf(),
                 upstream: loquax::home::daemon::DaemonUpstream::Mesh {
                     servers,
-                    screens: TcpListener::bind("127.0.0.1:0").expect("screens"),
+                    screens,
                     tcp: Default::default(),
                     timing: fast(),
                 },
