@@ -48,7 +48,11 @@ failed the fourth. Listed per key, they made the walk red on most runs
 for a reason no commit had. Their failures are counted and printed, marked
 `wall-clock` in the summary, and never decide the run; the list refuses a
 line for one. Frame time is measured where the host is controlled
-(`just map-bench`, A/B in one run).
+(`just map-bench`, A/B in one run). `WALL_CLOCK` is the render walk's
+`frame_p95` plus the load walk's step and draw-time rules, read from
+`WALL_CLOCK_RULES` in loquax/tests/support/load_walk.rs, the list
+`cargo test` judges by, so the in-cargo walk and `just load-walk` count
+the same rules (order 2136).
 
 The list file is refused as a whole (exit 2 from the walk) when a line has
 the wrong number of cells, an unknown walk, no ref, or repeats a key.
@@ -70,15 +74,34 @@ LIST = os.path.join(ROOT, "scripts", "walk-known-failures.tsv")
 HEADER = ["walk", "rule", "subject", "first_seen", "ref"]
 WALKS = ("render-walk", "load-walk", "ux-walk",
          "render-walk-quick", "load-walk-quick", "ux-walk-quick")
-# Rules whose value is a wall-clock time on the (shared) host: a listed key
-# that passes is counted, not failed (see the module's doc).
-WALL_CLOCK = {"frame_p95"}
-REF = re.compile(r"^(#[0-9]+|order [0-9]+)$")
-COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
-
-
 class ListError(Exception):
     """The known-failures list is malformed; the walk refuses it whole."""
+
+
+# The load walk's wall-clock rules live in one place, `WALL_CLOCK_RULES` in
+# loquax/tests/support/load_walk.rs, which `cargo test` judges by; they are
+# read from there so the two lists cannot drift (order 2136).
+LOAD_WALK_RS = os.path.join(ROOT, "loquax", "tests", "support", "load_walk.rs")
+_RUST_LIST = re.compile(r"pub const WALL_CLOCK_RULES: \[&str; [0-9]+\] = \[([^\]]*)\];")
+
+
+def rust_wall_clock(path=LOAD_WALK_RS):
+    """The rule names of load_walk.rs's `WALL_CLOCK_RULES`; ListError when
+    the const is gone or empty (a silent empty set would judge them again)."""
+    with open(path) as f:
+        m = _RUST_LIST.search(f.read())
+    names = re.findall(r'"([a-z0-9_]+)"', m.group(1)) if m else []
+    if not names:
+        raise ListError(f"{os.path.relpath(path, ROOT)}: no WALL_CLOCK_RULES const to read")
+    return set(names)
+
+
+# Rules whose value is a wall-clock time on the (shared) host: a listed key
+# that passes is counted, not failed (see the module's doc). `frame_p95` is
+# the render walk's own; the rest are the load walk's.
+WALL_CLOCK = {"frame_p95"} | rust_wall_clock()
+REF = re.compile(r"^(#[0-9]+|order [0-9]+)$")
+COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
 
 
 def subject(row):
@@ -243,6 +266,15 @@ def selftest():
                                   ("globe-b", "label_overlap", "pass")), entries, True)
     check("negative: a known failure and a wall-clock one pass the run",
           v["ok"] and len(v["known"]) == 1 and len(v["wall_clock"]) == 1)
+    # Order 2136: the load walk's own wall-clock rules (load_walk.rs's
+    # WALL_CLOCK_RULES) are counted here too, not judged as NEW.
+    for rule in ("input_never_waits", "settle_draw_in_bound"):
+        r = rows(("", rule, "FAIL"))
+        v = judge("load-walk", r, entries, True)
+        mark("load-walk", r, v)
+        check(f"negative: a load-walk {rule} FAIL is counted as wall-clock, not NEW",
+              v["ok"] and not v["new"] and len(v["wall_clock"]) == 1
+              and r[0]["ratchet"] == "wall-clock")
     v = judge("render-walk", rows(("globe-a", "label_overlap", "FAIL"),
                                   ("globe-b", "label_overlap", "FAIL")), entries, True)
     check("a new failure fails the run", not v["ok"] and v["new"] == [("render-walk", "label_overlap", "globe-b")])
@@ -279,6 +311,18 @@ def selftest():
         check("negative: scripts/walk-known-failures.tsv parses", True)
     except ListError as e:
         check(f"negative: scripts/walk-known-failures.tsv parses ({e})", False)
+    with tempfile.TemporaryDirectory() as d:
+        rs = os.path.join(d, "load_walk.rs")
+        with open(rs, "w") as f:
+            f.write("pub const OTHER: [&str; 1] = [\"input_never_waits\"];\n")
+        try:
+            rust_wall_clock(rs)
+            check("a load_walk.rs without WALL_CLOCK_RULES is refused", False)
+        except ListError:
+            check("a load_walk.rs without WALL_CLOCK_RULES is refused", True)
+        with open(rs, "w") as f:
+            f.write("pub const WALL_CLOCK_RULES: [&str; 2] = [\"a_rule\", \"b_rule\"];\n")
+        check("negative: WALL_CLOCK_RULES is read by name", rust_wall_clock(rs) == {"a_rule", "b_rule"})
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "known.tsv")
         r = rows(("globe-a", "label_overlap", "FAIL"), ("", "screen_first", "FAIL"), ("", "frame_p95", "FAIL"))
