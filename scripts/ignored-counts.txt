@@ -255,6 +255,18 @@
 1    -p loquax --test mailbox_mesh
 
 # 0 -> 2 (2026-11-28, order 2058): the globe on Lew's lived-in store.
+# picture::tests::the_globe_draws_a_region_into_an_area_that_holds_its_whole_box
+# (warped_area bounds eight warped points of a region's box and cuts the
+# curved rest off along straight edges) and
+# picture::tests::the_globe_reads_its_regions_on_a_grid_that_reaches_the_limb
+# (grid_of reads a region's tiles on a Mercator window the size of the
+# frame, short of the hemisphere the globe shows) are the red reproducers
+# of defects whose fix is its own order. Red by design until then; the fix
+# order removes each #[ignore] and this line.
+# Run by hand: cargo test -p loquax --features picture --lib -- --ignored the_globe_
+2    -p loquax --lib
+
+# 0 -> 2 (2026-11-28, order 2058): the globe on Lew's lived-in store.
 # a_jagged_ring_at_the_horizon_is_not_filled_round_the_disk (Blend::globe_ring
 # closes a ring that crosses the horizon several times the long way round
 # the limb, and the area fills the whole disk) and

@@ -3238,4 +3238,122 @@ pub(crate) mod tests {
         assert_eq!(said.len(), 1, "one line per file and cause: {said:?}");
         assert_eq!(said[0].0, "auto-gone.lmr");
     }
+
+    /// The facing points of `bounds` on `blend`, every 2 degrees, that
+    /// land in the frame: where the box's data belongs on the globe.
+    fn facing_in_frame(blend: &Blend, bounds: &Bounds) -> Vec<(f64, f64, World)> {
+        use leviculum_map::mercator::{project, LatLon};
+        let (w, h) = blend.size();
+        let deg = |e7: i32| f64::from(e7) / 1e7;
+        let mut seen = Vec::new();
+        let mut lat = deg(bounds.south) + 1.0;
+        while lat < deg(bounds.north) {
+            let mut lon = deg(bounds.west) + 1.0;
+            while lon < deg(bounds.east) {
+                let g = project(LatLon::from_degrees(lat, lon));
+                let (x, y) = blend.to_screen(g);
+                let inside = x >= 0.0 && y >= 0.0 && x < f64::from(w) && y < f64::from(h);
+                if blend.facing(g) && inside {
+                    seen.push((lat, lon, g));
+                }
+                lon += 2.0;
+            }
+            lat += 2.0;
+        }
+        seen
+    }
+
+    /// Order 2058, cut class 1: the screen area a region is drawn into on
+    /// the globe holds every facing point of its box. Lew's store holds
+    /// the quadrant `auto-0_0_1799999999_850511288-z1-4.lmr` (0 to 180 E,
+    /// 0 to 85 N); on his portrait window at the globe's floor, turned to
+    /// 70 N 30 E, [`warped_area`] bounds the eight warped points of the
+    /// box (its corners and edge midpoints) and the curved edges bulge
+    /// past them: the area came out x 300 to 1127, and the walk's
+    /// picture showed China's roads and coast cut off along x 1127 and
+    /// x 300 by straight vertical edges. 489 of the box's facing points
+    /// (2-degree grid) fell outside, the first at 1 N 1 E.
+    #[test]
+    #[ignore = "order 2058: red until the fix order; run with --ignored"]
+    fn the_globe_draws_a_region_into_an_area_that_holds_its_whole_box() {
+        use leviculum_map::mercator::{project, LatLon};
+        let (w, h) = (1206u32, 2066u32);
+        let blend = Blend::new(project(LatLon::from_degrees(70.0, 30.0)), 3.888, w, h);
+        assert_eq!(blend.t(), 0.0, "the globe itself");
+        let quadrant = Bounds {
+            west: 0,
+            south: 0,
+            east: 1_799_999_999,
+            north: 850_511_288,
+        };
+        let (aux, warp) = blend_grid(&blend);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let frame = RgbaFrame::new(&mut rgba, w, h).expect("frame");
+        let area = warped_area(aux.area_of(&quadrant), &warp, &frame);
+        let seen = facing_in_frame(&blend, &quadrant);
+        assert!(
+            seen.len() > 1000,
+            "the quadrant faces the eye: {}",
+            seen.len()
+        );
+        let outside: Vec<(f64, f64)> = seen
+            .iter()
+            .filter(|(_, _, g)| {
+                let (x, y) = blend.to_screen(*g);
+                !area.contains(Point::new(x as i32, y as i32))
+            })
+            .map(|&(lat, lon, _)| (lat, lon))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{} of {} facing points outside the drawn area {area:?}, first {:?}",
+            outside.len(),
+            seen.len(),
+            outside.first()
+        );
+    }
+
+    /// Order 2058, cut class 2: the grid a globe frame reads its region
+    /// tiles on reaches every point the globe shows. [`grid_of`] sizes it
+    /// as the frame's pixels times the blend's unit, the Mercator window
+    /// the same pixels show at the centre's scale; the globe shows the
+    /// whole hemisphere. Turned to the equator at 90 E at the floor of a
+    /// square 1206 pixel window it reached 32.6 to 147.4 E and 49.7 S to
+    /// 49.7 N, and `read_view` read no tile beyond: 2418 of the 3868 facing
+    /// points (2-degree grid) of the quadrant 0 to 180 E, 0 to 85 N lay
+    /// outside it, and the probe's picture showed the quadrant's data
+    /// stop at a straight edge near 50 N with the outline above it.
+    #[test]
+    #[ignore = "order 2058: red until the fix order; run with --ignored"]
+    fn the_globe_reads_its_regions_on_a_grid_that_reaches_the_limb() {
+        use leviculum_map::mercator::{project, unproject, LatLon};
+        let blend = Blend::new(project(LatLon::from_degrees(0.0, 90.0)), 3.888, 1206, 1206);
+        assert_eq!(blend.t(), 0.0, "the globe itself");
+        let quadrant = Bounds {
+            west: 0,
+            south: 0,
+            east: 1_799_999_999,
+            north: 850_511_288,
+        };
+        let (aux, _) = grid_of(&blend);
+        let reach = aux.bounds();
+        let seen = facing_in_frame(&blend, &quadrant);
+        assert!(
+            seen.len() > 1000,
+            "the quadrant faces the eye: {}",
+            seen.len()
+        );
+        let outside: Vec<(f64, f64)> = seen
+            .iter()
+            .filter(|(_, _, g)| !reach.contains(unproject(*g)))
+            .map(|&(lat, lon, _)| (lat, lon))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{} of {} facing points beyond the grid {reach:?}, first {:?}",
+            outside.len(),
+            seen.len(),
+            outside.first()
+        );
+    }
 }
