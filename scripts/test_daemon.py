@@ -2259,12 +2259,18 @@ class TestDaemon:
             link = self.lxmf_router.outbound_propagation_link
             if link is None:
                 return {"result": []}
+            # Only requests that drive a sync are reported: the list and get
+            # requests carry a response callback (LXMRouter.py:514-519,
+            # :1590-1595). The confirm-purge request of a finished sync has
+            # none (:1632-1638) and is sent before PR_COMPLETE, so a dropped
+            # response to it stalls nothing and must not read as a stall.
             handled = getattr(link, "_lev_handled_response_ids", set())
             return {"result": [
                 receipt.request_id.hex()
                 for receipt in list(link.pending_requests)
                 if receipt.request_id in handled
                 and receipt.status == RNS.RequestReceipt.SENT
+                and receipt.callbacks.response is not None
             ]}
 
         elif method == "lxmf_hold_request_registration":

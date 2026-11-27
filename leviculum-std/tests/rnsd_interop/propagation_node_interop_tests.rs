@@ -522,7 +522,14 @@ async fn upload_and_drain(force_dropped_response: bool) {
 /// `request_timed_out` removes only a DELIVERED one (`Link.py:1426-1429`).
 /// Ids already stranded before this sync belong to an earlier one, so they
 /// are known from the start and never count here, else every later sync
-/// on the same link would sync again for the old loss.
+/// on the same link would sync again for the old loss. The snapshot, and
+/// every later read, covers only the requests that drive a sync: the list
+/// request (`LXMRouter.py:514-519`) and the get request (`:1590-1595`),
+/// the two that carry a response callback. The confirm-purge request of
+/// a finished sync (`:1632-1638`) carries none and is never reported
+/// (`scripts/test_daemon.py`, `lxmf_propagation_stranded`), so a dropped
+/// response to it, which stalls nothing, is never read as a fresh stall,
+/// however late the previous round's confirm response is handled.
 ///
 /// A sync the reference never started is not mistaken for a finished one.
 /// With a link that exists but is not ACTIVE,

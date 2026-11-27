@@ -2848,6 +2848,8 @@ impl TestDaemon {
     /// SENT although it already handled a response for them: responses the
     /// reference dropped because they arrived before it registered the
     /// request (`scripts/test_daemon.py`, `lxmf_propagation_stranded`).
+    /// Only requests that drive a sync (list and get) are reported, never a
+    /// confirm-purge.
     pub async fn lxmf_propagation_stranded(&self) -> Result<Vec<String>, HarnessError> {
         let result = self
             .query("lxmf_propagation_stranded", serde_json::json!({}))
