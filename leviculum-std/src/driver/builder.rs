@@ -102,7 +102,8 @@ pub struct ReticulumNodeBuilder {
     /// `ReticulumNode::start()`.
     core_processor: Option<Box<dyn CoreProcessor>>,
     /// The host RAM the transport tables are fitted to; `None` reads
-    /// `/proc/meminfo` (order 1586, [`Self::host_ram_bytes`]).
+    /// `/proc/meminfo` and the process's cgroup limit (order 1586, LV-1014,
+    /// [`Self::host_ram_bytes`]).
     host_ram_explicit: Option<Option<u64>>,
 }
 
@@ -811,7 +812,9 @@ impl ReticulumNodeBuilder {
 
     /// The host RAM the transport tables are fitted to, in bytes (order
     /// 1586, [`crate::table_budget::fit`]); `None` fits nothing and keeps
-    /// the profile's ceilings. Unset, the builder reads `/proc/meminfo`.
+    /// the profile's ceilings. Unset, the builder takes the smaller of
+    /// `/proc/meminfo`'s `MemTotal` and the process's cgroup v2 limit
+    /// ([`crate::proc_memory::memory_limit`], LV-1014).
     ///
     /// For a test that asserts a ceiling, so its verdict does not depend on
     /// the RAM of the host it runs on, and for an embedder that knows its
@@ -1051,16 +1054,23 @@ impl ReticulumNodeBuilder {
         // it holds the network's tables and answers its path requests. The
         // config it read is the instance's own, sized for the instance.
         //
-        // Before that, the profile is fitted to the host's RAM and the
-        // config's own ceilings are written over it as they stand (order
-        // 1586, `table_budget`).
-        let host_ram = self
-            .host_ram_explicit
-            .unwrap_or_else(crate::proc_memory::host_ram_bytes);
+        // Before that, the profile is fitted to the memory the process may
+        // use and the config's own ceilings are written over it as they
+        // stand (order 1586, `table_budget`). That memory is the host's RAM
+        // or, below it, the limit of the process's cgroup: a service with
+        // `MemoryHigh=160M` on a 30 GB host must not size its tables from
+        // the 30 GB (LV-1014).
+        let memory = match self.host_ram_explicit {
+            Some(ram) => ram.map(|bytes| crate::proc_memory::MemoryLimit {
+                bytes,
+                source: crate::proc_memory::MemorySource::MemTotal,
+            }),
+            None => crate::proc_memory::memory_limit(),
+        };
         let fitted = crate::table_budget::fit(
             config.reticulum.profile_caps(),
             crate::storage::FILE_STORAGE_PACKET_HASH_CAP,
-            host_ram,
+            memory.map(|memory| memory.bytes),
         );
         let client = self.connect_instance_name.is_some();
         let (table_caps, packet_hash_cap) = client_table_caps(
@@ -1071,7 +1081,7 @@ impl ReticulumNodeBuilder {
                 .max_packet_hashes
                 .unwrap_or(fitted.packet_hash_cap),
         );
-        log_table_budget(&fitted, &table_caps, packet_hash_cap, client);
+        log_table_budget(&fitted, memory, &table_caps, packet_hash_cap, client);
         let storage = Storage::new_with_limits(&storage_path, table_caps, packet_hash_cap)?;
         let clock = SystemClock::new();
         // Align the LoRa airtime bucket's anchor with Transport's
@@ -1435,6 +1445,7 @@ fn hex_full(hash: &[u8]) -> String {
 /// config's own ceilings ask for more than the host's share (order 1586).
 fn log_table_budget(
     fitted: &crate::table_budget::TableBudget,
+    memory: Option<crate::proc_memory::MemoryLimit>,
     caps: &TableCaps,
     packet_hash_cap: usize,
     client: bool,
@@ -1442,15 +1453,15 @@ fn log_table_budget(
     let mb = |bytes: u64| bytes / 1_000_000;
     let modelled = crate::table_budget::modelled_bytes(caps, packet_hash_cap);
     let role = if client { "local client" } else { "node" };
-    match fitted.budget_bytes() {
-        Some(budget) => {
+    match (fitted.budget_bytes(), memory) {
+        (Some(budget), Some(memory)) => {
             tracing::info!(
                 "Transport tables ({role}): at most {} MB modelled of a {} MB share \
-                 (1/{} of {} MB RAM){}; identities {}, paths {}, destinations {}",
+                 (1/{} of {}){}; identities {}, paths {}, destinations {}",
                 mb(modelled),
                 mb(budget),
                 crate::table_budget::RAM_SHARE_DIVISOR,
-                mb(fitted.ram_bytes.unwrap_or(0)),
+                memory.describe(),
                 if fitted.scaled() {
                     format!(", profile of {} MB scaled to fit", mb(fitted.profile_bytes))
                 } else {
@@ -1463,13 +1474,14 @@ fn log_table_budget(
             if modelled > budget {
                 tracing::warn!(
                     "Transport tables: the configured ceilings model {} MB, more than \
-                     the {} MB share of this host's RAM; they are kept as written",
+                     the {} MB share of {}; they are kept as written",
                     mb(modelled),
                     mb(budget),
+                    memory.describe(),
                 );
             }
         }
-        None => tracing::info!(
+        _ => tracing::info!(
             "Transport tables ({role}): at most {} MB modelled, host RAM unknown; \
              identities {}, paths {}, destinations {}",
             mb(modelled),

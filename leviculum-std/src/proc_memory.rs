@@ -535,9 +535,267 @@ pub fn host_ram_bytes() -> Option<u64> {
         .and_then(parse_mem_total)
 }
 
+/// Where the memory figure the transport tables are sized from comes from
+/// (LV-1014).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemorySource {
+    /// `MemTotal` of `/proc/meminfo`: no cgroup limit below it.
+    MemTotal,
+    /// The named file (`memory.max` or `memory.high`) of the process's
+    /// cgroup v2, or of one of its ancestors.
+    Cgroup(&'static str),
+}
+
+/// The memory a process may use, in bytes, and where the figure comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryLimit {
+    pub bytes: u64,
+    pub source: MemorySource,
+}
+
+impl MemoryLimit {
+    /// The figure as a start log line names it: "the cgroup's memory.high
+    /// 167 MB" or "32212 MB RAM".
+    pub fn describe(&self) -> String {
+        let mb = self.bytes / 1_000_000;
+        match self.source {
+            MemorySource::MemTotal => format!("{mb} MB RAM"),
+            MemorySource::Cgroup(file) => format!("the cgroup's {file} {mb} MB"),
+        }
+    }
+}
+
+/// Where the cgroup v2 hierarchy is mounted.
+const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
+
+/// The cgroup v2 path of a `/proc/self/cgroup` text: the `0::` line,
+/// `None` on a v1-only hierarchy.
+fn cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim)
+}
+
+/// A `memory.max` or `memory.high` text in bytes; `max` and anything
+/// unreadable are no limit.
+fn parse_cgroup_limit(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
+}
+
+/// The smallest `memory.max` or `memory.high` on the path from the cgroup
+/// of `proc_self_cgroup` up to the hierarchy's root: a limit on the slice a
+/// service runs in binds the service as well. `read` returns a file's text.
+fn cgroup_memory_limit(
+    proc_self_cgroup: &str,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+) -> Option<MemoryLimit> {
+    let path = cgroup_v2_path(proc_self_cgroup)?;
+    let mut dir = std::path::PathBuf::from(CGROUP_V2_ROOT);
+    let mut dirs = vec![dir.clone()];
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        dir.push(part);
+        dirs.push(dir.clone());
+    }
+    dirs.iter()
+        .flat_map(|dir| ["memory.max", "memory.high"].map(|file| (dir.join(file), file)))
+        .filter_map(|(path, file)| {
+            let bytes = read(&path).as_deref().and_then(parse_cgroup_limit)?;
+            Some(MemoryLimit {
+                bytes,
+                source: MemorySource::Cgroup(file),
+            })
+        })
+        .min_by_key(|limit| limit.bytes)
+}
+
+/// The memory the process may use: the smaller of `MemTotal` and the
+/// limit of its cgroup v2 (LV-1014), from the texts of `/proc/meminfo` and
+/// `/proc/self/cgroup` and a reader for the cgroup's files. No cgroup, a
+/// v1 hierarchy or no limit leave `MemTotal`.
+pub fn memory_limit_via(
+    meminfo: Option<&str>,
+    proc_self_cgroup: Option<&str>,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+) -> Option<MemoryLimit> {
+    let mem_total = meminfo.and_then(parse_mem_total).map(|bytes| MemoryLimit {
+        bytes,
+        source: MemorySource::MemTotal,
+    });
+    let cgroup = proc_self_cgroup.and_then(|text| cgroup_memory_limit(text, read));
+    match (mem_total, cgroup) {
+        (Some(total), Some(cgroup)) if cgroup.bytes < total.bytes => Some(cgroup),
+        (Some(total), _) => Some(total),
+        (None, cgroup) => cgroup,
+    }
+}
+
+/// The memory this process may use ([`memory_limit_via`] on the live
+/// files): what lnsd sizes its transport tables from.
+pub fn memory_limit() -> Option<MemoryLimit> {
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).ok();
+    memory_limit_via(
+        read(std::path::Path::new("/proc/meminfo")).as_deref(),
+        read(std::path::Path::new("/proc/self/cgroup")).as_deref(),
+        read,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LV-1014: the fixtures of a host with 30 GB RAM, lnsd in a cgroup v2
+    /// scope below `user.slice`.
+    const MEMINFO_30G: &str = "MemTotal:       31457280 kB\nMemFree: 1 kB\n";
+    const CGROUP_V2: &str = "0::/user.slice/user-1000.slice/run-r1.scope\n";
+    const MIB_160: u64 = 160 * 1024 * 1024;
+
+    fn cgroup_files<'a>(
+        files: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&std::path::Path) -> Option<String> + 'a {
+        move |path| {
+            files
+                .iter()
+                .find(|(name, _)| std::path::Path::new(name) == path)
+                .map(|(_, text)| (*text).to_string())
+        }
+    }
+
+    /// LV-1014: a `memory.high` of 160 MiB on lnsd's own cgroup is the
+    /// memory its tables are sized from, not the host's 30 GB.
+    #[test]
+    fn a_cgroup_memory_high_bounds_the_memory_below_mem_total() {
+        let files = cgroup_files(&[
+            (
+                "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.high",
+                "167772160\n",
+            ),
+            (
+                "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.max",
+                "max\n",
+            ),
+        ]);
+        let limit = memory_limit_via(Some(MEMINFO_30G), Some(CGROUP_V2), files).expect("a limit");
+        assert_eq!(limit.bytes, MIB_160);
+        assert_eq!(limit.source, MemorySource::Cgroup("memory.high"));
+        assert_eq!(limit.describe(), "the cgroup's memory.high 167 MB");
+    }
+
+    /// The smaller of `memory.max` and `memory.high` wins, and a limit on
+    /// an ancestor cgroup (the slice a service runs in) binds as well.
+    #[test]
+    fn the_smallest_cgroup_limit_on_the_path_wins() {
+        let files = cgroup_files(&[
+            (
+                "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.high",
+                "500000000\n",
+            ),
+            (
+                "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.max",
+                "400000000\n",
+            ),
+            ("/sys/fs/cgroup/user.slice/memory.high", "300000000\n"),
+        ]);
+        let limit = memory_limit_via(Some(MEMINFO_30G), Some(CGROUP_V2), files).expect("a limit");
+        assert_eq!(limit.bytes, 300_000_000);
+        assert_eq!(limit.source, MemorySource::Cgroup("memory.high"));
+        let files = cgroup_files(&[(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.max",
+            "400000000\n",
+        )]);
+        let limit = memory_limit_via(Some(MEMINFO_30G), Some(CGROUP_V2), files).expect("a limit");
+        assert_eq!(limit.bytes, 400_000_000);
+        assert_eq!(limit.source, MemorySource::Cgroup("memory.max"));
+    }
+
+    /// `max` on every file is no limit: `MemTotal` as before LV-1014.
+    #[test]
+    fn a_cgroup_without_a_limit_keeps_mem_total() {
+        let files = cgroup_files(&[
+            (
+                "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.high",
+                "max\n",
+            ),
+            (
+                "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.max",
+                "max\n",
+            ),
+        ]);
+        let limit = memory_limit_via(Some(MEMINFO_30G), Some(CGROUP_V2), files).expect("a limit");
+        assert_eq!(limit.bytes, 31_457_280 * 1024);
+        assert_eq!(limit.source, MemorySource::MemTotal);
+        assert_eq!(limit.describe(), "32212 MB RAM");
+    }
+
+    /// A limit above the host's RAM does not raise the figure.
+    #[test]
+    fn a_cgroup_limit_above_mem_total_keeps_mem_total() {
+        let files = cgroup_files(&[(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.max",
+            "99999999999999\n",
+        )]);
+        let limit = memory_limit_via(Some(MEMINFO_30G), Some(CGROUP_V2), files).expect("a limit");
+        assert_eq!(limit.source, MemorySource::MemTotal);
+    }
+
+    /// Missing or unreadable cgroup files, a cgroup v1 hierarchy, no
+    /// `/proc/self/cgroup` at all: `MemTotal` as before LV-1014.
+    #[test]
+    fn missing_files_v1_and_no_cgroup_keep_mem_total() {
+        let none = |_: &std::path::Path| None;
+        let mem_total = Some(MemoryLimit {
+            bytes: 31_457_280 * 1024,
+            source: MemorySource::MemTotal,
+        });
+        assert_eq!(
+            memory_limit_via(Some(MEMINFO_30G), Some(CGROUP_V2), none),
+            mem_total
+        );
+        assert_eq!(memory_limit_via(Some(MEMINFO_30G), None, none), mem_total);
+        let v1 = "12:memory:/user.slice\n1:name=systemd:/user.slice\n";
+        let v1_files = cgroup_files(&[
+            (
+                "/sys/fs/cgroup/memory/user.slice/memory.limit_in_bytes",
+                "1000\n",
+            ),
+            ("/sys/fs/cgroup/user.slice/memory.max", "1000\n"),
+        ]);
+        assert_eq!(
+            memory_limit_via(Some(MEMINFO_30G), Some(v1), v1_files),
+            mem_total
+        );
+        let garbage = cgroup_files(&[(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.max",
+            "lots\n",
+        )]);
+        assert_eq!(
+            memory_limit_via(Some(MEMINFO_30G), Some(CGROUP_V2), garbage),
+            mem_total
+        );
+        assert_eq!(memory_limit_via(None, None, none), None);
+    }
+
+    /// No `/proc/meminfo` but a cgroup limit: the limit alone.
+    #[test]
+    fn a_cgroup_limit_without_meminfo_is_the_limit() {
+        let files = cgroup_files(&[(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/run-r1.scope/memory.max",
+            "400000000\n",
+        )]);
+        let limit = memory_limit_via(None, Some(CGROUP_V2), files).expect("a limit");
+        assert_eq!(limit.bytes, 400_000_000);
+    }
+
+    /// A process in the root cgroup (`0::/`) reads the root's files, which
+    /// a cgroup namespace (a container) gives its own limit.
+    #[test]
+    fn the_namespace_root_cgroup_is_read() {
+        let files = cgroup_files(&[("/sys/fs/cgroup/memory.max", "268435456\n")]);
+        let limit = memory_limit_via(Some(MEMINFO_30G), Some("0::/\n"), files).expect("a limit");
+        assert_eq!(limit.bytes, 268_435_456);
+        assert_eq!(limit.source, MemorySource::Cgroup("memory.max"));
+    }
 
     const STATUS: &str = "Name:\tlnsd\n\
         VmPeak:\t 1900000 kB\n\
