@@ -423,6 +423,33 @@ mod tests {
     }
 
     #[test]
+    fn test_current_boundaries_are_strict() {
+        // A first-part rate exactly at the fast threshold does not open FAST.
+        let mut ws = WindowState::new();
+        ws.on_round_complete(WindowPolicy::Current, sample(FAST_RATE_THRESHOLD));
+        assert_eq!(ws.window_max(), RESOURCE_WINDOW_MAX_SLOW);
+        // Growth stops at window_max: the mid tier never lets it pass SLOW.
+        for _ in 0..120 {
+            ws.on_round_complete(WindowPolicy::Current, sample(SLOW_RATE_THRESHOLD));
+            assert!(
+                ws.window() <= RESOURCE_WINDOW_MAX_SLOW,
+                "window {}",
+                ws.window()
+            );
+        }
+        assert_eq!(ws.window(), RESOURCE_WINDOW_MAX_SLOW);
+        // A window grown past SLOW under FAST is clamped back to SLOW when a
+        // rate between the very-slow and slow thresholds drops the tier.
+        let mut ws = WindowState::new();
+        while ws.window() <= RESOURCE_WINDOW_MAX_SLOW {
+            ws.on_round_complete(WindowPolicy::Current, sample(FAST_RATE_THRESHOLD + 1));
+        }
+        ws.on_round_complete(WindowPolicy::Current, sample(VERY_SLOW_RATE_THRESHOLD));
+        assert_eq!(ws.window_max(), RESOURCE_WINDOW_MAX_SLOW);
+        assert_eq!(ws.window(), RESOURCE_WINDOW_MAX_SLOW);
+    }
+
+    #[test]
     fn test_current_mid_tier_keeps_window_max() {
         let mut ws = WindowState::new();
         ws.on_round_complete(WindowPolicy::Current, sample(FAST_RATE_THRESHOLD + 1));
@@ -554,6 +581,17 @@ mod tests {
         // Capped below the window, it can no longer grow.
         ws.on_round_complete(WindowPolicy::PythonLike, round_sample(RATE_VERY_SLOW - 1));
         assert_eq!(ws.window(), RESOURCE_WINDOW_INITIAL + 2);
+    }
+
+    #[test]
+    fn test_pythonlike_very_slow_tier_is_strict() {
+        // Round goodput exactly at RATE_VERY_SLOW does not count toward the
+        // very-slow tier.
+        let mut ws = WindowState::new();
+        for _ in 0..(VERY_SLOW_RATE_ROUNDS + 2) {
+            ws.on_round_complete(WindowPolicy::PythonLike, round_sample(RATE_VERY_SLOW));
+        }
+        assert_eq!(ws.window_max(), RESOURCE_WINDOW_MAX_SLOW);
     }
 
     #[test]
