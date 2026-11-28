@@ -161,45 +161,130 @@ fn port_zero_binds_never_get_a_held_number() {
 
 /// The same for outgoing connects. Linux gives `bind(0)` odd numbers and
 /// `connect` even ones, so ports held by [`HeldPort::new`] are never in a
-/// connect's way whatever the kernel does; this test holds the even numbers
-/// right ahead of where the connects to one target are going, by
+/// connect's way whatever the kernel does; this test holds the 512 even
+/// numbers right ahead of where the connects to one target are going, by
 /// [`HeldPort::at`], and makes 1 000 of them. With the holds dropped and
 /// their numbers kept, this test is red. It also asserts that some connect
-/// landed inside the held window (`start ..= start + 1026`): on a kernel
+/// passed over a held number on its way from the previous one: on a kernel
 /// that picked ports elsewhere the holds were never in the way and the test
 /// would prove nothing.
+///
+/// The held numbers wrap at the end of the ephemeral range as the connects
+/// do, and the check does not ask for a landing inside the window: the only
+/// even number a connect from the window's start could land on inside it is
+/// the window's last one, and a stranger's bind there or a window past the
+/// range's end turned this test red at cab93b38 with no held number taken.
 #[test]
 fn outgoing_connects_never_get_a_held_number() {
+    connects_skip_the_holds(Setup::AsTheKernelPicks);
+}
+
+/// The window ahead of the connects runs past the end of the ephemeral
+/// range: the kernel wraps the connects to its start, so the holds must
+/// follow them there (red at cab93b38 three times in 25 runs, each with the
+/// window's start within 1 026 of 60 999).
+#[test]
+fn outgoing_connects_never_get_a_held_number_at_the_range_end() {
+    connects_skip_the_holds(Setup::AtTheRangeEnd);
+}
+
+/// A stranger holds the first number past the held window, the one even
+/// number a connect from inside the window would otherwise land on: the
+/// connects land further on, and they still passed over the holds.
+#[test]
+fn outgoing_connects_never_get_a_held_number_past_a_strangers_bind() {
+    connects_skip_the_holds(Setup::StrangerPastTheWindow);
+}
+
+/// Where the held window starts, and what else holds a port.
+#[derive(Clone, Copy, PartialEq)]
+enum Setup {
+    /// Where the kernel puts the first connect to a fresh target.
+    AsTheKernelPicks,
+    /// Within 256 numbers of the ephemeral range's end, reached by dialing
+    /// the target until its connects get there.
+    AtTheRangeEnd,
+    /// As the kernel picks, with the number right past the window bound by
+    /// someone else.
+    StrangerPastTheWindow,
+}
+
+/// Linux's ephemeral range as `ip_local_port_range` gives it, both ends
+/// inclusive.
+fn ephemeral_range() -> (u16, u16) {
+    let text = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .expect("ip_local_port_range");
+    let mut ends = text
+        .split_whitespace()
+        .map(|n| n.parse::<u16>().expect("a port"));
+    let low = ends.next().expect("the low end");
+    let high = ends.next().expect("the high end");
+    (low, high)
+}
+
+/// One dial to `to`, accepted and closed; the dial's local port.
+fn dial(target: &TcpListener, to: std::net::SocketAddr) -> u16 {
+    let dial = TcpStream::connect(to).expect("a dial");
+    let port = dial.local_addr().expect("addr").port();
+    drop(target.accept().expect("accept"));
+    drop(dial);
+    port
+}
+
+fn connects_skip_the_holds(setup: Setup) {
     use std::collections::HashSet;
+    let (low, high) = ephemeral_range();
+    // The kernel scans `low..=high` rounded down to an even count of numbers
+    // (`__inet_hash_connect`), and wraps there.
+    let span = (u32::from(high) + 1 - u32::from(low)) & !1;
+    let offset = |port: u16| (u32::from(port) + span - u32::from(low)) % span;
+    let port_at =
+        |offset: u32| u16::try_from(u32::from(low) + offset % span).expect("a port in the range");
     let target = TcpListener::bind("127.0.0.1:0").expect("a dial target");
     let to = target.local_addr().expect("addr");
-    let probe = TcpStream::connect(to).expect("a probe dial");
-    let start = probe.local_addr().expect("addr").port();
-    drop(target.accept().expect("accept the probe"));
-    drop(probe);
-    let held: Vec<HeldPort> = (1..=512u16)
-        .filter_map(|step| start.checked_add(2 * step))
+    let mut start = dial(&target, to);
+    if setup == Setup::AtTheRangeEnd {
+        let mut dials = 0u32;
+        while offset(start) < span - 256 {
+            dials += 1;
+            assert!(dials < 30_000, "the connects never reached the range end");
+            start = dial(&target, to);
+        }
+    }
+    let held: Vec<HeldPort> = (1..=512u32)
+        .map(|step| port_at(offset(start) + 2 * step))
         .filter_map(HeldPort::at)
         .collect();
     assert!(held.len() >= 64, "only {} ports held", held.len());
+    let _stranger = (setup == Setup::StrangerPastTheWindow)
+        .then(|| HeldPort::at(port_at(offset(start) + 2 * 513)))
+        .flatten();
     let numbers: HashSet<u16> = held.iter().map(HeldPort::port).collect();
-    let window = u32::from(start)..=u32::from(start) + 1026;
-    let mut in_window = 0u32;
+    // A held number lies on the way from `from` to `to` when it comes after
+    // `from` and before `to`, counting forward through the range's wrap.
+    let passes_a_hold = |from: u16, to: u16| {
+        let way = (offset(to) + span - offset(from)) % span;
+        numbers.iter().any(|&n| {
+            let at = (offset(n) + span - offset(from)) % span;
+            at > 0 && at < way
+        })
+    };
+    let mut previous = start;
+    let mut passed = 0u32;
     for draw in 0..1_000 {
-        let dial = TcpStream::connect(to).expect("a dial");
-        let port = dial.local_addr().expect("addr").port();
+        let port = dial(&target, to);
         assert!(
             !numbers.contains(&port),
             "outgoing connect {draw} got the held port {port}"
         );
-        if window.contains(&u32::from(port)) {
-            in_window += 1;
+        if passes_a_hold(previous, port) {
+            passed += 1;
         }
-        drop(target.accept().expect("accept"));
-        drop(dial);
+        previous = port;
     }
     assert!(
-        in_window > 0,
-        "no outgoing connect landed in the held window {window:?}: the holds were never in the way"
+        passed > 0,
+        "no outgoing connect passed over a held number (window from {start}, range \
+         {low}..={high}): the holds were never in the way"
     );
 }
