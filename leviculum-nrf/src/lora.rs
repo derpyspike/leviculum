@@ -983,8 +983,8 @@ fn lift_duty_hold(hold: &mut leviculum_queue_budget::HoldEdge, lt_used_ms: u32, 
 /// Peer-turn yield tunable: after this many consecutive empty post-TX ack
 /// windows, the sender stops draining its own queue for one bounded RX so the
 /// peer gets a guaranteed clear listening window to CSMA-backoff and send its
-/// REQ/ACK. A deep outgoing queue (adaptive's large receive window queues many
-/// parts) otherwise keeps the sender TXing back-to-back, never reaching the
+/// REQ/ACK. A deep outgoing queue (a large receive window: adaptive's at SF10
+/// until 2026-11-28, now capped at 4 there) keeps the sender TXing back-to-back, never reaching the
 /// queue-empty continuous-RX branch, so it never hears the peer's REQ and the
 /// transfer livelocks (#23 Bug B). 2 back-to-back empties is the smallest
 /// signal that the peer is not getting a turn; "current" drains fast and rarely

@@ -1108,6 +1108,35 @@ fn adaptive_holds_the_cap_on_timeout_at_342bps() {
     );
 }
 
+/// A part lost in the FIRST window at SF10 rates: the first part has
+/// already arrived and measured a first-part rate below
+/// VERY_SLOW_RATE_THRESHOLD, but no round has completed yet. The timeout
+/// must hold the window at the very-slow cap instead of shrinking it from 4
+/// to 3, exactly as it does once a round has engaged the cap: every round
+/// below the cap is one more REQ turnaround on a half-duplex carrier.
+#[test]
+fn adaptive_timeout_before_the_first_round_holds_the_cap_at_342bps() {
+    // Every third part is lost, so part 3 of the first window of 4 never
+    // arrives and the receiver times out before its first round completes.
+    let ad = run_transfer(WindowPolicy::Adaptive, 20480, 342, TURNAROUND_MS, Some(3));
+    let first = ad.timeout_window_pairs.first().copied();
+    assert_eq!(
+        first,
+        Some((RESOURCE_WINDOW_MAX_VERY_SLOW, RESOURCE_WINDOW_MAX_VERY_SLOW)),
+        "the first timeout must find the window at the cap and leave it there \
+         (pairs: {:?}, trajectory: {:?})",
+        ad.timeout_window_pairs,
+        ad.window_trajectory
+    );
+    assert!(
+        ad.timeout_window_pairs
+            .iter()
+            .all(|&(before, after)| after >= before.min(RESOURCE_WINDOW_MAX_VERY_SLOW)),
+        "no timeout may push the window below the cap (pairs: {:?})",
+        ad.timeout_window_pairs
+    );
+}
+
 /// Above the very-slow cap Adaptive keeps PythonLike's clean-link win: on a
 /// lossless 3000 B/s link the first-part rate clears VERY_SLOW_RATE_THRESHOLD,
 /// the cap stays disengaged, no timeout fires, and Adaptive reaches the same

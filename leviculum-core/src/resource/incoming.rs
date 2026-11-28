@@ -576,6 +576,8 @@ impl IncomingResource {
                     self.sdu as u64
                 };
                 self.eifr = bytes_per_part.saturating_mul(1000) / elapsed;
+                self.window_state
+                    .on_first_part_rate(self.window_policy, self.eifr);
             }
         }
 
