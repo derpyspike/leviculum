@@ -145,15 +145,8 @@ pub async fn pull_watching(
     budget: Duration,
     progress: &mut (dyn FnMut(UiEvent) + Send),
 ) -> PullEnd {
-    let ended = |result, cursor, settled, imported| PullEnd {
-        result,
-        cursor,
-        settled,
-        imported,
-        reach: super::board::Reach::Connected,
-    };
     let mut moved = |done: u64, total: u64| progress(UiEvent::PullProgress { done, total });
-    match super::client::pull_into_watching(
+    let pulled = super::client::pull_into_watching(
         outbox,
         &client.node,
         home,
@@ -162,15 +155,36 @@ pub async fn pull_watching(
         budget * 2,
         &mut moved,
     )
-    .await
-    {
+    .await;
+    pull_end(pulled, |entries| {
+        keep_imported(home, &client.public_key, entries)
+    })
+}
+
+/// How a pull that came back as `pulled` ends, with `keep` writing its
+/// imported history to the store. Imported history goes to the store
+/// before the cursor may pass it: one that cannot be kept is pulled again
+/// next time. The end's [`PullEnd::reach`] is the home's side of it
+/// ([`super::board::Reach::failed`]): a pull that failed on the way to the
+/// home is unreachable or refused, while one whose home answered stays
+/// connected even when keeping its history here failed (#232).
+fn pull_end(
+    pulled: Result<super::client::Pull, super::ask::HomeError>,
+    keep: impl FnOnce(&[Vec<u8>]) -> Result<usize, String>,
+) -> PullEnd {
+    let ended = |result, cursor, settled, imported| PullEnd {
+        result,
+        cursor,
+        settled,
+        imported,
+        reach: super::board::Reach::Connected,
+    };
+    match pulled {
         Ok(pull) => {
             if pull.imported.is_empty() {
                 return ended(Ok(pull.messages()), pull.cursor, pull.settled, 0);
             }
-            // Imported history goes to the store before the cursor may pass
-            // it: one that cannot be kept is pulled again next time.
-            match keep_imported(home, &client.public_key, &pull.imported) {
+            match keep(&pull.imported) {
                 Ok(new) => ended(Ok(pull.messages()), pull.cursor, pull.settled, new),
                 Err(error) => ended(Err(error), None, false, 0),
             }
@@ -618,5 +632,78 @@ pub fn keep_name(store: &mut Store, names: &crate::names::Names, destination: [u
     };
     if let Err(error) = store.save_name(destination, name) {
         crate::events::store_failed(&error.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home::ask::HomeError;
+    use crate::home::board::Reach;
+    use crate::home::client::Pull;
+    use crate::home::wire::Status;
+
+    /// A pull that brought `imported` history entries and nothing else.
+    fn pull_with(imported: Vec<Vec<u8>>) -> Pull {
+        Pull {
+            entries: imported.len(),
+            received: Vec::new(),
+            sent: Vec::new(),
+            names: Vec::new(),
+            imported,
+            cursor: Some(7),
+            settled: true,
+        }
+    }
+
+    fn never_kept(_: &[Vec<u8>]) -> Result<usize, String> {
+        panic!("nothing to keep")
+    }
+
+    /// A pull that found no path to the home ends unreachable (#232): the
+    /// screen says "Mailbox unreachable" only from this.
+    #[test]
+    fn a_pull_with_no_path_ends_with_an_unreachable_home() {
+        let end = pull_end(Err(HomeError::NoPath), never_kept);
+        assert_eq!(end.reach, Reach::Unreachable);
+        assert!(end.result.is_err());
+        assert_eq!(end.cursor, None);
+        let end = pull_end(Err(HomeError::Timeout), never_kept);
+        assert_eq!(end.reach, Reach::Unreachable);
+    }
+
+    /// A home that refused answered: the end says refused, not unreachable.
+    #[test]
+    fn a_refused_pull_ends_with_a_refusing_home() {
+        let end = pull_end(Err(HomeError::Refused(Status::NotAdmitted)), never_kept);
+        assert_eq!(end.reach, Reach::Refused(Status::NotAdmitted));
+        assert!(end.result.is_err());
+    }
+
+    /// A pull whose home answered and whose history could not be kept here
+    /// failed locally: the home is connected, the cursor stays.
+    #[test]
+    fn a_local_store_failure_after_an_answer_ends_with_a_connected_home() {
+        let end = pull_end(Ok(pull_with(vec![vec![1, 2, 3]])), |_| {
+            Err(String::from("seen store"))
+        });
+        assert_eq!(end.reach, Reach::Connected);
+        assert_eq!(end.result, Err(String::from("seen store")));
+        assert_eq!(end.cursor, None);
+        assert!(!end.settled);
+    }
+
+    /// A pull that came back and kept its history ends connected, with the
+    /// cursor to save and the count of what was kept.
+    #[test]
+    fn a_pull_that_came_back_ends_connected_with_its_cursor() {
+        let end = pull_end(Ok(pull_with(vec![vec![1], vec![2]])), |entries| {
+            Ok(entries.len())
+        });
+        assert_eq!(end.reach, Reach::Connected);
+        assert_eq!(end.result, Ok(0));
+        assert_eq!((end.cursor, end.settled, end.imported), (Some(7), true, 2));
+        let end = pull_end(Ok(pull_with(Vec::new())), never_kept);
+        assert_eq!((end.reach, end.imported), (Reach::Connected, 0));
     }
 }
