@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 use crate::constants::MTU;
-use crate::constants::{HEADER_MAXSIZE, HEADER_MINSIZE, MDU, TRUNCATED_HASHBYTES};
+use crate::constants::{HEADER_MAXSIZE, HEADER_MINSIZE, TRUNCATED_HASHBYTES};
 
 // Flag Byte Bit Masks
 // Bit layout: [ifac:1][header_type:1][context:1][transport:1][dest_type:2][packet_type:2]
@@ -307,12 +307,9 @@ pub struct Packet {
 
 /// Packet data storage
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // Inline variant intentional for no_std embedded use
 pub enum PacketData {
-    /// Borrowed data (for parsing)
+    /// The payload bytes, on the heap so a `Packet` stays small on the stack
     Owned(alloc::vec::Vec<u8>),
-    /// Fixed-size inline buffer for no_std
-    Inline { buffer: [u8; MDU], len: usize },
 }
 
 impl PacketData {
@@ -320,7 +317,6 @@ impl PacketData {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             PacketData::Owned(v) => v,
-            PacketData::Inline { buffer, len } => &buffer[..*len],
         }
     }
 
@@ -328,7 +324,6 @@ impl PacketData {
     pub fn len(&self) -> usize {
         match self {
             PacketData::Owned(v) => v.len(),
-            PacketData::Inline { len, .. } => *len,
         }
     }
 
@@ -712,6 +707,22 @@ pub fn build_proof_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `Packet` lives on the stack in every receive and send frame of the
+    /// boards, whose margin is a few KiB. Its payload is a `Vec` on the heap,
+    /// so the struct itself stays at header size plus one `Vec`; a payload
+    /// buffer inline in the struct (the old `PacketData::Inline`, an MDU
+    /// array) made every `Packet` about 460 bytes larger.
+    #[test]
+    fn packet_holds_its_payload_off_the_stack() {
+        extern crate std;
+        let size = core::mem::size_of::<Packet>();
+        std::println!("size_of::<Packet>() = {size}");
+        assert!(
+            size <= 128,
+            "size_of::<Packet>() = {size}: a payload buffer moved into the struct"
+        );
+    }
 
     /// `packet_hash` streams the hashable part instead of building it
     /// (513); the digest must stay the one over the built buffer for every
