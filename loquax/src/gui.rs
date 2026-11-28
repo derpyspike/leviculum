@@ -7196,14 +7196,38 @@ mod tests {
 
     /// [`long_chat`] with `n` one-line bubbles (1487).
     pub(super) fn long_chat_of(n: u32, w: u32, h: u32) -> App {
-        let model = long_chat_model_of(n);
         // The channel's receiver dropped: what the window tells the model
         // goes nowhere.
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(Frames::new(loquax::picture::Maps::default()), Some(tx));
         app.window = Size::new(w as f32, h as f32);
-        app.apply(Message::Seen(Box::new(seen_of(&model))));
+        app.apply(Message::Seen(Box::new(long_chat_seen_of(n))));
         app
+    }
+
+    /// What the window is shown of [`long_chat_model_of`]`(n)`, built once
+    /// a process: the model's clock is the events' own, so every build is
+    /// the same, and an unoptimised build of the 3000 takes 1.2 s, five
+    /// times over in [`bench`]'s gesture test alone.
+    fn long_chat_seen_of(n: u32) -> Seen {
+        use std::collections::HashMap;
+        use std::sync::OnceLock;
+        static BUILT: OnceLock<Mutex<HashMap<u32, Seen>>> = OnceLock::new();
+        BUILT
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(n)
+            .or_insert_with(|| seen_of(&long_chat_model_of(n)))
+            .clone()
+    }
+
+    /// The cached [`long_chat_seen_of`] is what a fresh build shows.
+    #[test]
+    fn the_long_chat_built_once_is_the_long_chat() {
+        let n = 40;
+        assert_eq!(long_chat_seen_of(n), seen_of(&long_chat_model_of(n)));
+        assert_eq!(long_chat_seen_of(n), seen_of(&long_chat_model_of(n)));
     }
 
     /// [`long_chat`]'s model: Anna's chat with 3000 more, open.
