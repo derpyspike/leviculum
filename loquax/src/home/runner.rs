@@ -672,6 +672,17 @@ mod tests {
         assert_eq!(end.reach, Reach::Unreachable);
     }
 
+    /// A home that answered with garbage or without the route counts as
+    /// unreachable (the decision in [`Reach::failed`]): the user can do
+    /// nothing different about it.
+    #[test]
+    fn a_garbled_or_unsupported_answer_ends_with_an_unreachable_home() {
+        let end = pull_end(Err(HomeError::Malformed), never_kept);
+        assert_eq!(end.reach, Reach::Unreachable);
+        let end = pull_end(Err(HomeError::Unsupported("/sync")), never_kept);
+        assert_eq!(end.reach, Reach::Unreachable);
+    }
+
     /// A home that refused answered: the end says refused, not unreachable.
     #[test]
     fn a_refused_pull_ends_with_a_refusing_home() {

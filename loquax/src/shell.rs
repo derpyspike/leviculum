@@ -1421,10 +1421,10 @@ impl Shell {
         }
         let pulled = end.result.is_ok();
         self.judge(&end);
-        if let Some(reach) = end.reach {
-            self.apply(UiEvent::HomeReach(reach));
-        }
-        self.apply(UiEvent::FetchDone(end.result.map_err(|e| e.to_string())));
+        self.apply(UiEvent::PullEnded {
+            reach: end.reach,
+            result: end.result.map_err(|e| e.to_string()),
+        });
         if pulled {
             self.ask_pages();
             if self.context.client.is_some() {

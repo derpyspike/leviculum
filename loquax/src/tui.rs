@@ -4936,8 +4936,13 @@ mod tests {
                     ..Default::default()
                 };
                 update(&mut model, UiEvent::Resize { width, height });
-                update(&mut model, UiEvent::HomeReach(Reach::Unreachable));
-                update(&mut model, UiEvent::FetchDone(Err("no path".into())));
+                update(
+                    &mut model,
+                    UiEvent::PullEnded {
+                        reach: Some(Reach::Unreachable),
+                        result: Err("no path".into()),
+                    },
+                );
                 let shot = screen(&model, width, height);
                 says(
                     &shot,

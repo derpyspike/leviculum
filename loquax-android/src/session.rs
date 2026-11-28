@@ -3045,7 +3045,7 @@ impl Inner {
         // the mailbox", "no new messages") would only say it twice.
         let pull_words = matches!(
             event,
-            UiEvent::FetchDone(_) | UiEvent::Run(PaletteCommand::Fetch)
+            UiEvent::FetchDone(_) | UiEvent::PullEnded { .. } | UiEvent::Run(PaletteCommand::Fetch)
         );
         let shown = redraws(&event);
         let toasts = self.model.toasts.len();
@@ -3455,7 +3455,12 @@ impl Inner {
             self.say(say);
         }
         let pulled = end.result.is_ok();
-        self.apply(UiEvent::FetchDone(end.result));
+        // The pull's judgement of the home goes with its end, in the one
+        // event the desktop sends too (#232): the core orders the two.
+        self.apply(UiEvent::PullEnded {
+            reach: Some(end.reach),
+            result: end.result,
+        });
         if pulled {
             self.ask_pages();
         }
@@ -5003,6 +5008,7 @@ fn redraws(event: &UiEvent) -> bool {
             | UiEvent::SendDone(_)
             | UiEvent::SendUnproven(_)
             | UiEvent::FetchDone(_)
+            | UiEvent::PullEnded { .. }
             | UiEvent::Open { .. }
             | UiEvent::Close
             | UiEvent::Write { .. }

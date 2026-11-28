@@ -520,8 +520,9 @@ mod tests {
             state(&model, Lang::En).as_deref(),
             Some("Loading older messages: 343 of 5646")
         );
-        // A facts refresh mid-sync (the shell rebuilds them from the
-        // link) does not stomp the count; one that says unreachable wins.
+        // A facts refresh mid-sync (the phone's session rebuilds them from
+        // its watching link, which says nothing of a pull's end) does not
+        // stomp the count; one that says unreachable wins.
         let facts = |word| {
             UiEvent::ProfileFacts(Box::new(ProfileFacts {
                 mailbox: Mailbox::Away {
@@ -541,8 +542,9 @@ mod tests {
         update(&mut model, UiEvent::FetchDone(Ok(0)));
         assert_eq!(state(&model, Lang::De), None);
         // A mailbox that stops answering mid-sync: the existing words, from
-        // the pull's judgement of the home, which the shell hands over
-        // before the fetch's end (#232).
+        // the pull's judgement of the home, which arrives with the pull's
+        // end in the one event every frontend sends for it (#232,
+        // `UiEvent::PullEnded`: the desktop shell and the phone's session).
         update(
             &mut model,
             UiEvent::PullProgress {
@@ -552,11 +554,10 @@ mod tests {
         );
         update(
             &mut model,
-            UiEvent::HomeReach(crate::home::board::Reach::Unreachable),
-        );
-        update(
-            &mut model,
-            UiEvent::FetchDone(Err(String::from("no route"))),
+            UiEvent::PullEnded {
+                reach: Some(crate::home::board::Reach::Unreachable),
+                result: Err(String::from("no route")),
+            },
         );
         assert_eq!(
             state(&model, Lang::De).as_deref(),

@@ -559,7 +559,10 @@ impl Reach {
     }
 
     /// What an ask that failed with `error` says of the home: refused, or
-    /// unreachable.
+    /// unreachable. A home that answered with garbage (`Malformed`) or
+    /// without the route (`Unsupported`) counts as unreachable too, because
+    /// the user can do nothing different about it than about a home that
+    /// does not answer, and the M9 shares this rule.
     pub fn failed(error: &HomeError) -> Self {
         match error {
             HomeError::Refused(status) => Self::Refused(*status),
