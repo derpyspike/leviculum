@@ -13,6 +13,10 @@ use loquax::home::upstream::{self, Way};
 #[path = "support/reach.rs"]
 mod reach;
 
+#[path = "support/held_port.rs"]
+mod held_port;
+
+use held_port::HeldPort;
 use reach::{active, entry, four_steps, four_steps_again, logs, wait_until, Mailbox, Phone, Relay};
 
 /// The rule as `mailbox run` asks it, against an instance name no daemon
@@ -28,8 +32,8 @@ fn decided(home: &std::path::Path) -> (Way, &'static str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_lnsd_the_mailbox_runs_mesh_on_two_entries_and_a_restart_keeps_it() {
     logs();
-    let one = Relay::start(&[]).await;
-    let two = Relay::start(&[]).await;
+    let (one, _one_peer, _one_ap) = held_relay().await;
+    let (two, _two_peer, _two_ap) = held_relay().await;
     let dir = tempfile::tempdir().expect("mailbox dir");
     // Only the entry list: no `mailbox_upstream`, so no daemon decides it.
     std::fs::write(
@@ -82,29 +86,27 @@ async fn without_lnsd_the_mailbox_runs_mesh_on_two_entries_and_a_restart_keeps_i
     two.stop().await;
 }
 
-/// The red of 2026-11-24 (order 2057, harness run at 643f480d) on demand.
-/// There the restarted mailbox bound its screens' listener on port 0 right
-/// after entry one stopped, the kernel handed it the port entry one's peer
-/// listener had just freed, and the mailbox's own node dialled entry one,
-/// reached its own screens' server, and called the rotation up on entry
-/// one: `HOME_RENDEZVOUS port=<one.peer> state="up" entry=0` 0.1 s after the
-/// restart, no `connection lost` after it, and entry two never dialled.
-/// Here the screens are put on that port on purpose. Red until the fix
-/// order; that order removes the `#[ignore]` and the census line.
+/// A restarted mailbox whose screens listen on the port the gone entry
+/// one's peer listener held still comes up on entry two. The mailbox's own
+/// node dials entry one's address, reaches its own screens' server there,
+/// and must not take that for entry one: `two.node` has to learn the home
+/// path. Red until the fix order: today the node calls the rotation up on
+/// entry one (`HOME_RENDEZVOUS port=<one.peer> state="up" entry=0`) and
+/// never dials entry two.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "order 2057: red until the fix order; run with --ignored"]
 async fn a_restarted_mailbox_whose_screens_get_the_gone_entrys_port_reaches_entry_two() {
     logs();
-    let one = Relay::start(&[]).await;
-    let two = Relay::start(&[]).await;
+    let (one, one_peer, _one_ap) = held_relay().await;
+    let (two, _two_peer, _two_ap) = held_relay().await;
     let servers = vec![entry(one.peer), entry(two.peer)];
     let mailbox = Mailbox::start(servers.clone()).await;
     let home = mailbox.home();
     wait_until("the mailbox on entry one", 15, || one.node.has_path(&home)).await;
 
     let dir = mailbox.stop_keeping().await;
-    let (peer, _) = one.stop().await;
-    let screens = bind_again(peer).await;
+    one.stop().await;
+    let screens = one_peer.listen();
     let mailbox = Mailbox::start_with_screens(dir, servers, false, screens).await;
     wait_until("the restarted mailbox on entry two", 20, || {
         two.node.has_path(&home)
@@ -115,20 +117,12 @@ async fn a_restarted_mailbox_whose_screens_get_the_gone_entrys_port_reaches_entr
     two.stop().await;
 }
 
-/// Bind `addr` once the stopped relay's listener has let it go: the node's
-/// runtime closes it in the background after `stop` returns.
-async fn bind_again(addr: std::net::SocketAddr) -> std::net::TcpListener {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match std::net::TcpListener::bind(addr) {
-            Ok(listener) => return listener,
-            Err(error) => {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "{addr} not free again within 5 s: {error}"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-    }
+/// A relay on two ports the test holds until the returned holds drop: once
+/// the relay stops, no port-0 bind on the host, the restarted mailbox's
+/// screens among them, gets either number, and [`HeldPort::listen`] puts a
+/// listener back on one only when the relay's own has closed.
+async fn held_relay() -> (Relay, HeldPort, HeldPort) {
+    let (peer, ap) = (HeldPort::new(), HeldPort::new());
+    let relay = Relay::on(peer.listen(), ap.listen(), &[]).await;
+    (relay, peer, ap)
 }

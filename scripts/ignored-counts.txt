@@ -246,12 +246,12 @@
 
 # 0 -> 1 (2026-11-27, order 2057):
 # a_restarted_mailbox_whose_screens_get_the_gone_entrys_port_reaches_entry_two
-# is the red reproducer of the harness red of 2026-11-24 (643f480d): a
-# restarted mailbox whose screens' listener gets the port an entry server
-# just freed dials itself, calls the rotation up on that entry and never
-# tries the next. Red by design until the fix order; that order removes the
-# #[ignore] and this line. Run by hand: cargo test -p loquax --features
-# history --test mailbox_mesh -- --ignored a_restarted_mailbox_whose_screens
+# pins that a restarted mailbox whose screens listen on the port an entry
+# server's peer listener held, the entry now gone, still comes up on the next
+# entry instead of taking its own screens for the gone one. Red until the fix
+# order; that order removes the #[ignore] and this line. Run by hand: cargo
+# test -p loquax --features history --test mailbox_mesh -- --ignored
+# a_restarted_mailbox_whose_screens
 1    -p loquax --test mailbox_mesh
 
 # 0 -> 2 (2026-11-28, order 2058): the globe on Lew's lived-in store.

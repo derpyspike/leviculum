@@ -428,6 +428,9 @@ ruzstd = { version = "0.9", default-features = false, features = ["hash"] }
 # The emoji table's test counts graphemes (1137); in the lock already,
 # through ratatui.
 unicode-segmentation = "1"
+# `tests/support/held_port.rs` holds a relay's ports across its stop
+# (2055); in the lock already, through leviculum-std.
+socket2.workspace = true
 # The wire's property tests (1173), the workspace's version; in the lock
 # already, through leviculum-core.
 proptest.workspace = true
