@@ -1123,23 +1123,38 @@ pub fn grow_into(seed: u64, minutes: u32, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The grown store of `seed` and `minutes`, built once per process.
-pub fn grown_store(seed: u64, minutes: u32) -> Result<PathBuf, String> {
+/// A grown store, held ([`grown_store`]): its directory lives while a
+/// holder does and goes with the last one. A `TempDir` in a static is
+/// never dropped, so the store outlived every test process that built it.
+#[derive(Clone)]
+pub struct GrownStore(std::sync::Arc<tempfile::TempDir>);
+
+impl GrownStore {
+    /// The store's directory, there while this holder is.
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+/// The grown store of `seed` and `minutes`, built once while anyone holds
+/// it: a second call while the first holder lives gets the same directory.
+pub fn grown_store(seed: u64, minutes: u32) -> Result<GrownStore, String> {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock, PoisonError};
-    static BUILT: OnceLock<Mutex<HashMap<(u64, u32), tempfile::TempDir>>> = OnceLock::new();
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+    type Built = HashMap<(u64, u32), Weak<tempfile::TempDir>>;
+    static BUILT: OnceLock<Mutex<Built>> = OnceLock::new();
     let mut built = BUILT
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(dir) = built.get(&(seed, minutes)) {
-        return Ok(dir.path().to_path_buf());
+    if let Some(dir) = built.get(&(seed, minutes)).and_then(Weak::upgrade) {
+        return Ok(GrownStore(dir));
     }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     grow_into(seed, minutes, dir.path())?;
-    let path = dir.path().to_path_buf();
-    built.insert((seed, minutes), dir);
-    Ok(path)
+    let dir = Arc::new(dir);
+    built.insert((seed, minutes), Arc::downgrade(&dir));
+    Ok(GrownStore(dir))
 }
 
 /// The committed ways' directory.
@@ -2153,6 +2168,9 @@ fn the_ux_walk_plays_the_matrix() {
         "way\tstore\twindow\tverdicts\tfailed\tdraw_p50_ms\tdraw_p95_ms\tdraw_max_ms\tstatus\n",
     );
     let mut missing = Vec::new();
+    // The grown stores held for the whole matrix: each is built once, not
+    // once a cell, and goes when the matrix ends.
+    let mut grown = std::collections::HashMap::new();
     for way in way_book() {
         if only_ways.as_ref().is_some_and(|o| !o.contains(&way.name)) {
             continue;
@@ -2174,6 +2192,15 @@ fn the_ux_walk_plays_the_matrix() {
                 .is_some_and(|o| !o.contains(&cell.store))
             {
                 continue;
+            }
+            if let Ok(StoreRecipe::Grown(seed, minutes)) = store_recipe(&cell.store) {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    grown.entry(cell.store.clone())
+                {
+                    if let Ok(store) = grown_store(seed, minutes) {
+                        slot.insert(store);
+                    }
+                }
             }
             let run = way_in_cell(&way, &cell);
             let window = format!("{}x{}", cell.size.0, cell.size.1);
@@ -2400,4 +2427,51 @@ fn a_way_plays_on_the_small_grown_store() {
         !played.walk.maps.headers().is_empty(),
         "the play stood on no region"
     );
+}
+
+/// Set in the child [`a_test_run_leaves_no_grown_store_behind`] starts:
+/// the child grows a store and ends.
+const GROWN_CHILD: &str = "LOQUAX_GROWN_STORE_CHILD";
+
+/// The child's half of [`a_test_run_leaves_no_grown_store_behind`]: a
+/// grown store built through [`grown_store`], as a way on it builds it,
+/// and the same store again while it is held.
+/// Without [`GROWN_CHILD`] it returns at once.
+#[test]
+fn a_grown_store_in_a_child() {
+    if std::env::var_os(GROWN_CHILD).is_none() {
+        return;
+    }
+    let store = grown_store(GROWN_SMALL.0, 0).expect("grows");
+    let again = grown_store(GROWN_SMALL.0, 0).expect("held");
+    assert_eq!(again.path(), store.path(), "a held store was built twice");
+    assert!(
+        store.path().exists(),
+        "no store at {}",
+        store.path().display()
+    );
+}
+
+/// A test process that built a grown store leaves no directory behind
+/// once it ends: the child above runs alone with its own
+/// `TMPDIR`, which is empty again after it.
+#[test]
+fn a_test_run_leaves_no_grown_store_behind() {
+    let tmp = tempfile::tempdir().expect("the child's TMPDIR");
+    let me = std::env::current_exe().expect("the test binary");
+    let out = std::process::Command::new(me)
+        .args(["--exact", "gui::ux_way::a_grown_store_in_a_child"])
+        .env(GROWN_CHILD, "1")
+        .env("TMPDIR", tmp.path())
+        .output()
+        .expect("the child runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "the child failed: {said}");
+    assert!(said.contains("1 passed"), "the child ran no test: {said}");
+    let left: Vec<_> = std::fs::read_dir(tmp.path())
+        .expect("the child's TMPDIR")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert!(left.is_empty(), "the test run left {left:?}");
 }

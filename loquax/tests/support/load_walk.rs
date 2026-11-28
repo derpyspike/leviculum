@@ -2127,14 +2127,20 @@ pub fn walk_for_way(
     let recipe = store_recipe(&head.store)?;
     // A named lived or grown store is played as `--store` plays one: over
     // a private copy.
+    // The grown store is held until the copy below is taken.
     let named_dir = match &recipe {
         StoreRecipe::Lived(lived) if store_dir.is_none() => Some(super::ux_way::lived_dir(lived)?),
+        _ => None,
+    };
+    let grown = match &recipe {
         StoreRecipe::Grown(seed, minutes) if store_dir.is_none() => {
             Some(super::ux_way::grown_store(*seed, *minutes)?)
         }
         _ => None,
     };
-    let store_dir = store_dir.or(named_dir.as_deref());
+    let store_dir = store_dir
+        .or(named_dir.as_deref())
+        .or(grown.as_ref().map(super::ux_way::GrownStore::path));
     let archive = match recipe {
         StoreRecipe::Fresh | StoreRecipe::Patchwork(_) | StoreRecipe::Lived(_) => wide_archive(),
         StoreRecipe::Ladder(_) => tiered(&ladder_tiers()),
