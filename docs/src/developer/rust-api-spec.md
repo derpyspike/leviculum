@@ -47,7 +47,7 @@ returns `self`.
 | `fn identity(self, identity: Identity) -> Self` — `builder.rs:249` | Pin an explicit identity (else one is generated/persisted) |
 | `fn add_tcp_client(self, addr: SocketAddr) -> Self` — `leviculum-std/src/driver/builder.rs#ReticulumNodeBuilder::add_tcp_client` | Connect outward to a Reticulum node |
 | `fn add_tcp_server(self, addr: SocketAddr) -> Self` — `leviculum-std/src/driver/builder.rs#ReticulumNodeBuilder::add_tcp_server` | Listen for inbound connections |
-| `fn add_udp_interface(self, listen: SocketAddr, forward: SocketAddr) -> Self` — `builder.rs:449` | One datagram per packet |
+| `fn add_udp_interface(self, listen: SocketAddr, forward: SocketAddr) -> Self` — `builder.rs:450` | One datagram per packet |
 | `fn add_rnode_interface(self, port: String, frequency: u64, bandwidth: u32, spreading_factor: u8, coding_rate: u8, tx_power: i8) -> Self` — `builder.rs:493` | LoRa interface; required radio settings |
 | `fn add_serial_interface(self, port: String, speed: u32, databits: u8, parity: String, stopbits: u8) -> Self` — `builder.rs:553` | KISS over raw serial |
 | `fn add_auto_interface(self) -> Self` — `builder.rs:681` | IPv6 multicast LAN discovery |
