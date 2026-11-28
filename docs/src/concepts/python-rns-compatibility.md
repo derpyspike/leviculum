@@ -319,6 +319,20 @@ particular has a Priority-1 argument for keeping the link inside one
 508-byte frame that the UDP case has no counterpart to, so each wants
 its own measurement.
 
+### Not a deviation: an answer faster than a Python client listens
+
+A Python client sends a link request before it starts listening for
+the answer: `Link.request` sends the packet
+(`reference/Reticulum/RNS/Link.py:498`) and only then builds the
+`RequestReceipt`, whose constructor appends it to `pending_requests`
+last (`reference/Reticulum/RNS/Link.py:1389`). `handle_response`
+(`reference/Reticulum/RNS/Link.py:906-925`) matches an arriving response
+against that list and drops one it does not find. A node that answers
+in under a millisecond, as ours can over a local link, can therefore
+answer into the gap, and the Python client times out on an answer it
+was sent. The fault is the client's ordering, and our node is not
+slowed down to fit it.
+
 ## Same-interface relay on shared media
 
 Path-directed transport forwarding transmits on the next-hop

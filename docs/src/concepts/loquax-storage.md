@@ -97,26 +97,22 @@ the row carrying names and hashes. Blobs in the database make the database
 the size of the blobs, and a 2 MB voice message has no business in a row
 you page through.
 
-## Retention, decided 2026-08-10
+## Retention
 
 Neither prior-art program prunes, and both will therefore eventually fail
 on small hardware. The decision:
 
-- **Message text is kept forever.** A million messages are a few hundred
-  megabytes, SQLite territory, and the searchable archive is precisely the
-  value the FTS decision bought.
-- **Attachments live under a total-bytes budget** (default about 500 MB,
-  configurable, numbers stated in the manual), evicting oldest first — the
-  same pattern as `lnomad`'s byte-budgeted image cache
-  (`lnomad/src/image_cache.rs:11-14`).
-- **Evicting an attachment never touches the message row.** The message
-  keeps the attachment's name, hash and size and renders "attachment
-  (2.1 MB), evicted under the storage budget on <date>". The history does
-  not lie, it just gets lighter.
+- **Nothing is deleted automatically because it is old.** Message text
+  and attachments are kept until the reader deletes them. A million
+  messages are a few hundred megabytes, SQLite territory, and the
+  searchable archive is precisely the value the FTS decision bought.
+- **A full store gets help, not a rule.** When storage runs full, Loquax
+  helps the reader clear space without deleting old chat content by
+  hand: what takes the room, by conversation and by kind, and what could
+  go, proposed and never removed on its own. That help is a concept of
+  its own and later work.
 - **Ledger rows** ([the delivery ledger](loquax-ui.md)) share the message's
-  retention, so for text they live forever; no extra rule.
-- A **per-conversation opt-in age cap** remains open as a possible later
-  addition and was deliberately not built now.
+  retention; no extra rule.
 
 ## On the 2 GB Raspberry Pi question specifically
 
@@ -233,6 +229,5 @@ this page leaves, or departs from it:
   was never stored.
 - **Retention** is as decided: text and its ledger are kept until the
   reader deletes them (`d`, or the palette's `delete conversation`).
-  Attachments do not exist yet, so neither does their byte budget.
 - **Only the terminal writes.** `loquax send` and `loquax fetch` on the
   command line do not touch the store.

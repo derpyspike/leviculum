@@ -12,6 +12,13 @@ system already does; the map is not, yet. This page is that seam,
 written before any GPU code (1454); the first slice is 1442. Tracked
 under #474 and #232.
 
+**When.** The GPU rule is not fulfilled: the window draws on iced's
+software renderer alone, and the map is CPU-drawn on every target. GPU
+map work (the tile transform of section 2, the label layer, [the GPU
+map](loquax-expedition-map.md), section 3b) does not start before the
+clean-up ends, and then only once every walk is green and Lew has
+accepted the CPU map.
+
 ## 1. The seam
 
 Per frame the core hands up three things, and nothing else:
@@ -28,8 +35,10 @@ Per frame the core hands up three things, and nothing else:
 
 The platform layer composites those with whatever the device has:
 
-- **Linux**: iced 0.14's wgpu renderer, with the software renderer
-  (tiny-skia over softbuffer, today's whole path) as the probed
+- **Linux**: the software renderer (tiny-skia over softbuffer) is the
+  whole path today; the window's iced is built without wgpu
+  (`loquax/Cargo.toml`, the `iced` dependency). The GPU path is iced
+  0.14's wgpu renderer with the software renderer as the probed
   fallback — `iced_renderer`'s fallback compositor tries wgpu and falls
   back when no adapter comes up; `ICED_BACKEND` forces either, which
   keeps the golden tests on the software path.

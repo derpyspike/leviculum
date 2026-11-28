@@ -279,6 +279,9 @@ address book's name, else the announced one. A peer without a name is
 so two of them differ by colour; never hex. The own avatar takes the own
 name (the names' word for us, else the profile's from the mailbox).
 
+The rule covers peers and groups. lnomad's page names keep their hash
+suffix: a NomadNet page is named with its short hash after it.
+
 The short hash is a **collision marker, not an identifier**. It comes back
 only on the peers whose shown names collide (`Names::collisions`: the name
 the screen shows, petname, address book or announce, compared folded in

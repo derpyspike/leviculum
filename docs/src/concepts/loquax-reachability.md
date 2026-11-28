@@ -41,22 +41,23 @@ what the device needs, and what it learns later it learns on its own.
 | rung | way | header word | status |
 |---|---|---|---|
 | 0 | same machine: the shared instance, or in-process | local | built (desktop); verified by slice 1 |
-| 1 | Bluetooth, our Columba mesh link | Bluetooth | needs the phone's BLE ([phone node](loquax-phone-node.md), step 3); slice 5 |
-| 2a | the same WiFi by AutoInterface (E) | home WiFi | built on lnsd; on the phone with the phone node's step 2 |
-| 2b | the same WiFi by the remembered LAN address | home WiFi | slice 3 |
-| 2c | the same WiFi by mDNS/DNS-SD `_loquax._tcp` | home WiFi | later, after 2b's numbers |
-| 3 | IPv6 direct, the address learned over the relayed link | direct | slice 6 |
-| 4 | router pinhole, automatic (UPnP-IGD, PCP, NAT-PMP) | direct | slice 7 |
-| 5 | UDP hole punching, the IPv4 half of the old C | direct | after the measurement, slice 9 |
+| 1 | Bluetooth, our Columba mesh link | Bluetooth | later work: needs the phone's BLE ([phone node](loquax-phone-node.md), step 3); slice 5 |
+| 2a | the same WiFi by AutoInterface (E) | home WiFi | built on lnsd; on the phone later work, with the phone node's step 2 |
+| 2b | the same WiFi by the remembered LAN address | home WiFi | later work, slice 3 |
+| 2c | the same WiFi by mDNS/DNS-SD `_loquax._tcp` | home WiFi | later work, after 2b's numbers |
+| 3 | IPv6 direct, the address learned over the relayed link | direct | later work, slice 6 |
+| 4 | router pinhole, automatic (UPnP-IGD, PCP, NAT-PMP) | direct | later work, slice 7 |
+| 5 | UDP hole punching, the IPv4 half of the old C | direct | later work, after the measurement, slice 9 |
 | B | the rendezvous, a public transport node (default fallback) | relayed | built (1196) |
-| 6 | the rendezvous on 443 behind TLS | relayed | slice 10 (client); operations are the reviewer's |
+| 6 | the rendezvous on 443 behind TLS | relayed | later work, slice 10 (client); operations are the reviewer's |
 | A | the general mesh, any path over any media; 9, the own board as a bridge, is its off-grid case | mesh | built (1196) |
 | 7 | the mailbox's endpoint list (not a way: how the device learns 2b, 3 and 4) | | slice 2 (over the link), slice 8 (in the announce) |
-| 8 | I2P or Tor hidden service | relayed | under Advanced, never built on the main path |
+| 8 | I2P or Tor hidden service for the mailbox | relayed | not planned |
 | D | a fixed address or a hand-made pinhole | direct | built, under Advanced (`home_address`) |
 
 The rung number is the tie-break of the race, not a sequence: all
-candidates start at once (below, "The race").
+candidates start at once (below, "The race"). Rungs 1 to 6 are later
+work; rung 8 is not planned.
 
 One fact shapes everything after it. **A Reticulum node keeps one path
 per destination, and the path follows the announces, not the fewest
@@ -407,7 +408,7 @@ Not a way of its own: how the device learns 2b, 3 and 4.
   identity's announce, or a corrupted answer) are ignored whole, logged
   once, and the device keeps running on what it had.
 
-### 8. I2P or Tor hidden service (Advanced, unbuilt)
+### 8. I2P or Tor hidden service (not planned)
 
 A stable address derived from a key, NAT irrelevant, and the network
 itself is the meeting point: no list of ours is needed. Reticulum has an
@@ -416,8 +417,9 @@ I2P interface (`I2PInterface`, a discoverable type in
 seconds and a phone that holds tunnels open. It needs the I2P router on
 both ends (the mailbox host's and the phone's, an embedded router on
 Android), an `[[I2P]]` interface in the mailbox's daemon, and the
-destination in the endpoint list. An option under Advanced for users who
-put privacy above speed, never the main path. Left unbuilt.
+destination in the endpoint list. The mailbox gets no I2P or Tor hidden
+service: this rung is not planned. lnsd's own I2P interface is a
+separate matter and stays as it is ([the I2P interface](i2p-interface.md)).
 
 ### D: a fixed address or a hand-made pinhole
 
@@ -540,8 +542,6 @@ The shipped rendezvous list is a bootstrap, not an architecture (Lew,
   switch.
 - **The mesh as discovery (A)** is the rendezvous-free path: a device
   that shares any mesh with the mailbox needs no meeting point at all.
-- **I2P and Tor (8)**: there the network is the meeting point, and no
-  list of ours is needed.
 
 ## Rules for the implementation (order 1196's acceptance)
 
@@ -638,7 +638,7 @@ frame:
   (2b), then IPv6 with the relayed link as signalling (3), then the
   pinhole automation (4). Hole punching (5) only after the measurement.
   The 443 relay (6) runs in parallel as operations, its client side as a
-  slice. I2P (8) stays under Advanced, unbuilt.
+  slice. Rungs 1 to 6 are later work. I2P and Tor (8) are not planned.
 - **The remembered LAN address before mDNS:** it costs nothing and needs
   no multicast at all; mDNS waits for numbers.
 - **The endpoint list over the link first, in the announce second,** and

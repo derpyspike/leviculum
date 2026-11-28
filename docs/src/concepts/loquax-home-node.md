@@ -108,6 +108,13 @@ control handlers check their allow list on every call
 (`reference/LXMF/LXMF/LXMRouter.py:838-845`), so a device revoked while its
 link is up is refused on its next request.
 
+**Forget this mailbox**, on a device, keeps the device's local history:
+its conversations stay readable on it. The device's admission is
+revoked at the mailbox, so the mailbox serves it nothing more. Pairing a
+phone by QR code and revoking a device remotely, from another device,
+are later work; until then a device is withdrawn by `loquax home revoke`
+on the mailbox.
+
 ## The home destination
 
 `loquax.home`, a SINGLE destination of the home identity. It is never

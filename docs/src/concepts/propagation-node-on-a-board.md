@@ -1187,6 +1187,17 @@ two phones' uploads are in flight (`BOARD_TRANSFER_LIMIT_KB`, above),
 and an upload past one record-log page is refused at its advertisement.
 A longer voice message for an offline peer goes through a host node.
 
+The 4 KB limit is a deviation from lxmd's 256 KB under the deviation
+rule ([Python-RNS compatibility](python-rns-compatibility.md), "The
+deviation rule"): the wire is unchanged, since the limit is announced in
+field 3 where every peer reads it; the semantics are unchanged, since a
+peer offers the board nothing above it, and a client's upload larger
+than the board holds is refused at its advertisement, as lxmd refuses
+one above its own delivery limit; and it serves
+Priority 1, since the board's RAM holds two phones' uploads at 4 KB and
+not at 256 KB. A notice to the sender whose message the board refused
+is later work (LV-1002).
+
 A client learns none of the board's limits before it uploads: only a
 peer reads fields 3 and 4 (`reference/LXMF/LXMF/LXMRouter.py:2367-2375`),
 and no stock client consults a propagation node's limits. An upload

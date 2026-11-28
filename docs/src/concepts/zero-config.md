@@ -162,8 +162,9 @@ empty directory, writes RNS's stock file there.
 `leviculum-std/src/auto_layer.rs`), and the medium is one module
 (`leviculum-std/src/auto_servers.rs`):
 
-- **The list.** `SHIPPED_SERVERS`, one entry today,
-  leviculum.network on port 4242. `[auto] server_list = host:port, ...` replaces
+- **The list.** `SHIPPED_SERVERS`, one entry,
+  leviculum.network on port 4242, and it stays one until another
+  operator offers a server. `[auto] server_list = host:port, ...` replaces
   it, and `LEVICULUM_AUTO_SERVERS=host:port,...` in the environment
   replaces both (set but empty is a list of none, which is how every
   periculum subject starts). A pinned list is dialled in its order; the
@@ -286,8 +287,9 @@ marked one not, is the reviewer's.
 
 ## The server list, and what the first entry owes
 
-A start without a file opens two TCP connections to entries drawn at
-random from a list shipped in the binary, each marked `bootstrap_only`
+A start without a file opens up to two TCP connections to entries drawn
+at random from a list shipped in the binary (one entry, so one
+connection), each marked `bootstrap_only`
 (`bootstrap_only`, `leviculum-std/src/driver/builder.rs:669`): it exists
 to join the network and is detached once enough discovered connections
 stand. Discovery is already on by default (`default_discover_interfaces`,
@@ -322,7 +324,9 @@ Fail-over, persistence and the log line are built (step 3, 1510), and the
 code dials the entry by default since then. Monitoring and the privacy
 statement are operating duties outside this tree and stay open (the last
 row of the step table); the entry is not announced to users as a default
-before they stand. Further operators join only with their consent.
+before they stand. The list ships this one server until another
+operator offers one, and further operators join only with their
+consent.
 
 ## Serial: LNodes by their name, RNodes by silence, then a probe
 

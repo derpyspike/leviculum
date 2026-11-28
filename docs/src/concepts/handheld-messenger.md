@@ -2624,8 +2624,7 @@ once and said as `[UI] notice="unshown=<state> closed"`.
 `no_key_leaves_a_screen_the_m9_does_not_draw`
 (`loquax-m9/tests/unshown.rs:85`) on the palette; the sim's replay of
 the walk's sequence left the chat on the second Back before, on the
-first after. Drawing a message's detail on the M9 is a screen of its own,
-not built.
+first after. The M9 has no separate message detail screen.
 
 The board now counts both ends of a key: `keys_ui=` beside `keys_rx=`
 in the `[UART]` line (`leviculum-esp/src/lib.rs:781`), the presses a UI

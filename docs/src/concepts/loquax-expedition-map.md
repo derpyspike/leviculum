@@ -469,7 +469,8 @@ by default.
 ### 3b. The GPU map (decided, Lew 2026-11-12)
 
 **When (decided).** Work on the GPU map begins once the CPU map is
-complete. From the idea set below some are picked and simply built.
+complete: not before the clean-up ends, and then only once every walk
+is green and Lew has accepted the CPU map. From the idea set below some are picked and simply built.
 The pick, the discussion with Lew and the building enter the pipeline
 by themselves when the CPU map is done; nobody has to remember them.
 

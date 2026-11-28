@@ -899,6 +899,11 @@ The name shown follows a chain: `name:<locale>`; else `name:en` where
 does (Latin is read by every locale, so a German map of Athens says
 Athens); else `name`.
 
+Every name the map places comes from the loaded map data, the label
+sections of the region files on the device. No name is fetched from a
+service outside them, and where no region is loaded the map shows no
+names.
+
 A tile with nothing left under the profile has no entry; a reader draws
 the background there. Two entries may share a blob (the cut stores
 identical tiles up to 4 KB once: 99,799 of Germany's 948,560 z15 tiles).

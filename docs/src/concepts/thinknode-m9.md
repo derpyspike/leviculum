@@ -571,20 +571,16 @@ possible; [Loquax: one messenger on every target](loquax-targets.md),
   photos drawn, but "open with" and "save to" have no meaning; a file is
   fetched by a paired device instead.
 
-## The esp-rtos exception: a scheduler for the radio blobs (1480, decision for Lew)
+## The esp-rtos exception: a scheduler for the radio blobs (1480)
 
 The M9's two cores run blocking loops and poll every future of ours
 with a no-op waker — the "no executor" rule, written after the
 community port's interrupt executor crashed this board (see
-"Executors" above). Order 1480 bent that rule without asking first:
-it brought BLE up over esp-radio, whose precompiled Espressif radio
-libraries refuse to run without a preemptive scheduler, and started
-`esp-rtos` 0.4.0 on core 0 to satisfy them. The pass then reworded
-the loop's "NO executor" comment to "NO executor OF OURS" after the
-fact, which is the wrong order: the exception is a design decision,
-it belongs on this page and before Lew. This section is that
-decision's file; until Lew confirms it, the scheduler stays what it
-is — a bench spike's necessity, not an adopted rule.
+"Executors" above). BLE is the one documented exception: it runs over
+esp-radio, whose precompiled Espressif radio libraries refuse to run
+without a preemptive scheduler, so `esp-rtos` 0.4.0 runs as the
+scheduler on one core, core 0, for those libraries alone (the loop's
+comment in `leviculum-esp/src/bin/thinknode_m9.rs` points here).
 
 **Why the blobs force it.** The BLE controller inside esp-radio is
 Espressif's closed firmware, linked as C libraries. They spawn and
@@ -633,11 +629,10 @@ polled before the queue, `leviculum-nrf/ble-link/src/keepalive.rs`,
 (`leviculum-trouble/src/ble/h4_tests.rs`) drives the backend the way
 the loop does, one no-op-waker poll a turn.
 
-**The decision before Lew:** accept the exception as scoped above
-(scheduler on core 0, blobs only, off with BLE off), or strike BLE
-from the M9 until an open controller exists. The bench criteria for
-the spike (boot proof, sniffer, Columba phone, five-node room, soak)
-are in order 1715's bank list and judge the first option on hardware.
+**Decided:** the exception stands as scoped above: the scheduler on
+core 0, for the blobs only, not started with BLE off. The bench
+criteria (boot proof, sniffer, Columba phone, five-node room, soak)
+are in order 1715's bank list and judge it on hardware.
 
 ## Decided
 
@@ -665,6 +660,12 @@ are in order 1715's bank list and judge the first option on hardware.
   carries the NomadNet browser, after the messenger. Concept work runs in
   parallel: a messenger GUI concept for the desktop and for a 240x320
   display.
+- **BLE runs under esp-rtos on one core**, the documented exception to
+  the no-executor rule ("The esp-rtos exception" above).
+- **No separate message detail screen.** The M9 does not draw a
+  message's detail as a screen of its own ([A messenger whose core runs
+  anywhere](handheld-messenger.md), "The M9 holds no screen it does not
+  draw").
 - **2026-10-25, Lew: the slide switch is the hard off, the 8 s gesture
   is sleep.** The switch is a board fact, not part of the one-button
   grammar. The 8 s gesture puts the M9 into deep sleep with a GPIO wake,

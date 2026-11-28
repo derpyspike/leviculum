@@ -18,9 +18,9 @@ every view takes, so that the next view fits without a new decision.
 
 ## Two levels only
 
-- **Main views** sit side by side under a **bottom tab bar**: Chats and
-  Map, Calls later. Switching tabs keeps each view's state (scroll
-  position, map viewport).
+- **Main views** sit side by side under a **bottom tab bar**: Chats,
+  Map and Explore, and no fourth tab. Switching tabs keeps each view's
+  state (scroll position, map viewport).
 - **Sub views** are pushed on top of a main view: a chat, the profile,
   the settings, a contact, a settings page. They have a back arrow at the
   top left and no tab bar. Back (arrow or system gesture) returns to
@@ -47,7 +47,7 @@ Every main view has the same bar, in the same place, of the same height:
   when it is not.
 - **The title**: the tab's name.
 - **A search icon**: on Chats it searches conversations; on Map it finds
-  a friend or a place in the loaded regions.
+  a person or a place in the loaded regions.
 - **A three dot menu** with at most two entries: Settings and Help.
   Refresh goes (the mailbox link pulls by itself), the map leaves the menu
   for the tab bar, the archive moves to the end of the chat list where its
@@ -60,14 +60,16 @@ arrow in place of the avatar and the view's own actions at the right.
 
 ```text
 +----------------------------------+
-|    [chat]             (pin)      |
-|    Chats               Map       |
+|   [chat]     (pin)     (o)       |
+|   Chats       Map    Explore     |
 +----------------------------------+
 ```
 
 An icon with a label under it, the selected tab in the accent colour, an
-unread count as a badge on Chats. Two tabs today; Calls becomes the third
-when it exists, never as a disabled placeholder.
+unread count as a badge on Chats. Three tabs: Chats, Map and Explore
+(the NomadNet pages and the public rooms, [one messenger on every
+target](loquax-targets.md)). There is no Calls tab, and a fourth tab of
+any kind needs Lew's decision; anything new goes under one of the three.
 
 ## Chats
 
@@ -86,8 +88,8 @@ when it exists, never as a disabled placeholder.
 |                                  |
 |                            (/)   |
 +----------------------------------+
-|    [chat]             (pin)      |
-|    Chats               Map       |
+|   [chat]     (pin)     (o)       |
+|   Chats       Map    Explore     |
 +----------------------------------+
 ```
 
@@ -115,8 +117,8 @@ The map gets the whole screen between the bar and the tab bar. The moon,
 |                            (+)   |
 | (c) OpenStreetMap          (@@)  |
 +----------------------------------+
-|    [chat]             (pin)      |
-|    Chats               Map       |
+|   [chat]     (pin)     (o)       |
+|   Chats       Map    Explore     |
 +----------------------------------+
 ```
 
@@ -138,12 +140,12 @@ Bottom right, stacked, in the one round button style:
   zoom to about z16. Second tap: follow mode, the map moves with the phone
   until the user pans. The first tap ever asks for the location
   permission (see below).
-- **Friends** `(@@)`, a people icon. Opens a bottom sheet:
+- **People** `(@@)`, a people icon. Opens a bottom sheet:
 
 ```text
 +----------------------------------+
 |              ----                |
-|  Friends                         |
+|  People on the map               |
 |  (AN) Anna       5 min    1.2 km |
 |  (BO) Bob        1 h      4.8 km |
 |  (DI) Dieter     9 h       31 km |
@@ -153,7 +155,7 @@ Bottom right, stacked, in the one round button style:
   Everyone who sent a position in the last 24 h, newest first, with
   avatar, name, age and distance from the phone (no distance without the
   phone's own fix). A tap closes the sheet and flies the map to them, with
-  their card open. Empty, the sheet says how a friend gets on the map and
+  their card open. Empty, the sheet says how a person gets on the map and
   offers "Share my position".
 
 ### Pins and the card
@@ -163,7 +165,7 @@ Bottom right, stacked, in the one round button style:
   hash go.
 - **Overlapping pins cluster** into one circle with a count, `(3)`. A tap
   zooms in until they separate, or, at the deepest zoom, opens the
-  Friends sheet filtered to them.
+  People sheet filtered to them.
 - **A tap on a pin** opens a small card at the bottom:
 
 ```text
@@ -177,12 +179,12 @@ Bottom right, stacked, in the one round button style:
   **Chat** opens the conversation. **Navigate** hands a `geo:` intent to
   the phone's navigation app; Loquax builds no routing.
 - **From a chat**, a tap on a position bubble opens the map focused on
-  that friend with the card open. Back returns to the chat.
-- **From the list** (1224), a row whose friend has a position younger
+  that person with the card open. Back returns to the chat.
+- **From the list** (1224), a row whose peer has a position younger
   than a day carries a small map pin under the time; a tap on it switches
-  to the Map tab centred on that friend with the card open, and Back
+  to the Map tab centred on that person with the card open, and Back
   returns to the chats. The newest report's line in a chat does the same.
-- **Empty map**: one line and one button, "No friends on the map yet" and
+- **Empty map**: one line and one button, "Nobody on the map yet" and
   "Share my position".
 
 ## Location: the permission flow
@@ -198,7 +200,7 @@ Lew, 2026-10-31: Loquax may read the phone's location. Rules:
    again as long as Android lets it.
 4. **Sending is always explicit.** The position leaves the phone only when
    the user shares it: from the map's empty state button, from a pin's
-   card ("Share mine" with that friend), or from the chat's attachment
+   card ("Share mine" with that person), or from the chat's attachment
    menu. Reading the location for the crosshair sends nothing.
 5. Sharing for a while (1273, Lew 2026-11-01: once, for a certain time,
    or until stopped, and ending it simple): the chat's position sheet
@@ -317,7 +319,7 @@ Every future view follows these, and a review refuses a view that does
 not:
 
 - One top app bar style (above); one tab style; one round button style,
-  bottom right (the pencil on Chats, the crosshair and Friends on Map).
+  bottom right (the pencil on Chats, the crosshair and People on Map).
 - The typography and colour tokens of 1129 (`loquax/src/ui/chat.rs`
   `LIGHT`, `DARK`, `size`), in both themes; no colour outside the table.
 - Controls in the lower third, information at the top.
@@ -333,19 +335,18 @@ two, 7 may be deep. Taps counted from the main view the user is on.
 | # | Action | Taps today | Taps after |
 |---|---|---|---|
 | 1 | Read and answer | 1 (a row) | 1 (a row) |
-| 2 | See where friends are, jump there | 2 (menu, Map) plus panning; no list | 1 (Map tab), 2 to fly to one (Friends, name) |
+| 2 | See where people are, jump there | 2 (menu, Map) plus panning; no list | 1 (Map tab), 2 to fly to one (People, name) |
 | 3 | Find a chat | 1 (search) | 1 (search) |
 | 4 | Share own position | not possible on the phone | 1 on the map's empty state or a card, 2 from a chat (attach, position) |
 | 5 | Know everything is connected | 0, but as words in a status line | 0, the dot on the avatar |
 | 6 | Add someone (QR) and start a chat | no contact QR; pencil and paste an address | 2 (pencil, Scan a QR code) |
 | 7 | Settings, regions, backup | 2, 3 (Map, Load area), 3 | 2, 3 (Settings, Maps), 3 |
 
-Action 2 counts the tab as one tap and the Friends sheet as the second;
-a friend already on screen is one tap away from the map (the pin).
+Action 2 counts the tab as one tap and the People sheet as the second;
+a person already on screen is one tap away from the map (the pin).
 
 ## Deferred
 
-- **The Calls tab**, with LXST; it appears when calls work.
 - **Live sharing** was here; Lew lifted it on 2026-11-01 (1273, above).
   Its cost, the radio and the GPS kept awake, is measured by tier R
   (1177) afterwards, as for the keepalives of
@@ -362,14 +363,14 @@ a friend already on screen is one tap away from the map (the pin).
   eight entries (pages that do not exist yet show what exists today);
   1220 added a ninth, Chats, with the photo size.
   Built in 1199 with two choices of its own: on the Map tab the search
-  icon stays hidden until the Friends sheet of 1200 gives it something to
+  icon stays hidden until the People sheet of 1200 gives it something to
   find, and the map's one chip says "Loading the map of this area…" or
   a load's failure without the region's name and progress, which 1200's
   loading chip adds. The status dot is the list's `home_link`, the
   watching link of the session (`loquax-android/src/schema.rs`).
 - **1200: the map.** Avatar pins with age labels, clustering, the pin
   card with Chat and Navigate (`geo:`), the chat bubble to map to back
-  path, the loading and offline chips, the Friends button and sheet.
+  path, the loading and offline chips, the People button and sheet.
   Built in 1200 with the reviewer's answers below and these choices of
   its own: the pins are drawn by the app over the library's frame (the
   library draws none when asked with `avatars` and says where they lie),
@@ -379,7 +380,7 @@ a friend already on screen is one tap away from the map (the pin).
   a pin joining the first cluster whose first pin is that close; a
   cluster's tap flies to the zoom where its closest pair lies a circle and
   a tenth apart, and at a zoom deeper than the regions allow opens the
-  filtered sheet. The Friends sheet is the map's search too (friends
+  filtered sheet. The People sheet is the map's search too (people
   only). The loading chip still has no region name and progress: the
   loader knows neither (no place index, no progress from the cut); the
   Offline and No map here yet chips came. The empty map's line and
@@ -396,8 +397,8 @@ a friend already on screen is one tap away from the map (the pin).
   fix yet centres on the first fix that comes; a finger, a pinch or a
   double tap ends both centring and follow mode; follow mode keeps the
   zoom the user has. The own position is an accent dot in a ring of the
-  background, below the friends' pins. The empty map's "Share my
-  position" picks the chat first (the empty map has no friend to send
+  background, below the people's pins. The empty map's "Share my
+  position" picks the chat first (the empty map has no person to send
   to), so it is two taps there; the card's "Share mine" and the chat's
   attachment menu (a paper clip in the compose field, one entry "My
   position" then; "Photo" joined it above in 1220,
@@ -425,15 +426,15 @@ a friend already on screen is one tap away from the map (the pin).
 
 ## Not decided (for Lew)
 
-- **Search on the map**: friends only, or places in the loaded regions
+- **Search on the map**: people only, or places in the loaded regions
   too (needs a place index the region files do not carry yet)?
-- **Friends sheet window**: a fixed 24 h, or "since the last position of
+- **People sheet window**: a fixed 24 h, or "since the last position of
   each contact" with older ones greyed?
 - **Distance** without the phone's fix: hide it, or measure from the map
   centre?
 - **Cluster tap** at the deepest zoom: filtered sheet (proposed) or a
   fan of pins?
-- **"Share mine" on a card**: send to that friend only (proposed), or
+- **"Share mine" on a card**: send to that person only (proposed), or
   open a chooser?
 - **Unread badge** on the Chats tab: count of messages or of chats?
 - **Help**: a page in the app, or a link to the book on
