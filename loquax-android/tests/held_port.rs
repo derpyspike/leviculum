@@ -161,19 +161,17 @@ fn port_zero_binds_never_get_a_held_number() {
 
 /// The same for outgoing connects. Linux gives `bind(0)` odd numbers and
 /// `connect` even ones, so ports held by [`HeldPort::new`] are never in a
-/// connect's way whatever the kernel does; this test holds the 512 even
-/// numbers right ahead of where the connects to one target are going, by
-/// [`HeldPort::at`], and makes 1 000 of them. With the holds dropped and
-/// their numbers kept, this test is red. It also asserts that some connect
-/// passed over a held number on its way from the previous one: on a kernel
-/// that picked ports elsewhere the holds were never in the way and the test
-/// would prove nothing.
+/// connect's way whatever the kernel does; this test holds the
+/// [`HELD_IN_THE_WAY`] even numbers right ahead of where the connects to one
+/// target are going, by [`HeldPort::at`], and makes 1 000 of them. With the
+/// holds dropped and their numbers kept, this test is red. It also asserts
+/// that the holds were in the way (see [`connects_skip_the_holds`]): on a
+/// kernel that picked ports elsewhere the test would prove nothing.
 ///
 /// The held numbers wrap at the end of the ephemeral range as the connects
-/// do, and the check does not ask for a landing inside the window: the only
-/// even number a connect from the window's start could land on inside it is
-/// the window's last one, and a stranger's bind there or a window past the
-/// range's end turned this test red at cab93b38 with no held number taken.
+/// do. The gate's red at cab93b38 (window 53364..=54390, a connect landed
+/// past the window with no held number taken) is not explained by any cell
+/// here; see order 2163's report.
 #[test]
 fn outgoing_connects_never_get_a_held_number() {
     connects_skip_the_holds(Setup::AsTheKernelPicks);
@@ -209,6 +207,23 @@ enum Setup {
     StrangerPastTheWindow,
 }
 
+/// How many even numbers ahead of the connects a cell holds.
+const HELD_IN_THE_WAY: u32 = 256;
+
+/// How far a connect may land past the one before it beyond the numbers it
+/// had to skip. The kernel moves a target's next connect on by 2 to 16 when
+/// nothing is in the way (`__inet_hash_connect`:
+/// `max(i, get_random_u32_below(8) * step) + step`), and by 2 more for each
+/// number bound in between: 64 leaves room for 24 strangers' binds in one
+/// step besides the held numbers, which are counted exactly.
+const SLACK: u32 = 64;
+
+/// One cell of `connects_skip_the_holds` runs at a time: each holds up to
+/// [`HELD_IN_THE_WAY`] + 1 sockets, and the binary's descriptors must fit a
+/// limit of 1024 with every test running in parallel (the harness's
+/// `just complete` ran out at 10d738e9 with three cells of 513 each).
+static ONE_CONNECT_CELL_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Linux's ephemeral range as `ip_local_port_range` gives it, both ends
 /// inclusive.
 fn ephemeral_range() -> (u16, u16) {
@@ -231,8 +246,31 @@ fn dial(target: &TcpListener, to: std::net::SocketAddr) -> u16 {
     port
 }
 
+/// Hold the even numbers ahead of a target's connects and dial it 1 000
+/// times: no connect gets a held number, and the holds were in the way.
+///
+/// "In the way" is checked so that a kernel picking connect ports at random
+/// fails it. Each connect must land past the one before it (the connect
+/// before the holds, for the first) by at most [`SLACK`] plus two for each
+/// held number in between: the kernel scans forward from the last connect
+/// and skips what is bound. And the connects together must pass over every
+/// held number. A random pick makes one short step in about 200, never 1 000
+/// in a row. Something else on the host may already use a number in the
+/// window (a connect or a TIME_WAIT from another process: the nightly's
+/// Python daemons leave thousands), so the hold there fails and a connect
+/// may land in that gap; the check does not mind where the connects land,
+/// only how far they jump.
+///
+/// Descriptor budget: [`ONE_CONNECT_CELL_AT_A_TIME`] lets one cell hold
+/// sockets at a time, at most [`HELD_IN_THE_WAY`] + 1 (the stranger) plus
+/// the target and one dial, 259; `port_zero_binds_never_get_a_held_number`
+/// holds 64 beside it and every other test of the binary one or two, so the
+/// binary peaks near 330 sockets, well under a limit of 1024.
 fn connects_skip_the_holds(setup: Setup) {
     use std::collections::HashSet;
+    let _one = ONE_CONNECT_CELL_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (low, high) = ephemeral_range();
     // The kernel scans `low..=high` rounded down to an even count of numbers
     // (`__inet_hash_connect`), and wraps there.
@@ -240,6 +278,8 @@ fn connects_skip_the_holds(setup: Setup) {
     let offset = |port: u16| (u32::from(port) + span - u32::from(low)) % span;
     let port_at =
         |offset: u32| u16::try_from(u32::from(low) + offset % span).expect("a port in the range");
+    // How far `to` lies after `from`, counting forward through the wrap.
+    let ahead = |from: u16, to: u16| (offset(to) + span - offset(from)) % span;
     let target = TcpListener::bind("127.0.0.1:0").expect("a dial target");
     let to = target.local_addr().expect("addr");
     let mut start = dial(&target, to);
@@ -251,40 +291,46 @@ fn connects_skip_the_holds(setup: Setup) {
             start = dial(&target, to);
         }
     }
-    let held: Vec<HeldPort> = (1..=512u32)
+    let held: Vec<HeldPort> = (1..=HELD_IN_THE_WAY)
         .map(|step| port_at(offset(start) + 2 * step))
         .filter_map(HeldPort::at)
         .collect();
     assert!(held.len() >= 64, "only {} ports held", held.len());
     let _stranger = (setup == Setup::StrangerPastTheWindow)
-        .then(|| HeldPort::at(port_at(offset(start) + 2 * 513)))
+        .then(|| HeldPort::at(port_at(offset(start) + 2 * (HELD_IN_THE_WAY + 1))))
         .flatten();
     let numbers: HashSet<u16> = held.iter().map(HeldPort::port).collect();
-    // A held number lies on the way from `from` to `to` when it comes after
-    // `from` and before `to`, counting forward through the range's wrap.
-    let passes_a_hold = |from: u16, to: u16| {
-        let way = (offset(to) + span - offset(from)) % span;
-        numbers.iter().any(|&n| {
-            let at = (offset(n) + span - offset(from)) % span;
-            at > 0 && at < way
-        })
-    };
+    let mut passed: HashSet<u16> = HashSet::new();
     let mut previous = start;
-    let mut passed = 0u32;
     for draw in 0..1_000 {
         let port = dial(&target, to);
         assert!(
             !numbers.contains(&port),
             "outgoing connect {draw} got the held port {port}"
         );
-        if passes_a_hold(previous, port) {
-            passed += 1;
-        }
+        let step = ahead(previous, port);
+        let skipped: Vec<u16> = numbers
+            .iter()
+            .copied()
+            .filter(|&n| ahead(previous, n) < step && n != previous)
+            .collect();
+        let allowed = SLACK + 2 * u32::try_from(skipped.len()).expect("a count");
+        assert!(
+            step > 0 && step <= allowed,
+            "outgoing connect {draw} landed {step} past the one before ({previous} to {port}, \
+             {} held numbers between, at most {allowed} allowed): the kernel did not scan \
+             forward from the last connect",
+            skipped.len()
+        );
+        passed.extend(skipped);
         previous = port;
     }
-    assert!(
-        passed > 0,
-        "no outgoing connect passed over a held number (window from {start}, range \
-         {low}..={high}): the holds were never in the way"
+    assert_eq!(
+        passed.len(),
+        numbers.len(),
+        "the connects passed over {} of the {} held numbers (window from {start}, range \
+         {low}..={high}): the holds were not in their way",
+        passed.len(),
+        numbers.len()
     );
 }
