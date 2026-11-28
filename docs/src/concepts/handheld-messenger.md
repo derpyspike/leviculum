@@ -1499,11 +1499,11 @@ the cache those routines switch off.
   `TickOutput`. A link that closes with a request in flight is a lost
   answer, so the ask opens a fresh link and asks again from the last
   entry it took (`ATTEMPTS` = 3).
-- **The session** (`Session`, `loquax/src/home/board.rs:585`): an ask
+- **The session** (`Session`, `loquax/src/home/board.rs:588`): an ask
   that does not get through waits 30 s before the next, doubling up to
   15 min; one that gets through resets it, and a pull goes every 5 min
   while no wake says sooner. What it shows is the phone's sentence
-  (`notice`, `loquax/src/home/board.rs:631`): "Your mailbox is not
+  (`loquax/src/home/board.rs#Session::notice`): "Your mailbox is not
   connected" for no path, no link, no answer or a refusal.
 - **The batch** (`Batch`, `loquax/src/home/board.rs:56`): the page is
   the LoRa page while the board's session census keeps `SESSION_PEAK`,
@@ -1577,7 +1577,7 @@ client that joins with it. A text that is no code is refused
 
 **The join, the pull, the screen.** The client of 1414 now hands every
 pulled page to the board's loop, which folds it into the model the
-screen draws (`board::fold`, `loquax/src/home/board.rs:985`; the
+screen draws (`board::fold`, `loquax/src/home/board.rs:988`; the
 board's `take_in` without an engine: a message the home took in, one of
 the home's devices sent, a mark, a name). A board that is a device of a
 home draws that model from boot: its chats list and its chats come from
@@ -1591,7 +1591,7 @@ message shows unverified, and a group's copy or membership among them
 speaks for nobody, on the board as on every device. A home from before
 reads past the word and serves every message as it came. The top bar
 says the home at its right end (`board::Word`,
-`loquax/src/home/board.rs:671`): "Joining your mailbox", "Fetched N of
+`loquax/src/home/board.rs:674`): "Joining your mailbox", "Fetched N of
 M", "Mailbox unreachable", "You. Your mailbox is connected.", and for a
 refused code "The mailbox did not take this code. Make a new one on the
 computer." M is the home's: a paged `/sync` answer now carries how many
