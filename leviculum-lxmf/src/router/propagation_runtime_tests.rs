@@ -3250,10 +3250,11 @@ fn audit2042_a_reenabled_client_does_not_protect_the_old_selection() {
         .expect("select node");
     let _ = client.absorb_router(output);
 
-    let transport = client
+    let (transport, closed) = client
         .router
-        .disable_propagation_client()
+        .disable_propagation_client(&mut client.node)
         .expect("the transport comes back");
+    let _ = client.absorb_router(closed);
     client
         .router
         .enable_propagation_client(transport, PropagationClientConfig::default())
@@ -4109,4 +4110,116 @@ fn an_announce_for_a_wanted_node_without_a_pending_link_starts_one() {
 
     let sent = announce_events_only(&mut client, &mut fleet, 0);
     assert_eq!(link_requests_to(&sent, &target), 1);
+}
+
+/// Audit 2088: disabling the client closes the links its runtime held. A
+/// List response that arrives after the disable belongs to a link no client
+/// owns any more: it is dropped, even when the same transport has been
+/// enabled again, and the old link protects its node no longer.
+/// Helpers: `mailbox_pair`, `pump`, `take_packets`, `propagation_announce`
+/// (this file).
+#[test]
+fn audit2088_disabling_the_client_closes_its_links_and_drops_late_responses() {
+    use crate::propagation_client::MAX_KNOWN_PROPAGATION_NODES;
+
+    let MailboxPair {
+        mut client,
+        mut server,
+        ..
+    } = mailbox_pair();
+    let target = server.propagation_destination;
+    let announce = server
+        .node
+        .announce_destination(&target, Some(&propagation_announce()))
+        .expect("announce propagation node");
+    pump(
+        &mut client,
+        &mut server,
+        Vec::new(),
+        take_packets(announce.actions),
+    );
+    let selected = client
+        .router
+        .set_outbound_propagation_node(&mut client.node, Some(target))
+        .expect("select propagation node");
+    let mut to_server = client.absorb_router(selected);
+    let requested = client
+        .router
+        .request_messages_from_propagation_node(&mut client.node, None)
+        .expect("request mailbox");
+    to_server.extend(client.absorb_router(requested));
+
+    // Run the exchange until the server has answered the List request, and
+    // hold that answer back: it is in flight when the client is disabled.
+    let mut to_client = Vec::new();
+    for _ in 0..512 {
+        if !to_server.is_empty() {
+            to_client.extend(server.receive(core::mem::take(&mut to_server)));
+        }
+        if server.list_requests == 1 {
+            break;
+        }
+        assert!(!to_client.is_empty(), "exchange stalled before the List");
+        to_server.extend(client.receive(core::mem::take(&mut to_client)));
+    }
+    assert_eq!(server.list_requests, 1, "precondition: List answered");
+    assert!(!to_client.is_empty(), "precondition: the answer is held");
+    let link_id = client
+        .router
+        .propagation
+        .as_ref()
+        .and_then(|runtime| runtime.transport.active_link(&target))
+        .expect("precondition: the sync link is active");
+
+    let (transport, closed) = client
+        .router
+        .disable_propagation_client(&mut client.node)
+        .expect("the transport comes back");
+    // The close frame goes to the server, which forgets the link too.
+    let to_server = client.absorb_router(closed);
+    assert!(!to_server.is_empty(), "no close frame for the old link");
+    let _ = server.receive(to_server);
+    assert!(
+        client.node.link(&link_id).is_none(),
+        "the disabled client's link stayed open in core"
+    );
+    assert!(
+        !transport.owns_link(&link_id),
+        "the handed back transport still owns the old link"
+    );
+    client
+        .router
+        .enable_propagation_client(transport, PropagationClientConfig::default())
+        .expect("matching identity");
+
+    let events_before = client.events.len();
+    pump(&mut client, &mut server, Vec::new(), to_client);
+    assert_eq!(
+        server.download_requests, 0,
+        "the late List response was acted on"
+    );
+    assert!(
+        client.events[events_before..].is_empty(),
+        "the late List response produced router events: {:?}",
+        &client.events[events_before..]
+    );
+
+    // `is_protected` sees no selection and no link of the old runtime: a
+    // flood of strangers evicts the node the old link went to.
+    let announce = PropagationNodeAnnounce::decode(&propagation_announce()).expect("metadata");
+    for index in 0..(2 * MAX_KNOWN_PROPAGATION_NODES as u32) {
+        let mut hash = [0u8; 16];
+        hash[..4].copy_from_slice(&index.to_be_bytes());
+        hash[15] = 0x88;
+        assert!(client
+            .router
+            .restore_known_propagation_node(KnownPropagationNode {
+                destination: DestinationHash::new(hash),
+                announce: announce.clone(),
+            }));
+    }
+    assert!(
+        client.router.known_propagation_node(&target).is_none(),
+        "the old runtime's link still protected its node"
+    );
 }

@@ -733,7 +733,7 @@ impl Engine {
     }
 
     /// Notice messages the router has forgotten. A terminal state removes the
-    /// entry from the outbound map (`leviculum-lxmf/src/router.rs:872-874`),
+    /// entry from the outbound map (`leviculum-lxmf/src/router.rs:892-894`),
     /// and the frontend has to be told, because the state event and the
     /// removal can arrive in the same tick.
     ///

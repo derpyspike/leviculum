@@ -774,10 +774,30 @@ impl LxmfRouter {
         Ok(())
     }
 
-    pub fn disable_propagation_client(&mut self) -> Option<PropagationTransport> {
-        self.propagation
-            .take()
-            .map(PropagationRuntime::into_transport)
+    /// Detach the propagation-mailbox client and hand its transport back.
+    ///
+    /// The runtime's Links are closed in core and its requests forgotten
+    /// (audit 2088): a response that arrives late on one of them is dropped,
+    /// also after the transport is enabled again. The returned output carries
+    /// the close frames and must be dispatched like any other.
+    pub fn disable_propagation_client<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+    ) -> Option<(PropagationTransport, RouterOutput)>
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        let mut transport = self.propagation.take()?.into_transport();
+        let core = transport.release(node);
+        Some((
+            transport,
+            RouterOutput {
+                core,
+                events: Vec::new(),
+            },
+        ))
     }
 
     pub fn node(&self) -> &LxmfNode {

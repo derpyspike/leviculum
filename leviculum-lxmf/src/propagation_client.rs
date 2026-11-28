@@ -894,6 +894,39 @@ impl PropagationTransport {
         node.close_link(&link_id)
     }
 
+    /// Close every Link this adapter started and forget everything that
+    /// hangs on them: wanted, pending and active links, requests in flight,
+    /// uploads and the selection. A transport handed back by a disabled
+    /// client keeps no Link open in core, a late response on an old Link
+    /// matches no pending request and is dropped, and
+    /// [`Self::is_protected`] holds no node for the old runtime (audit 2088).
+    pub(crate) fn release<R, C, S>(&mut self, node: &mut NodeCore<R, C, S>) -> TickOutput
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
+        let links: BTreeSet<LinkId> = self
+            .link_destinations
+            .keys()
+            .chain(self.pending_links.values())
+            .chain(self.active_links.values())
+            .copied()
+            .collect();
+        self.selected = None;
+        self.wanted_links.clear();
+        self.pending_links.clear();
+        self.link_destinations.clear();
+        self.active_links.clear();
+        self.pending_requests.clear();
+        self.pending_uploads.clear();
+        let mut output = TickOutput::default();
+        for link_id in links {
+            output.merge(node.close_link(&link_id));
+        }
+        output
+    }
+
     /// Cancel path discovery or Link establishment for one remote node.
     pub fn cancel<R, C, S>(
         &mut self,
