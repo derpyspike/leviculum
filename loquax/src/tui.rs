@@ -4911,6 +4911,51 @@ mod tests {
         same_frames(&german_name("tui_profile_catchup.frames"), &german);
     }
 
+    /// A home's client whose pull found the home unreachable (#232): the
+    /// conversation's header says the core's word, "Mailbox unreachable",
+    /// on a narrow screen at the title's right end and on a wide one in
+    /// the mailbox's row, in both languages. Pinned in
+    /// `tests/fixtures/tui_home_unreachable.frames`.
+    #[test]
+    fn the_header_says_an_unreachable_home_at_both_widths() {
+        use loquax::home::board::Reach;
+        use loquax::ui::profile::{Mailbox, ProfileFacts};
+        for lang in Lang::ALL {
+            let mut frames = String::new();
+            for (width, height) in [(80, 24), (120, 30)] {
+                let mut model = Model::new(&[[0xab; 16]]);
+                model.lang = lang;
+                model.home_client = true;
+                model.profile = ProfileFacts {
+                    name: "Mia Sander".to_string(),
+                    mailbox: Mailbox::Away {
+                        name: Some("Mia's computer".to_string()),
+                        rung: None,
+                        word: None,
+                    },
+                    ..Default::default()
+                };
+                update(&mut model, UiEvent::Resize { width, height });
+                update(&mut model, UiEvent::HomeReach(Reach::Unreachable));
+                update(&mut model, UiEvent::FetchDone(Err("no path".into())));
+                let shot = screen(&model, width, height);
+                says(
+                    &shot,
+                    match lang {
+                        Lang::De => "Postfach nicht erreichbar",
+                        _ => "Mailbox unreachable",
+                    },
+                );
+                frames.push_str(&format!("--- {width} x {height} ---\n{shot}"));
+            }
+            let name = match lang {
+                Lang::De => german_name("tui_home_unreachable.frames"),
+                _ => "tui_home_unreachable.frames".to_string(),
+            };
+            same_frames(&name, &frames);
+        }
+    }
+
     #[test]
     fn the_help_and_the_palette_draw_over_the_panes() {
         let mut model = Model::new(&[[0xab; 16]]);
