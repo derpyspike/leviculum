@@ -125,6 +125,8 @@ mod mvr_interface_gone_dispatch;
 mod mvr_interface_gone_final_teardown;
 #[cfg(all(test, feature = "tracing"))]
 mod mvr_interface_up_after_teardown;
+#[cfg(test)]
+mod mvr_leaf_tables_fill_per_heard_destination;
 #[cfg(all(test, feature = "tracing"))]
 mod mvr_link_cap;
 #[cfg(all(test, feature = "tracing"))]
