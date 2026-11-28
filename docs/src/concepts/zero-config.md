@@ -290,7 +290,7 @@ marked one not, is the reviewer's.
 A start without a file opens up to two TCP connections to entries drawn
 at random from a list shipped in the binary (one entry, so one
 connection), each marked `bootstrap_only`
-(`bootstrap_only`, `leviculum-std/src/driver/builder.rs:669`): it exists
+(`bootstrap_only`, `leviculum-std/src/driver/builder.rs:670`): it exists
 to join the network and is detached once enough discovered connections
 stand. Discovery is already on by default (`default_discover_interfaces`,
 `leviculum-std/src/config.rs:606`); autoconnect is not

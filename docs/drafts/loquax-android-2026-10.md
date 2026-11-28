@@ -54,7 +54,7 @@ What the first build does, grown up.
     (`rmp-serde` is in its graph).
 - **How it connects.** An in-process `ReticulumNode` with
   `enable_transport(false)` and one `add_tcp_client`
-  (`leviculum-std/src/driver/builder.rs:285`); a host name goes through
+  (`leviculum-std/src/driver/builder.rs:286`); a host name goes through
   `host_resolver` (`:703`); the quiet link's keepalive is the builder's
   `link_keepalive` (`:722`). When this was written the engine's shell
   only attached to a shared instance, so the one change in loquax was an

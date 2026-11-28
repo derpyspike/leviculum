@@ -86,12 +86,12 @@ shows none: it maps the state to "sent" (`loquax-android/src/session.rs:1245`).
 | `loquax/src/ui.rs:2513` | `via mailbox` on a bubble | `via relay` |
 | `loquax/src/ui.rs:2534` | `in the mailbox` (state) | `waiting at a relay` |
 | `loquax/src/ui.rs:2574` | toast `fetching the mailbox` | `checking the relay` |
-| `loquax/src/ui.rs:3512-3545` | title `no mailbox`, `mailbox 9c31e0a2 adopted · synced 14:05 · next 14:20` and its shorter forms | `no relay`, `relay 9c31e0a2 ...` |
+| `loquax/src/ui.rs:3519-3552` | title `no mailbox`, `mailbox 9c31e0a2 adopted · synced 14:05 · next 14:20` and its shorter forms | `no relay`, `relay 9c31e0a2 ...` |
 | `loquax/src/keys.rs:683` | help line `fetch the mailbox` | `check the relay` |
 | `loquax/src/mailbox.rs:91-127` | the reasons an adoption gives (`no mailbox was selected ...`, `no mailbox chosen: ...`) | `relay` for `mailbox` |
 | `loquax/src/mailbox_state.rs:164-174` | `mailbox: 9c31e0a2 kept`, `... adopted: ...` on stderr | `relay: ...` |
 | `loquax/src/mailbox_state.rs:227` | `could not record the mailbox: ...` | `... the relay: ...` |
-| `loquax/src/shell.rs:751` | toast `mailbox <new> adopted, <old> did not answer` | `relay ...` |
+| `loquax/src/shell.rs:754` | toast `mailbox <new> adopted, <old> did not answer` | `relay ...` |
 | `loquax/src/fetch.rs:131` | `the mailbox sync failed: ...` | `checking the relay failed: ...` |
 | `loquax/src/tui.rs:1849` | `no mailbox chosen: no propagation node has been heard` | `no relay chosen: ...` |
 | `loquax/src/tui.rs:797` | key script word `until delivery mailbox` | accept `relay` and keep `mailbox` |
@@ -102,7 +102,7 @@ shows none: it maps the state to "sent" (`loquax-android/src/session.rs:1245`).
 Not user-visible to a Loquax user and left alone: lnpnd's own wording
 (`docs/src/man/lnpnd.1.md`, `packaging/lnpnd/lnpnd.service:2`), which
 describes a propagation node to its operator; the LXMF appendix; the
-structured events `MAILBOX unanswered` (`loquax/src/shell.rs:722`, `:733`)
+structured events `MAILBOX unanswered` (`loquax/src/shell.rs:725`, `:733`)
 and `PN_MAILBOX`, which are grep keys with stable names; the type
 `DeliveryState::InMailbox`.
 
