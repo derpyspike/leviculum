@@ -540,13 +540,19 @@ mod tests {
         // Settled: the line is gone.
         update(&mut model, UiEvent::FetchDone(Ok(0)));
         assert_eq!(state(&model, Lang::De), None);
-        // A mailbox that stops answering mid-sync: the existing words.
+        // A mailbox that stops answering mid-sync: the existing words, from
+        // the pull's judgement of the home, which the shell hands over
+        // before the fetch's end (#232).
         update(
             &mut model,
             UiEvent::PullProgress {
                 done: 10,
                 total: 5646,
             },
+        );
+        update(
+            &mut model,
+            UiEvent::HomeReach(crate::home::board::Reach::Unreachable),
         );
         update(
             &mut model,

@@ -3370,7 +3370,8 @@ pub enum UiEvent {
     /// [`crate::home::board::Reach::after`]), told before its
     /// [`UiEvent::FetchDone`]: an unreachable home is the mailbox's word
     /// [`crate::home::board::Word::Unreachable`], which the header says, and
-    /// a home that answered takes that word back. A refusal leaves it.
+    /// a home that answered, with messages or with a refusal, takes that
+    /// word back.
     HomeReach(crate::home::board::Reach),
     /// The profile's "Share my address" where the share is a copy: the
     /// window and the terminal ([`intent::Intent::ShareCode`]).
@@ -4206,9 +4207,13 @@ fn fold<B: InputBuffer + Default>(model: &mut UiModel<B>, event: UiEvent) -> Vec
         UiEvent::HomeReach(reach) => {
             use crate::home::board::{Reach, Word};
             if let profile::Mailbox::Away { word, .. } = &mut model.profile.mailbox {
+                // A home that answered, with messages or with a refusal,
+                // is not unreachable: either takes the word back.
                 match reach {
                     Reach::Unreachable => *word = Some(Word::Unreachable),
-                    Reach::Connected if *word == Some(Word::Unreachable) => *word = None,
+                    Reach::Connected | Reach::Refused(_) if *word == Some(Word::Unreachable) => {
+                        *word = None
+                    }
                     _ => {}
                 }
             }
@@ -4413,15 +4418,14 @@ pub fn position_fields(location: leviculum_lxmf::telemetry::Location) -> Vec<Fie
 /// messages, and the first failure in a row, not every retry's.
 fn on_fetch_done<B>(model: &mut UiModel<B>, result: Result<usize, String>) -> Vec<UiEffect> {
     model.fetching = false;
-    // The catch-up line goes with the pull (1697): settled it is gone,
-    // and a mailbox that stopped answering says so in the same place,
-    // with the words it always had.
+    // The catch-up line goes with the pull (1697), whatever its end. Only
+    // the pull's own judgement of the home ([`UiEvent::HomeReach`], which
+    // the shell hands over before this) says it is unreachable (#232): a
+    // pull whose home answered or refused and that then failed, for
+    // instance one whose history could not be kept here, did reach it.
     if let profile::Mailbox::Away { word, .. } = &mut model.profile.mailbox {
         if matches!(word, Some(crate::home::board::Word::CatchingUp { .. })) {
-            *word = match result.is_ok() {
-                true => None,
-                false => Some(crate::home::board::Word::Unreachable),
-            };
+            *word = None;
         }
     }
     // A pull ended: the next began after every petname and peer state the
@@ -13394,6 +13398,164 @@ pub(crate) mod tests {
         update(&mut model, UiEvent::HomeReach(Reach::Connected));
         update(&mut model, UiEvent::FetchDone(Ok(0)));
         assert_eq!(view(&model).messages_title_right, "", "it answered");
+    }
+
+    /// A home's client whose mailbox is `Away` with no word yet: the start
+    /// of the audit tests of #232 below.
+    fn away_home_client() -> UiModel<Field> {
+        let mut model = UiModel::<Field>::new(&[PEER]);
+        model.home_client = true;
+        model.profile.mailbox = profile::Mailbox::Away {
+            name: None,
+            rung: None,
+            word: None,
+        };
+        model
+    }
+
+    /// Audit: a pull that brought progress, reached a home that answered, and
+    /// then failed locally (history could not be kept, runner.rs) must
+    /// not put "Mailbox unreachable" in the header (order: only then).
+    #[test]
+    fn audit_a_home_that_answered_after_progress_is_not_called_unreachable() {
+        use crate::home::board::Reach;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 3, total: 10 });
+        update(&mut model, UiEvent::HomeReach(Reach::Connected));
+        update(
+            &mut model,
+            UiEvent::FetchDone(Err("history could not be kept".into())),
+        );
+        assert_ne!(
+            view(&model).messages_title_right,
+            "Mailbox unreachable",
+            "a home that answered is not unreachable"
+        );
+    }
+
+    /// Audit: a home that answered with a refusal after progress is not an
+    /// unreachable home.
+    #[test]
+    fn audit_a_refusal_after_progress_is_not_called_unreachable() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 1, total: 4 });
+        update(
+            &mut model,
+            UiEvent::HomeReach(Reach::Refused(Status::NotAdmitted)),
+        );
+        update(&mut model, UiEvent::FetchDone(Err("refused".into())));
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// Audit: unreachable first, then the home answers with a refusal. The
+    /// header must stop calling it unreachable.
+    #[test]
+    fn audit_a_refusing_home_is_not_left_called_unreachable() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::HomeReach(Reach::Unreachable));
+        update(&mut model, UiEvent::FetchDone(Err("no path".into())));
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(
+            &mut model,
+            UiEvent::HomeReach(Reach::Refused(Status::NotAdmitted)),
+        );
+        update(&mut model, UiEvent::FetchDone(Err("refused".into())));
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// Audit, positive control: progress, then a home found unreachable,
+    /// does say so; progress, then success, says nothing.
+    #[test]
+    fn audit_progress_then_unreachable_says_unreachable() {
+        use crate::home::board::Reach;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 2, total: 9 });
+        update(&mut model, UiEvent::HomeReach(Reach::Unreachable));
+        update(&mut model, UiEvent::FetchDone(Err("link stale".into())));
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(&mut model, UiEvent::PullProgress { done: 1, total: 2 });
+        update(&mut model, UiEvent::HomeReach(Reach::Connected));
+        update(&mut model, UiEvent::FetchDone(Ok(1)));
+        assert_eq!(view(&model).messages_title_right, "");
+    }
+
+    /// A pull that brought pages and then could not keep its history here
+    /// (the home answered) must not put "Mailbox unreachable" in the
+    /// header, on a narrow pane nor in the wide pane's mailbox row.
+    #[test]
+    fn catchup_then_local_failure_is_not_unreachable() {
+        use crate::home::board::Reach;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 1, total: 10 });
+        update(&mut model, UiEvent::HomeReach(Reach::Connected));
+        update(&mut model, UiEvent::FetchDone(Err("seen store".into())));
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(
+            &mut model,
+            UiEvent::Resize {
+                width: 120,
+                height: 30,
+            },
+        );
+        assert_ne!(
+            text(&view(&model).messages[0]).trim(),
+            "Mailbox unreachable"
+        );
+    }
+
+    /// A home that refused during a catch-up answered; the header must not
+    /// call it unreachable.
+    #[test]
+    fn catchup_then_refusal_is_not_unreachable() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 3, total: 10 });
+        update(
+            &mut model,
+            UiEvent::HomeReach(Reach::Refused(Status::NotAdmitted)),
+        );
+        update(&mut model, UiEvent::FetchDone(Err("refused".into())));
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// A home found unreachable that then answers with a refusal is no
+    /// longer unreachable; the header must not keep the stale word.
+    #[test]
+    fn refusal_after_unreachable_clears_the_word() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::HomeReach(Reach::Unreachable));
+        update(&mut model, UiEvent::FetchDone(Err("no path".into())));
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(
+            &mut model,
+            UiEvent::HomeReach(Reach::Refused(Status::NotAdmitted)),
+        );
+        update(&mut model, UiEvent::FetchDone(Err("refused".into())));
+        assert_ne!(view(&model).messages_title_right, "Mailbox unreachable");
+    }
+
+    /// HomeReach(Connected) takes back only the unreachable word; a catch-up
+    /// in flight stays until the fetch ends (kills the guard mutant at the
+    /// HomeReach arm of the fold).
+    #[test]
+    fn connected_keeps_a_catchup_word_until_fetch_done() {
+        use crate::home::board::{Reach, Word};
+        let mut model = away_home_client();
+        update(&mut model, UiEvent::PullProgress { done: 2, total: 5 });
+        update(&mut model, UiEvent::HomeReach(Reach::Connected));
+        match &model.profile.mailbox {
+            profile::Mailbox::Away { word, .. } => {
+                assert_eq!(*word, Some(Word::CatchingUp { done: 2, of: 5 }))
+            }
+            other => panic!("not away: {other:?}"),
+        }
     }
 
     /// The header says the relay by the name its announce carries, "a
