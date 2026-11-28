@@ -87,35 +87,7 @@ by `scripts/ci-gate.sh`, and a clone without submodules (#300). In it
 tests, `just build-integ-bins` (the release binaries the `mvr` tests
 spawn), and then `scripts/ci-gate-integ.sh`: every integration-test
 target the tree has, every bin unittest target and the doctests.
-Before `just ci-gate`, `scripts/ci-gate.sh` exports
-`LEV_ALLOW_NO_USERNS=1`, unconditionally. Two storage-check tests in
-`leviculum-std` (`a_wide_key_that_cannot_be_narrowed_is_a_fault` and
-`a_narrow_key_on_a_read_only_directory_is_usable`) set up their
-condition in a child process inside its own user and mount namespace,
-with the key's directory bound read-only. Where the kernel refuses any
-step of that set-up with EPERM (`unshare`, writing the `uid_map`,
-making `/` private, the bind, or the read-only remount; a container
-under the default seccomp profile already refuses `unshare`), such a
-test fails, and its failure line names the refused step ("the child's
-set-up failed at <step>"), unless this variable is exactly `1`: then it
-passes without having tested anything and writes a `SKIPPED <test>`
-line, naming the same step, to stderr. An EPERM that comes after the
-whole set-up succeeded, from the exec itself, is not a set-up step and
-is never skipped. A third test of the same family,
-`a_relative_path_under_a_deleted_working_directory_is_a_fault`, uses no
-namespace: its child only changes into a fresh directory and removes
-it (`chdir` and `rmdir`, no privilege needed), and the test asserts
-that the child ran, so it is never skipped: where its child cannot be
-set up it fails, with or without the variable. A namespace test that did run prints
-`RAN <test>`, but to stdout, which libtest captures for a passing test,
-so that line does not appear in the forge log. On the forge the only
-evidence that the two namespace tests ran is the absence of a
-`SKIPPED storage::check_storage_usable_tests::` line; the pass/fail
-verdict does not show it. They run in full on the coder host under
-`just complete` (which runs `cargo test --workspace --all-targets`,
-the `leviculum-std` lib tests among them) and in the nightly that runs
-it, neither of which sets the variable. Out
-of that it leaves exactly what needs a `reference/` submodule at run
+Out of that it leaves exactly what needs a `reference/` submodule at run
 time, because those fail rather than skip without it: three whole
 targets (`rnsd_interop`, `leviculum-lxmf`'s `reference_lock`,
 `loquax`'s `python_interop`) and seven tests by exact name inside `mvr`,
@@ -132,6 +104,51 @@ halves. The citation guard runs in full but
 skips the citations into the absent references and prints how many
 (about 2600). Everything left out runs on the tier-2 nightly with the
 submodules present, which is what the publish gate reads.
+
+Before `just ci-gate`, `scripts/ci-gate.sh` exports
+`LEV_ALLOW_NO_USERNS=1`, unconditionally. Three tests in
+`leviculum-std`'s `storage::check_storage_usable_tests` set up their
+condition in a child process inside its own user and mount namespace,
+with a directory bound read-only onto itself, and the variable can
+skip each of them:
+
+- `a_wide_key_that_cannot_be_narrowed_is_a_fault`,
+- `a_narrow_key_on_a_read_only_directory_is_usable`,
+- `an_eperm_after_the_set_up_is_not_blamed_on_the_remount`, the
+  round-2 proof of order 2106: it runs the whole set-up and then fails
+  the way an exec refused with EPERM would, and passes only if that
+  error comes back as the exec's own and not as a failed set-up step.
+
+Where the kernel refuses any step of that set-up with EPERM
+(`unshare`, writing the `uid_map`, making `/` private, the bind, or the
+read-only remount; a container under the default seccomp profile
+already refuses `unshare`), such a test fails, and its failure line
+names the refused step ("the child's set-up failed at <step>"), unless
+the variable is exactly `1`: then it passes without having tested
+anything and writes a `SKIPPED <name>` line, naming the same step, to
+stderr. For the first two `<name>` is the test itself; for the third it
+is the name its child would run, `no_test_has_this_name_2106`, since
+that child is never meant to reach a test. An EPERM that comes after
+the whole set-up succeeded, from the exec itself, is not a set-up step
+and is never skipped.
+
+A fourth test of the same family,
+`a_relative_path_under_a_deleted_working_directory_is_a_fault`, uses
+no namespace: its child only changes into a fresh directory and
+removes it (`chdir` and `rmdir`, no privilege needed), and the test
+asserts that the child ran, so it is never skipped: where its child
+cannot be set up it fails, with or without the variable.
+
+A namespace test whose child ran prints `RAN <test>`, but to stdout,
+which libtest captures for a passing test, so that line does not
+appear in the forge log; the third test's child never runs, so it
+prints no `RAN` line anywhere. On the forge the only evidence that the
+three namespace tests ran is the absence of a
+`SKIPPED storage::check_storage_usable_tests::` line; the pass/fail
+verdict does not show it. They run in full on the coder host under
+`just complete` (which runs `cargo test --workspace --all-targets`,
+the `leviculum-std` lib tests among them) and in the nightly that runs
+it, neither of which sets the variable.
 
 ## What may be published
 

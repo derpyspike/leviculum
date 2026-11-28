@@ -60,11 +60,14 @@ map as decided on 2026-10-25, and what is open.
   requirement for the browser, cut on 2026-10-25: model, `update` and the
   effects live in `lnomad/src/app/` and import no terminal crate, the
   ratatui frontend in `lnomad/src/tui.rs` behind the `tui` feature, and
-  `just lnomad-core-no-tui` holds the line. That is enough for a desktop
-  GUI as a second frontend. It is not yet enough for the M9: the core is
-  a `std` module of the `lnomad` crate, and the crate without the feature
-  still carries the fetch layer (`leviculum-std`, tokio), so a firmware
-  frontend still needs the core as a `no_std` crate of its own.
+  `just lnomad-core-no-tui` holds the line. That carried the desktop
+  window as a second frontend (`lnomad/src/gui.rs`). Since slice 4a of
+  [lnomad everywhere](lnomad-everywhere.md) the core is also `no_std`
+  plus `alloc`: without its default `std` feature the `lnomad` library
+  is the core alone, the fetch layer (`leviculum-std`, tokio) and the
+  files sit behind that feature, and `just lnomad-core-no-std` builds it
+  for the nRF and the M9's ESP32-S3 triples. What the M9 still lacks is
+  its frontend, the Browse tab (slice 4b, not built).
 - **`leviculum-lxmf`, `no_std + alloc`** (`leviculum-lxmf/src/lib.rs:38`):
   - delivery (`LxmfRouter`, `leviculum-lxmf/src/router.rs:505`);
   - propagation nodes, both the client and the node

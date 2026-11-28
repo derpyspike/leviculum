@@ -380,17 +380,22 @@ What the router will not do:
   (`evict_least_recently_heard`,
   `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::evict_least_recently_heard`);
   an announce or a replay of a node already known counts as hearing it
-  and evicts nothing. Protected are the selected outbound node and every
-  node with a link the current runtime wants, has pending or holds
+  and evicts nothing. Protected are exactly the selected outbound node
+  and every node the transport wants a link to, has a link pending to or
+  holds an active link with; nothing else counts
   (`is_protected`,
   `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::is_protected`).
-  A switch of the outbound node, by the caller or by the failover, drops
-  the old node's link first. Re-enabling the client after
-  `disable_propagation_client` resets only the selection
-  (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::new`):
-  the links the old runtime wanted, had pending or held stay in the
-  transport and in the core, and keep protecting their nodes until they
-  close. When
+  A switch of the outbound node, by the caller or by the failover, cancels
+  the old node's link first, so the old node stops being wanted at once
+  and stops being protected when its link closes.
+  `disable_propagation_client` releases the transport
+  (`leviculum-lxmf/src/propagation_client.rs#PropagationTransport::release`):
+  it clears the selection and every wanted, pending and active link and
+  closes those links in the core, so a client enabled again on that
+  transport protects no node for the old runtime, and
+  `PropagationRuntime::new`
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::new`)
+  starts with no selection. When
   every entry is protected the new node is not stored, and
   `restore_known_propagation_node` returns `false`
   (`leviculum-lxmf/src/router/propagation_runtime.rs#LxmfRouter::restore_known_propagation_node`),
