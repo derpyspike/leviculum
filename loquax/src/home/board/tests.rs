@@ -1552,3 +1552,26 @@ fn a_persisted_ask_replays_as_the_verb_it_was() {
     );
     assert_eq!(ask_verb(99, b"whatever"), None);
 }
+
+/// #232: what an ask's end says of the home, the judgement the board's
+/// session and a desktop pull share: an answer connects, a refusal refuses,
+/// every other failure is a home that cannot be reached.
+#[test]
+fn an_asks_end_says_whether_the_home_is_reached() {
+    assert_eq!(Reach::after::<()>(&Ok(())), Reach::Connected);
+    for error in [
+        HomeError::NoPath,
+        HomeError::NoLink(String::from("link closed (Timeout)")),
+        HomeError::Transfer(String::from("link stale")),
+        HomeError::Malformed,
+        HomeError::Timeout,
+        HomeError::Unsupported("/group"),
+    ] {
+        assert_eq!(Reach::failed(&error), Reach::Unreachable, "{error}");
+        assert_eq!(Reach::after::<()>(&Err(error)), Reach::Unreachable);
+    }
+    assert_eq!(
+        Reach::failed(&HomeError::Refused(Status::NotAdmitted)),
+        Reach::Refused(Status::NotAdmitted)
+    );
+}

@@ -112,6 +112,12 @@ pub struct PullEnd {
     /// them with [`show_imported`] when there are any (1159). Not counted in
     /// `result`, which says what was received.
     pub imported: usize,
+    /// What the pull's end says of the home ([`super::board::Reach::failed`]):
+    /// whether it answered, refused, or could not be reached. A pull whose
+    /// home answered and whose history could not be kept here still found
+    /// the home connected. The screen says an unreachable home in the
+    /// header from it (#232), never from the failure's words.
+    pub reach: super::board::Reach,
 }
 
 /// A client's fetch: one pull from its home node, with twice a send's
@@ -144,6 +150,7 @@ pub async fn pull_watching(
         cursor,
         settled,
         imported,
+        reach: super::board::Reach::Connected,
     };
     let mut moved = |done: u64, total: u64| progress(UiEvent::PullProgress { done, total });
     match super::client::pull_into_watching(
@@ -168,7 +175,10 @@ pub async fn pull_watching(
                 Err(error) => ended(Err(error), None, false, 0),
             }
         }
-        Err(error) => ended(Err(error.to_string()), None, false, 0),
+        Err(error) => PullEnd {
+            reach: super::board::Reach::failed(&error),
+            ..ended(Err(error.to_string()), None, false, 0)
+        },
     }
 }
 

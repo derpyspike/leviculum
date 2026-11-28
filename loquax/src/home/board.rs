@@ -548,6 +548,26 @@ pub enum Reach {
     Refused(Status),
 }
 
+impl Reach {
+    /// What an ask's end says of the home: an answer is a home that
+    /// answers, a refusal a home that refused, and every other failure (no
+    /// path, no link, no answer, a transfer that broke) a home that is
+    /// unreachable. The board's [`Session::finished`] and a desktop pull's
+    /// end (`runner::PullEnd::reach`) both judge by it.
+    pub fn after<T>(result: &Result<T, HomeError>) -> Self {
+        result.as_ref().err().map_or(Self::Connected, Self::failed)
+    }
+
+    /// What an ask that failed with `error` says of the home: refused, or
+    /// unreachable.
+    pub fn failed(error: &HomeError) -> Self {
+        match error {
+            HomeError::Refused(status) => Self::Refused(*status),
+            _ => Self::Unreachable,
+        }
+    }
+}
+
 /// The first wait after an ask that did not get through.
 pub const BACKOFF_FIRST_MS: u64 = 30_000;
 /// The longest wait between two asks of a home that does not answer.
@@ -618,20 +638,18 @@ impl Session {
 
     /// An ask ended at `now_ms` with `result`.
     pub fn finished(&mut self, now_ms: u64, result: &Result<Outcome, HomeError>) {
-        match result {
-            Ok(_) => {
-                self.reach = Reach::Connected;
+        self.reach = Reach::after(result);
+        match self.reach {
+            Reach::Connected | Reach::Unknown => {
                 self.failures = 0;
                 self.backoff_ms = BACKOFF_FIRST_MS;
                 self.next_ms = now_ms.saturating_add(PULL_EVERY_MS);
             }
-            Err(HomeError::Refused(status)) => {
-                self.reach = Reach::Refused(*status);
+            Reach::Refused(_) => {
                 self.failures = self.failures.saturating_add(1);
                 self.next_ms = now_ms.saturating_add(BACKOFF_MAX_MS);
             }
-            Err(_) => {
-                self.reach = Reach::Unreachable;
+            Reach::Unreachable => {
                 self.failures = self.failures.saturating_add(1);
                 self.next_ms = now_ms.saturating_add(self.backoff_ms);
                 self.backoff_ms = self.backoff_ms.saturating_mul(2).min(BACKOFF_MAX_MS);

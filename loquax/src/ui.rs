@@ -3366,6 +3366,12 @@ pub enum UiEvent {
     MailboxTold(Box<mailbox_page::Told>),
     /// How this device reaches its mailbox now (1642); the rest stays.
     MailboxReach(Box<mailbox_page::Reach>),
+    /// What a client's pull found of its home (#232,
+    /// [`crate::home::board::Reach::after`]), told before its
+    /// [`UiEvent::FetchDone`]: an unreachable home is the mailbox's word
+    /// [`crate::home::board::Word::Unreachable`], which the header says, and
+    /// a home that answered takes that word back. A refusal leaves it.
+    HomeReach(crate::home::board::Reach),
     /// The profile's "Share my address" where the share is a copy: the
     /// window and the terminal ([`intent::Intent::ShareCode`]).
     ShareCode,
@@ -4195,6 +4201,17 @@ fn fold<B: InputBuffer + Default>(model: &mut UiModel<B>, event: UiEvent) -> Vec
         }
         UiEvent::MailboxReach(reach) => {
             model.profile.reach = *reach;
+            Vec::new()
+        }
+        UiEvent::HomeReach(reach) => {
+            use crate::home::board::{Reach, Word};
+            if let profile::Mailbox::Away { word, .. } = &mut model.profile.mailbox {
+                match reach {
+                    Reach::Unreachable => *word = Some(Word::Unreachable),
+                    Reach::Connected if *word == Some(Word::Unreachable) => *word = None,
+                    _ => {}
+                }
+            }
             Vec::new()
         }
         UiEvent::ShareCode => model.share_code(),
@@ -8277,6 +8294,16 @@ fn fetch_shown<B>(model: &UiModel<B>) -> bool {
 /// takes the first that fits. The word is long, so the narrower forms say
 /// `pn` (1153: "mailbox" now means the user's Loquax Mailbox).
 fn mailbox_words<B>(model: &UiModel<B>) -> Vec<String> {
+    // A home's client whose mailbox does not answer says so first (#232):
+    // the core's word, which only a pull that found the home unreachable
+    // sets ([`UiEvent::HomeReach`]), not every failed fetch.
+    if let profile::Mailbox::Away {
+        word: Some(word @ crate::home::board::Word::Unreachable),
+        ..
+    } = &model.profile.mailbox
+    {
+        return vec![word.text().resolve(model.lang)];
+    }
     if model.mailbox.node.is_none() {
         // Without a relay nothing is said until a send needs one (1279, walk
         // finding 21): "no propagation node" in every chat was the default
@@ -13294,6 +13321,79 @@ pub(crate) mod tests {
         );
         assert!(text(&wide.messages[1]).trim().chars().all(|c| c == '─'));
         assert_eq!(wide.compose_title, "to Unknown");
+    }
+
+    /// A home's client whose mailbox does not answer (#232): the header
+    /// says so in the core's word ([`crate::home::board::Word::Unreachable`],
+    /// "Mailbox unreachable"), on a wide pane in the mailbox's row and on a
+    /// narrow one at the title's right end. It has no relay of its own, so
+    /// before this the header said nothing and only a toast spoke.
+    #[test]
+    fn the_header_says_a_home_that_does_not_answer_is_unreachable() {
+        use crate::home::board::Word;
+        let mut model = UiModel::<Field>::new(&[PEER]);
+        model.home_client = true;
+        model.profile.mailbox = profile::Mailbox::Away {
+            name: None,
+            rung: None,
+            word: Some(Word::Unreachable),
+        };
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(
+            &mut model,
+            UiEvent::Resize {
+                width: 120,
+                height: 30,
+            },
+        );
+        assert_eq!(
+            text(&view(&model).messages[0]).trim(),
+            "Mailbox unreachable"
+        );
+        model.lang = strings::Lang::De;
+        assert_eq!(
+            text(&view(&model).messages[0]).trim(),
+            "Postfach nicht erreichbar"
+        );
+        // Any other state of the home leaves the header as it was.
+        model.lang = strings::Lang::En;
+        model.profile.mailbox = profile::Mailbox::Away {
+            name: None,
+            rung: None,
+            word: Some(Word::Connected),
+        };
+        assert_eq!(text(&view(&model).messages[0]).trim(), "");
+    }
+
+    /// Only a pull that found the home unreachable puts the word in the
+    /// header (#232), not every failed fetch: a failure without
+    /// [`UiEvent::HomeReach`] (a local store that would not write) and a
+    /// refusal leave it out; a home that answers again takes it back.
+    #[test]
+    fn only_a_home_found_unreachable_puts_the_word_in_the_header() {
+        use crate::home::board::Reach;
+        use crate::home::wire::Status;
+        let mut model = UiModel::<Field>::new(&[PEER]);
+        model.home_client = true;
+        model.profile.mailbox = profile::Mailbox::Away {
+            name: None,
+            rung: None,
+            word: None,
+        };
+        update(&mut model, UiEvent::FetchDone(Err("seen store".into())));
+        assert_eq!(view(&model).messages_title_right, "", "a local failure");
+        update(
+            &mut model,
+            UiEvent::HomeReach(Reach::Refused(Status::NotAdmitted)),
+        );
+        update(&mut model, UiEvent::FetchDone(Err("refused".into())));
+        assert_eq!(view(&model).messages_title_right, "", "a refusal");
+        update(&mut model, UiEvent::HomeReach(Reach::Unreachable));
+        update(&mut model, UiEvent::FetchDone(Err("no path".into())));
+        assert_eq!(view(&model).messages_title_right, "Mailbox unreachable");
+        update(&mut model, UiEvent::HomeReach(Reach::Connected));
+        update(&mut model, UiEvent::FetchDone(Ok(0)));
+        assert_eq!(view(&model).messages_title_right, "", "it answered");
     }
 
     /// The header says the relay by the name its announce carries, "a

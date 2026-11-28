@@ -178,6 +178,9 @@ struct FetchEnd {
     /// On a client of a home node: the imported history rows the pull wrote
     /// to the store ([`runner::PullEnd::imported`]).
     imported: usize,
+    /// On a client of a home node: what the pull found of the home
+    /// ([`runner::PullEnd::reach`]); `None` on a drain.
+    reach: Option<loquax::home::board::Reach>,
 }
 
 /// A runner's tap that notes the first node a selection named.
@@ -1418,6 +1421,9 @@ impl Shell {
         }
         let pulled = end.result.is_ok();
         self.judge(&end);
+        if let Some(reach) = end.reach {
+            self.apply(UiEvent::HomeReach(reach));
+        }
         self.apply(UiEvent::FetchDone(end.result.map_err(|e| e.to_string())));
         if pulled {
             self.ask_pages();
@@ -1691,7 +1697,7 @@ async fn fetch(
 ) -> FetchEnd {
     let started = tokio::time::Instant::now();
     let mut watched = Watched { tap, node: None };
-    let (result, cursor, settled, imported) = match &context.client {
+    let (result, cursor, settled, imported, reach) = match &context.client {
         Some(client) => {
             let end = runner::pull_watching(
                 &mut watched,
@@ -1706,9 +1712,10 @@ async fn fetch(
                 end.cursor,
                 end.settled,
                 end.imported,
+                Some(end.reach),
             )
         }
-        None => (drain(&mut watched, context).await, None, false, 0),
+        None => (drain(&mut watched, context).await, None, false, 0, None),
     };
     FetchEnd {
         result,
@@ -1717,6 +1724,7 @@ async fn fetch(
         cursor,
         settled,
         imported,
+        reach,
     }
 }
 
