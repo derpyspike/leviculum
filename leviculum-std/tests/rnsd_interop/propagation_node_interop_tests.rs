@@ -14,8 +14,10 @@
 //! core so the counterpart on the wire is the genuine Python stack.
 
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
+use futures::FutureExt;
 use rand_core::OsRng;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -661,9 +663,13 @@ async fn the_capped_collection_completes_when_the_reference_drops_a_response_tha
 /// `request_messages_from_propagation_node` meets a link that exists and is
 /// not ACTIVE, only logs, and leaves the transfer state at the previous
 /// round's `PR_COMPLETE` (`reference/LXMF/LXMF/LXMRouter.py:541-542`).
+/// The hold on the closed link lasts until the drain has read the state
+/// after its request and the link status, so the panic names the CLOSED
+/// link (`Some(4)`) whenever the reference's `clean_links` runs; the
+/// bridge even runs it right as the request returns, the earliest moment.
 /// See `drain_one_message`.
 #[tokio::test]
-#[should_panic(expected = "the sync never left PR_COMPLETE")]
+#[should_panic(expected = "before and after the request, propagation link status Some(4)")]
 async fn a_sync_the_reference_never_started_fails_with_the_client_state() {
     collect_capped_mailbox(Forced::ClosedLinkBeforeRound2).await;
 }
@@ -782,14 +788,35 @@ async fn collect_capped_mailbox(forced: Forced) {
                 .await
                 .expect("hold the list request's registration");
         }
-        if forced == Forced::ClosedLinkBeforeRound2 && rounds == 2 {
+        let hold_link = forced == Forced::ClosedLinkBeforeRound2 && rounds == 2;
+        if hold_link {
             recipient
                 .lxmf_close_propagation_link()
                 .await
                 .expect("close the recipient's propagation link");
         }
         let before = received.len();
-        resyncs += drain_one_message(&mut host, &recipient).await;
+        // The closed link stays held until the drain has read the state
+        // after its request and the link status, so what it reports never
+        // depends on when the reference's clean_links runs. The drain may
+        // panic, so the hold is released on that path too, then the panic
+        // goes on.
+        let drained = AssertUnwindSafe(drain_one_message(&mut host, &recipient))
+            .catch_unwind()
+            .await;
+        if hold_link {
+            let released = recipient.lxmf_release_propagation_link_hold().await;
+            if drained.is_ok() {
+                assert!(
+                    released.expect("release the propagation link hold"),
+                    "the hold set before round 2 must still be in place"
+                );
+            }
+        }
+        resyncs += match drained {
+            Ok(dropped) => dropped,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         // PR_COMPLETE is set after the messages were handed to the
         // delivery callback (LXMRouter.py:1622-1643), so they are here.
         received = recipient.lxmf_get_received().await.expect("received");

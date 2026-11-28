@@ -2207,14 +2207,21 @@ class TestDaemon:
             if self.lxmf_router is None:
                 return {"error": "lxmf not initialized"}
             self._install_response_recorder()
-            try:
-                self.lxmf_router.request_messages_from_propagation_node(
-                    self.lxmf_identity
-                )
-            finally:
-                # lxmf_close_propagation_link held the router's link cleaning
-                # for exactly this one call.
-                self.propagation_link_clean_held = False
+            # A clean_links hold set by lxmf_close_propagation_link stays in
+            # place after this call: the caller still reads the transfer
+            # state and the link status, and only
+            # lxmf_release_propagation_link_hold lets the router clean up.
+            self.lxmf_router.request_messages_from_propagation_node(
+                self.lxmf_identity
+            )
+            if getattr(self, "clean_links_after_next_request", False):
+                # Test-only instrument set by lxmf_close_propagation_link:
+                # the jobs thread's clean_links (every 4 s, LXMRouter.py:31,
+                # :873, :889-890) at the earliest moment it can meet the request,
+                # right as the call returns, so the test never depends on
+                # where in its 4 s period that job happens to fall.
+                self.clean_links_after_next_request = False
+                self.lxmf_router.clean_links()
             return {"result": "ok"}
 
         elif method == "lxmf_propagation_link_status":
@@ -2228,11 +2235,12 @@ class TestDaemon:
         elif method == "lxmf_close_propagation_link":
             # Test-only: tear the client's propagation link down and keep the
             # router from cleaning it up (LXMRouter.clean_links drops a CLOSED
-            # outbound link, :990-1001) until the next
-            # lxmf_request_from_propagation_node has returned. That call then
-            # meets a link that exists but is not ACTIVE, the one path on
-            # which request_messages_from_propagation_node only logs and
-            # leaves the transfer state as it was (LXMRouter.py:541-542).
+            # outbound link, :990-1001) until lxmf_release_propagation_link_hold.
+            # The next lxmf_request_from_propagation_node then meets a link
+            # that exists but is not ACTIVE, the one path on which
+            # request_messages_from_propagation_node only logs and leaves the
+            # transfer state as it was (LXMRouter.py:541-542), and the caller
+            # reads that state and the CLOSED link before anything cleans up.
             if self.lxmf_router is None:
                 return {"error": "lxmf not initialized"}
             link = self.lxmf_router.outbound_propagation_link
@@ -2240,8 +2248,17 @@ class TestDaemon:
                 return {"error": "no propagation link to close"}
             self._install_link_clean_hold()
             self.propagation_link_clean_held = True
+            self.clean_links_after_next_request = True
             link.teardown()
             return {"result": link.status}
+
+        elif method == "lxmf_release_propagation_link_hold":
+            # Ends the hold lxmf_close_propagation_link set; the router's next
+            # clean_links drops the closed link again. Returns whether a hold
+            # was in place.
+            held = bool(getattr(self, "propagation_link_clean_held", False))
+            self.propagation_link_clean_held = False
+            return {"result": held}
 
         elif method == "lxmf_propagation_stranded":
             # Request ids the client's propagation link holds as SENT although

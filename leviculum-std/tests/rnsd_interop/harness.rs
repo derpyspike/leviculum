@@ -2835,13 +2835,24 @@ impl TestDaemon {
     }
 
     /// Test-only: tear the Python client's propagation link down and keep
-    /// its router from cleaning the closed link up until the next
-    /// [`Self::lxmf_request_from_propagation_node`] has returned, so that
-    /// call meets a link that exists but is not ACTIVE.
+    /// its router from cleaning the closed link up until
+    /// [`Self::lxmf_release_propagation_link_hold`], so the next
+    /// [`Self::lxmf_request_from_propagation_node`] meets a link that exists
+    /// but is not ACTIVE, and its caller reads that state undisturbed.
     pub async fn lxmf_close_propagation_link(&self) -> Result<(), HarnessError> {
         self.query("lxmf_close_propagation_link", serde_json::json!({}))
             .await?;
         Ok(())
+    }
+
+    /// Ends the hold [`Self::lxmf_close_propagation_link`] set, so the
+    /// router cleans the closed link up again. True when a hold was in
+    /// place.
+    pub async fn lxmf_release_propagation_link_hold(&self) -> Result<bool, HarnessError> {
+        let result = self
+            .query("lxmf_release_propagation_link_hold", serde_json::json!({}))
+            .await?;
+        Ok(result.as_bool().unwrap_or(false))
     }
 
     /// Request ids (hex) the Python client's propagation link still holds as
