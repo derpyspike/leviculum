@@ -353,6 +353,35 @@ mod tests {
         assert_eq!(model.focus, Pane::Conversations);
     }
 
+    /// The `m` key in the list shows the contact under the cursor on the
+    /// map: the M9 binds no letter of its own (`keys.rs`), so the key
+    /// reaches the terminal's table through `group::press` and raises
+    /// `Intent::OpenMapAt`, the intent inventory's evidence for the M9.
+    #[test]
+    fn the_m_key_shows_the_contact_under_the_cursor_on_the_map() {
+        use leviculum_ui::keymap::Ctx;
+        use loquax::keys::{panes_of, resolve};
+        use loquax::ui::intent::{Intent, Target};
+        use loquax::ui::Pane;
+        let event = Key::of(0x6d).and_then(Key::event).expect("m is a key");
+        assert_eq!(
+            resolve(&event, panes_of(Pane::Conversations), Ctx::NONE).map(Intent::from_action),
+            Some(Intent::OpenMapAt { peer: Target::Open }),
+        );
+        let mut row = 0;
+        let mut model = crate::fixture::model();
+        let peer = model.conversations.get(model.selected).map(|c| c.peer);
+        assert!(peer.is_some(), "the fixture opens on a contact");
+        assert!(!crate::map::shown(&model));
+        crate::group::press(&mut model, &mut row, &event);
+        assert!(crate::map::shown(&model), "m in the list: the map");
+        assert_eq!(
+            model.map.as_ref().and_then(|map| map.selected),
+            peer,
+            "the contact under the cursor is the selected pin"
+        );
+    }
+
     #[test]
     fn a_key_line_names_the_code() {
         let line = |code| key_line(9308251, code, Key::of(code).expect("a key"));

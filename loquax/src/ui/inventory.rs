@@ -66,6 +66,7 @@ const KEYS: &str = "loquax/src/keys.rs";
 const M9_KEYS: &str = "loquax-m9/src/keys.rs";
 const M9_GROUP: &str = "loquax-m9/src/group.rs";
 const M9_HOUSE: &str = "loquax-m9/src/house.rs";
+const M9_KEYBOARD: &str = "loquax-m9/src/keyboard.rs";
 
 const KEY: Cell = Cell::Built(Via::Key);
 const PALETTE: Cell = Cell::Built(Via::Palette);
@@ -148,7 +149,7 @@ pub const INVENTORY: &[Row] = &[
         phone: at(JAVA_LIST, "R.id.tab_map"),
         window: at(GUI, "Intent::ShowMap"),
         terminal: PALETTE,
-        m9: missing("no key opens the map"),
+        m9: at(M9_KEYBOARD, "Self::Map => Some(Command::Map)"),
     },
     Row {
         intent: "OpenMapAt",
@@ -156,7 +157,7 @@ pub const INVENTORY: &[Row] = &[
         phone: at(JAVA_LIST, "MapActivity"),
         window: at(GUI, "Intent::OpenMapAt"),
         terminal: KEY,
-        m9: missing("no key shows the peer on the map"),
+        m9: at(M9_KEYBOARD, "Intent::OpenMapAt"),
     },
     Row {
         intent: "Activate",

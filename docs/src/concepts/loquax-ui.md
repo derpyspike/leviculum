@@ -969,8 +969,8 @@ it). A missing cell is the next order.
 | `Back` | back: the bar's arrow, Esc, the M9's back key, leaving the profile | built (`session.rs`) | built (`gui.rs`) | built (key) | built (`keys.rs`) |
 | `OpenChat` | a tap or click on a conversation's row | built (`session.rs`) | built (`gui.rs`) | built (`ui.rs`) | built (`keys.rs`) |
 | `CloseChat` | leave the open chat for the list | built (`session.rs`) | built (`gui.rs`) | n/a: the list stands beside the chat; Back moves the keys to it | n/a: Back moves the keys to the list |
-| `ShowMap` | the map: its tab, the palette's map | built (`ConversationsActivity.java`) | built (`gui.rs`) | built (palette) | **missing**: no key opens the map |
-| `OpenMapAt` | a row's map pin, the chat bar's map: the peer on the map | built (`ConversationsActivity.java`) | built (`gui.rs`) | built (key) | **missing**: no key shows the peer on the map |
+| `ShowMap` | the map: its tab, the palette's map | built (`ConversationsActivity.java`) | built (`gui.rs`) | built (palette) | built (`keyboard.rs`) |
+| `OpenMapAt` | a row's map pin, the chat bar's map: the peer on the map | built (`ConversationsActivity.java`) | built (`gui.rs`) | built (key) | built (`keyboard.rs`) |
 | `Activate` | a tap or click on a scene node | n/a: each View's click is its own listener | built (`gui.rs`) | built (`tui.rs`) | n/a: no pointer |
 | `Menu` | a long press or right click on a row or a bubble: its verbs | built (`ChatActivity.java`) | built (`chat.rs`) | n/a: a row's verbs are the palette's | **missing**: no key opens a row's verbs |
 | `Dismiss` | a sheet or menu closed by a tap outside it | n/a: the system's back closes a dialog | built (`gui.rs`) | n/a: Esc is Back | n/a: the back key is Back |
