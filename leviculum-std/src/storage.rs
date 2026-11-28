@@ -3299,12 +3299,27 @@ mod check_storage_usable_tests {
         }
     }
 
+    /// What `run_child` does when the child's set-up is refused with EPERM.
+    /// Only a namespace set-up may be skipped: a host that refuses user
+    /// namespaces is a real host, but every other set-up (a chdir, an rmdir)
+    /// needs no privilege, and its failure is a defect the opt-out must not
+    /// hide.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy)]
+    enum OnSetUpFailure {
+        /// Skip with `Ok(false)` when `ALLOW_NO_USERNS` is 1, else panic.
+        SkipWithOptOut,
+        /// Panic, whatever `ALLOW_NO_USERNS` says.
+        Fail,
+    }
+
     /// Run the test `name` again in a child process of this test binary,
     /// with `CHILD_DIR` set to `dir` and `pre_exec` run in the child just
     /// before the exec. When the kernel refuses what `pre_exec` asks for
     /// with EPERM the test cannot set up its condition: that panics, naming
-    /// the step `step` recorded, unless `ALLOW_NO_USERNS` is set to 1, which
-    /// skips it with `Ok(false)` and says so. Once `step` reads
+    /// the step `step` recorded, unless `on_failure` allows the skip and
+    /// `ALLOW_NO_USERNS` is set to 1, which skips it with `Ok(false)` and
+    /// says so. Once `step` reads
     /// `SETUP_DONE` an error is the exec's and comes back as `Err`. A child
     /// counts as passed only
     /// when its output shows exactly one test that ran and passed; anything
@@ -3313,6 +3328,7 @@ mod check_storage_usable_tests {
     fn run_child(
         name: &str,
         dir: &std::path::Path,
+        on_failure: OnSetUpFailure,
         step: Option<&SetupStep>,
         pre_exec: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
     ) -> std::io::Result<bool> {
@@ -3331,7 +3347,8 @@ mod check_storage_usable_tests {
             Err(e) if step.is_some_and(|s| s.index() == SETUP_DONE) => return Err(e),
             Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
                 let failed = step.map_or(SETUP_STEPS[0], SetupStep::name);
-                if std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1") {
+                let opted_out = std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1");
+                if matches!(on_failure, OnSetUpFailure::SkipWithOptOut) && opted_out {
                     // Straight to the stream, past libtest's capture, so the
                     // skip shows in a gate log even when the test passes.
                     use std::io::Write as _;
@@ -3342,10 +3359,16 @@ mod check_storage_usable_tests {
                     );
                     return Ok(false);
                 }
-                panic!(
-                    "{name}: the child's set-up failed at {failed} ({e}); \
-                     set {ALLOW_NO_USERNS}=1 to skip it on a host that refuses this step"
-                );
+                match on_failure {
+                    OnSetUpFailure::SkipWithOptOut => panic!(
+                        "{name}: the child's set-up failed at {failed} ({e}); \
+                         set {ALLOW_NO_USERNS}=1 to skip it on a host that refuses this step"
+                    ),
+                    OnSetUpFailure::Fail => panic!(
+                        "{name}: the child's set-up failed at {failed} ({e}); \
+                         this set-up needs no privilege and is never skipped"
+                    ),
+                }
             }
             Err(e) => return Err(e),
         };
@@ -3382,8 +3405,73 @@ mod check_storage_usable_tests {
         let _ = run_child(
             "storage::check_storage_usable_tests::no_test_has_this_name_2076",
             dir.path(),
+            OnSetUpFailure::Fail,
             None,
             || Ok(()),
+        );
+    }
+
+    /// A set-up that is not a namespace's fails its test even where
+    /// `ALLOW_NO_USERNS` is 1: the opt-out is for hosts that refuse user
+    /// namespaces, and must not turn a refused chdir into a pass. The child
+    /// half runs with the opt-out set and asks `run_child` for a set-up that
+    /// fails with EPERM; the parent counts the child's verdict.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_set_up_failure_outside_the_namespace_tests_is_never_skipped() {
+        const NAME: &str = "storage::check_storage_usable_tests::\
+                            a_set_up_failure_outside_the_namespace_tests_is_never_skipped";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            assert_eq!(
+                std::env::var_os(ALLOW_NO_USERNS).as_deref(),
+                Some(std::ffi::OsStr::new("1")),
+                "the set-up: the child runs with the opt-out"
+            );
+            let dir = std::path::PathBuf::from(dir);
+            let outcome = std::panic::catch_unwind(|| {
+                run_child(
+                    "storage::check_storage_usable_tests::no_test_has_this_name_cleanup_e",
+                    &dir,
+                    OnSetUpFailure::Fail,
+                    None,
+                    || Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                )
+                .map_err(|e| e.to_string())
+            });
+            let message = match outcome {
+                Ok(result) => panic!("a refused set-up was not a failure: {result:?}"),
+                Err(payload) => payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            assert!(
+                message.contains("the child's set-up failed at the set-up")
+                    && message.contains("is never skipped"),
+                "failed for another reason: {message}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, dir.path())
+            .env(ALLOW_NO_USERNS, "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && text.contains("test result: ok. 1 passed;"),
+            "the child did not see the refused set-up fail:\n{text}"
+        );
+        assert!(
+            !text.contains("SKIPPED"),
+            "a refused chdir was skipped:\n{text}"
         );
     }
 
@@ -3452,6 +3540,7 @@ mod check_storage_usable_tests {
         let ran = run_child(
             "storage::check_storage_usable_tests::a_wide_key_that_cannot_be_narrowed_is_a_fault",
             dir.path(),
+            OnSetUpFailure::SkipWithOptOut,
             Some(&step),
             pre_exec,
         )
@@ -3536,6 +3625,7 @@ mod check_storage_usable_tests {
         let result = run_child(
             "storage::check_storage_usable_tests::no_test_has_this_name_2106",
             dir.path(),
+            OnSetUpFailure::SkipWithOptOut,
             Some(&step),
             move || {
                 set_up()?;
@@ -3656,6 +3746,7 @@ mod check_storage_usable_tests {
         let ran = run_child(
             "storage::check_storage_usable_tests::a_narrow_key_on_a_read_only_directory_is_usable",
             dir.path(),
+            OnSetUpFailure::SkipWithOptOut,
             Some(&step),
             pre_exec,
         )
@@ -3690,6 +3781,7 @@ mod check_storage_usable_tests {
         let ran = run_child(
             "storage::check_storage_usable_tests::a_relative_path_under_a_deleted_working_directory_is_a_fault",
             &gone,
+            OnSetUpFailure::Fail,
             None,
             move || {
                 // SAFETY: `path` is NUL-terminated and prepared before fork.
