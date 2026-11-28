@@ -1056,19 +1056,66 @@ fn a_receiver_with_an_unstated_carrier_asks_for_each_window_once() {
 }
 
 // ----------------------------------------------------------------------------
-// Adaptive vs PythonLike (Codeberg #85): same growth and tiering, but the
-// timeout response shrinks only the in-flight window, never window_max, so a
-// transient loss does not permanently lower the ceiling.
+// Adaptive vs PythonLike (Codeberg #85): PythonLike's growth and tiering plus
+// Current's very-slow cap on the first-part rate, and a timeout response that
+// shrinks only the in-flight window, never window_max, and never below the cap
+// at the very-slow tier. At SF10-like rates (342 B/s here) Adaptive tracks
+// Current; above the cap (3000 B/s) it tracks PythonLike.
 // ----------------------------------------------------------------------------
 
-/// Adaptive must keep PythonLike's clean-link win: on a lossless 342 B/s link
-/// the two policies are identical (they share the round-complete logic and no
-/// timeout ever fires), so Adaptive reaches the same SLOW ceiling in the same
-/// number of rounds.
+/// The SF10 regime end to end: at 342 B/s the first-part rate lands below
+/// VERY_SLOW_RATE_THRESHOLD (as in window_caps_at_4_at_342bps_current), and
+/// Adaptive must cap window_max to VERY_SLOW there like Current does, never
+/// grow to SLOW as PythonLike does (pythonlike_reaches_window_10_at_342bps),
+/// whose large rounds wedged the SF10 rig (a85753ac3).
 #[test]
-fn adaptive_matches_pythonlike_on_clean_link() {
-    let py = run_transfer(WindowPolicy::PythonLike, 51200, 342, TURNAROUND_MS, None);
+fn adaptive_caps_at_4_at_342bps() {
     let ad = run_transfer(WindowPolicy::Adaptive, 51200, 342, TURNAROUND_MS, None);
+    assert_eq!(ad.retransmits, 0, "lossless Adaptive must not retransmit");
+    assert_eq!(
+        ad.final_window_max, RESOURCE_WINDOW_MAX_VERY_SLOW,
+        "Adaptive must cap window_max to VERY_SLOW at a slow first-part rate \
+         (trajectory: {:?})",
+        ad.window_trajectory
+    );
+    assert!(
+        ad.window_trajectory
+            .iter()
+            .all(|&(_, w, m)| w <= RESOURCE_WINDOW_MAX_VERY_SLOW
+                && m == RESOURCE_WINDOW_MAX_VERY_SLOW),
+        "no round may escape the VERY_SLOW cap (trajectory: {:?})",
+        ad.window_trajectory
+    );
+}
+
+/// The SF10 regime under loss: with the cap engaged, a timeout must not
+/// shrink the window below it (Current's semantics), since each extra round
+/// is one more REQ turnaround on a half-duplex carrier.
+#[test]
+fn adaptive_holds_the_cap_on_timeout_at_342bps() {
+    let ad = run_transfer(WindowPolicy::Adaptive, 51200, 342, TURNAROUND_MS, Some(10));
+    assert!(
+        ad.receiver_timeouts >= 1,
+        "the 10% loss pattern must force at least one receiver timeout"
+    );
+    assert!(
+        ad.timeout_window_pairs
+            .iter()
+            .all(|&(before, after)| before <= RESOURCE_WINDOW_MAX_VERY_SLOW && after == before),
+        "a timeout must find the window at most at the very-slow cap and leave \
+         it there (pairs: {:?})",
+        ad.timeout_window_pairs
+    );
+}
+
+/// Above the very-slow cap Adaptive keeps PythonLike's clean-link win: on a
+/// lossless 3000 B/s link the first-part rate clears VERY_SLOW_RATE_THRESHOLD,
+/// the cap stays disengaged, no timeout fires, and Adaptive reaches the same
+/// SLOW ceiling in the same number of rounds.
+#[test]
+fn adaptive_matches_pythonlike_on_clean_fast_link() {
+    let py = run_transfer(WindowPolicy::PythonLike, 51200, 3000, TURNAROUND_MS, None);
+    let ad = run_transfer(WindowPolicy::Adaptive, 51200, 3000, TURNAROUND_MS, None);
     assert_eq!(ad.retransmits, 0, "lossless Adaptive must not retransmit");
     assert_eq!(
         ad.final_window, RESOURCE_WINDOW_MAX_SLOW,
@@ -1083,13 +1130,13 @@ fn adaptive_matches_pythonlike_on_clean_link() {
     );
 }
 
-/// The one behavioral difference: under the same 10% loss that makes
-/// PythonLike drag window_max down (pythonlike_shrinks_on_timeout), Adaptive
-/// shrinks the in-flight window on timeout but leaves window_max at the SLOW
-/// ceiling for the whole transfer.
+/// The window_max-preserving timeout, shown above the very-slow cap so the
+/// cap does not confound it: at 3000 B/s with 10% loss PythonLike drags its
+/// ceiling down, while Adaptive shrinks only the in-flight window and keeps
+/// the SLOW ceiling for the whole transfer.
 #[test]
 fn adaptive_keeps_window_max_on_timeout() {
-    let ad = run_transfer(WindowPolicy::Adaptive, 51200, 342, TURNAROUND_MS, Some(10));
+    let ad = run_transfer(WindowPolicy::Adaptive, 51200, 3000, TURNAROUND_MS, Some(10));
     assert!(
         ad.receiver_timeouts >= 1,
         "the 10% loss pattern must force at least one receiver timeout"
@@ -1116,7 +1163,7 @@ fn adaptive_keeps_window_max_on_timeout() {
     let py = run_transfer(
         WindowPolicy::PythonLike,
         51200,
-        342,
+        3000,
         TURNAROUND_MS,
         Some(10),
     );
@@ -1127,20 +1174,20 @@ fn adaptive_keeps_window_max_on_timeout() {
     );
 }
 
-/// The intact ceiling must pay off: at 342 B/s with 10% loss Adaptive
-/// re-grows to the full window between loss bursts while PythonLike stays
-/// throttled, so Adaptive completes in fewer or equal rounds (integrity is
-/// asserted inside run_transfer for both).
+/// The intact ceiling must pay off: at 3000 B/s (above the very-slow cap)
+/// with 10% loss Adaptive re-grows to the full window between loss bursts
+/// while PythonLike stays throttled, so Adaptive completes in fewer or equal
+/// rounds (integrity is asserted inside run_transfer for both).
 #[test]
 fn adaptive_beats_pythonlike_under_loss() {
     let py = run_transfer(
         WindowPolicy::PythonLike,
         51200,
-        342,
+        3000,
         TURNAROUND_MS,
         Some(10),
     );
-    let ad = run_transfer(WindowPolicy::Adaptive, 51200, 342, TURNAROUND_MS, Some(10));
+    let ad = run_transfer(WindowPolicy::Adaptive, 51200, 3000, TURNAROUND_MS, Some(10));
     assert!(
         ad.rounds <= py.rounds,
         "Adaptive must complete in fewer or equal rounds under loss \

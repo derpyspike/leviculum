@@ -1058,12 +1058,14 @@ impl IncomingResource {
                 if now_ms.saturating_sub(self.last_activity_ms) >= timeout {
                     self.retries += 1;
                     crate::tracing::debug!(
-                        "Resource timeout: retry={}/{}, waiting_for_hmu={}, consecutive_height={}, hashmap_height={}, outstanding={}",
+                        "Resource timeout: retry={}/{}, waiting_for_hmu={}, consecutive_height={}, hashmap_height={}, outstanding={}, window={}, wmax={}",
                         self.retries, RESOURCE_MAX_RETRIES,
                         self.waiting_for_hmu,
                         self.consecutive_completed_height,
                         self.hashmap_height,
                         self.outstanding_parts,
+                        self.window_state.window(),
+                        self.window_state.window_max(),
                     );
                     if self.retries >= RESOURCE_MAX_RETRIES {
                         self.status = ResourceStatus::Failed;

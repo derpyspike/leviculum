@@ -15,9 +15,10 @@ pub const RESOURCE_WINDOW_POLICY_ENV: &str = "LEVICULUM_RESOURCE_WINDOW_POLICY";
 /// `LEVICULUM_RESOURCE_WINDOW_POLICY`. Unset means the default
 /// [`WindowPolicy::Current`]; an unknown value falls back to `Current`
 /// with a warning. Current is the proven-reliable default (Priority 1
-/// robustness): the Adaptive policy can grow its window large enough to
-/// trigger a SF10 half-duplex livelock, so it stays an explicit opt-in
-/// until that is fixed. The policy stays receiver-local and never rides
+/// robustness): the Adaptive policy once grew its window large enough to
+/// trigger a SF10 half-duplex livelock; it now caps at the very-slow tier
+/// like Current, but stays an explicit opt-in until a rig A/B shows it
+/// reliable on air. The policy stays receiver-local and never rides
 /// the wire, so Python-RNS interop is unaffected.
 pub fn resource_window_policy_from_env() -> WindowPolicy {
     match std::env::var(RESOURCE_WINDOW_POLICY_ENV) {

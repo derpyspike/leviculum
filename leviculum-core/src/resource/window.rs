@@ -79,10 +79,11 @@ pub enum WindowPolicy {
     /// window_max tier from the whole-round goodput with round-count
     /// hysteresis, shrink window and window_max on receiver timeout.
     PythonLike,
-    /// PythonLike growth and rate tiering, but the timeout response shrinks
-    /// only the in-flight window toward window_min and leaves window_max
-    /// intact, so a transient loss does not permanently lower the ceiling
-    /// the window can re-grow to.
+    /// PythonLike growth and rate tiering plus Current's very-slow cap on the
+    /// first-part rate; the timeout response shrinks only the in-flight
+    /// window toward window_min (never below the cap at the very-slow tier)
+    /// and leaves window_max intact, so a transient loss does not permanently
+    /// lower the ceiling the window can re-grow to.
     Adaptive,
 }
 
@@ -181,11 +182,8 @@ impl WindowState {
         self.rounds_completed += 1;
         match policy {
             WindowPolicy::Current => self.round_complete_current(sample.first_part_rate),
-            // Adaptive shares PythonLike's round-complete logic verbatim so
-            // the two cannot drift; they differ only in on_timeout.
-            WindowPolicy::PythonLike | WindowPolicy::Adaptive => {
-                self.round_complete_pythonlike(sample.round_rate)
-            }
+            WindowPolicy::PythonLike => self.round_complete_pythonlike(sample.round_rate),
+            WindowPolicy::Adaptive => self.round_complete_adaptive(sample),
         }
     }
 
@@ -261,6 +259,25 @@ impl WindowState {
         }
     }
 
+    /// Adaptive's round-complete logic: PythonLike's round-goodput tiering,
+    /// then Current's very-slow cap keyed on the first-part rate.
+    ///
+    /// Round goodput alone does not see SF10: the first-part rate sits below
+    /// VERY_SLOW_RATE_THRESHOLD while the round goodput stays above
+    /// RATE_VERY_SLOW, so PythonLike's cap never trips, the window grows to
+    /// SLOW, and the large rounds wedged the half-duplex rig (the A/B behind
+    /// a85753ac3). Current is reliable there because it caps on the first-part
+    /// rate; applying the same cap here keeps Adaptive at VERY_SLOW exactly
+    /// where Current is, while a first-part rate at or above the threshold
+    /// leaves PythonLike's growth and FAST tiering untouched.
+    fn round_complete_adaptive(&mut self, sample: RateSample) {
+        self.round_complete_pythonlike(sample.round_rate);
+        if sample.first_part_rate < VERY_SLOW_RATE_THRESHOLD {
+            self.window_max = self.window_max.min(RESOURCE_WINDOW_MAX_VERY_SLOW);
+            self.window = self.window.min(self.window_max);
+        }
+    }
+
     /// Python's receiver-timeout shrink (Resource.py:616-621): step the
     /// window down toward window_min and pull window_max down with it, twice
     /// if the max-to-window gap exceeds the flexibility.
@@ -286,8 +303,19 @@ impl WindowState {
     /// but leave window_max alone so the window re-grows to the full ceiling
     /// as soon as the loss passes. Contrast timeout_pythonlike, which drags
     /// window_max down with the window and permanently throttles recovery.
+    ///
+    /// At the very-slow tier the floor is the cap itself, which is Current's
+    /// no-op once the window sits there: every round below the cap is one more
+    /// REQ turnaround on a half-duplex carrier, which invites the stall the
+    /// shrink meant to relieve. A window left above a lowered cap still steps
+    /// down to it.
     fn timeout_adaptive(&mut self) {
-        if self.window > self.window_min {
+        let floor = if self.window_max <= RESOURCE_WINDOW_MAX_VERY_SLOW {
+            self.window_max
+        } else {
+            self.window_min
+        };
+        if self.window > floor {
             self.window -= 1;
         }
     }
@@ -410,6 +438,16 @@ mod tests {
         }
     }
 
+    /// An Adaptive sample whose first-part rate sits at (not below) the
+    /// very-slow threshold, so only the round-goodput tiering acts.
+    /// `round_sample` sets first_part_rate = 0, which is the SF10 regime.
+    fn adaptive_sample(round_rate: u64) -> RateSample {
+        RateSample {
+            first_part_rate: VERY_SLOW_RATE_THRESHOLD,
+            round_rate,
+        }
+    }
+
     /// A mid rate: neither fast nor very slow, window_max stays SLOW.
     const MID_RATE: u64 = RATE_VERY_SLOW + 1;
 
@@ -498,7 +536,8 @@ mod tests {
 
     #[test]
     fn test_adaptive_round_complete_matches_pythonlike() {
-        // Adaptive and PythonLike share the round-complete logic verbatim:
+        // With the first-part rate at the threshold the very-slow cap stays
+        // disengaged and Adaptive's round-complete logic is PythonLike's:
         // identical state after any round sequence spanning all tiers.
         let mut py = WindowState::new();
         let mut ad = WindowState::new();
@@ -512,7 +551,7 @@ mod tests {
         ];
         for rate in rates {
             py.on_round_complete(WindowPolicy::PythonLike, round_sample(rate));
-            ad.on_round_complete(WindowPolicy::Adaptive, round_sample(rate));
+            ad.on_round_complete(WindowPolicy::Adaptive, adaptive_sample(rate));
             assert_eq!(
                 (py.window(), py.window_max(), py.window_min),
                 (ad.window(), ad.window_max(), ad.window_min)
@@ -524,7 +563,7 @@ mod tests {
     fn test_adaptive_timeout_shrinks_window_but_keeps_window_max() {
         let mut ws = WindowState::new();
         for _ in 0..(RESOURCE_WINDOW_MAX_SLOW - RESOURCE_WINDOW_INITIAL) {
-            ws.on_round_complete(WindowPolicy::Adaptive, round_sample(MID_RATE));
+            ws.on_round_complete(WindowPolicy::Adaptive, adaptive_sample(MID_RATE));
         }
         assert_eq!((ws.window(), ws.window_max()), (10, 10));
         ws.on_timeout(WindowPolicy::Adaptive);
@@ -538,9 +577,78 @@ mod tests {
         assert_eq!(ws.window_max(), RESOURCE_WINDOW_MAX_SLOW);
         // After the loss passes the window re-grows to the full ceiling.
         while ws.window() < ws.window_max() {
-            ws.on_round_complete(WindowPolicy::Adaptive, round_sample(MID_RATE));
+            ws.on_round_complete(WindowPolicy::Adaptive, adaptive_sample(MID_RATE));
         }
         assert_eq!(ws.window(), RESOURCE_WINDOW_MAX_SLOW);
+    }
+
+    /// The SF10 regime: the first-part rate sits below
+    /// VERY_SLOW_RATE_THRESHOLD while the whole-round goodput stays above
+    /// RATE_VERY_SLOW, so PythonLike's round-goodput cap never trips.
+    fn sf10_sample() -> RateSample {
+        RateSample {
+            first_part_rate: VERY_SLOW_RATE_THRESHOLD - 1,
+            round_rate: RATE_VERY_SLOW + 1,
+        }
+    }
+
+    #[test]
+    fn adaptive_caps_to_very_slow_when_first_part_rate_slow() {
+        let mut ws = WindowState::new();
+        for _ in 0..(RESOURCE_WINDOW_MAX_SLOW - RESOURCE_WINDOW_INITIAL + 5) {
+            ws.on_round_complete(WindowPolicy::Adaptive, sf10_sample());
+            assert!(
+                ws.window() <= RESOURCE_WINDOW_MAX_VERY_SLOW,
+                "Adaptive window escaped the very-slow cap: {} (max {})",
+                ws.window(),
+                ws.window_max()
+            );
+        }
+        assert_eq!(ws.window_max(), RESOURCE_WINDOW_MAX_VERY_SLOW);
+    }
+
+    #[test]
+    fn adaptive_grows_when_first_part_rate_at_threshold() {
+        // The cap is strict (<): a first-part rate exactly at the threshold
+        // leaves PythonLike's growth to SLOW intact.
+        let mut ws = WindowState::new();
+        for _ in 0..(RESOURCE_WINDOW_MAX_SLOW - RESOURCE_WINDOW_INITIAL) {
+            ws.on_round_complete(WindowPolicy::Adaptive, adaptive_sample(MID_RATE));
+        }
+        assert_eq!(ws.window(), RESOURCE_WINDOW_MAX_SLOW);
+        assert_eq!(ws.window_max(), RESOURCE_WINDOW_MAX_SLOW);
+    }
+
+    #[test]
+    fn adaptive_timeout_floor_is_the_cap_at_very_slow_tier() {
+        // Reach the very-slow tier through the policy itself, then time out:
+        // the window stays at the cap, as Current's no-op does. A shrink below
+        // the cap on a half-duplex channel only adds REQ turnarounds.
+        let mut ws = WindowState::new();
+        for _ in 0..(RESOURCE_WINDOW_MAX_SLOW - RESOURCE_WINDOW_INITIAL + 5) {
+            ws.on_round_complete(WindowPolicy::Adaptive, sf10_sample());
+        }
+        let w = ws.window();
+        for _ in 0..20 {
+            ws.on_timeout(WindowPolicy::Adaptive);
+            assert_eq!(ws.window(), w, "timeout shrank the window below the cap");
+        }
+        assert_eq!(ws.window_max(), RESOURCE_WINDOW_MAX_VERY_SLOW);
+    }
+
+    #[test]
+    fn adaptive_timeout_clamps_from_above_at_very_slow() {
+        // A window left above a lowered window_max steps down to the cap and
+        // stops there, never below.
+        let mut ws = WindowState::new();
+        ws.window_max = RESOURCE_WINDOW_MAX_VERY_SLOW;
+        ws.window = RESOURCE_WINDOW_MAX_VERY_SLOW + 2;
+        ws.on_timeout(WindowPolicy::Adaptive);
+        assert_eq!(ws.window(), RESOURCE_WINDOW_MAX_VERY_SLOW + 1);
+        for _ in 0..10 {
+            ws.on_timeout(WindowPolicy::Adaptive);
+            assert_eq!(ws.window(), RESOURCE_WINDOW_MAX_VERY_SLOW);
+        }
     }
 
     #[test]

@@ -855,6 +855,15 @@ Toolchain: Rust 1.97.1
 
 ### Fixed
 
+- The opt-in `adaptive` resource receive-window policy
+  (`LEVICULUM_RESOURCE_WINDOW_POLICY=adaptive`, #85) no longer grows its
+  window to 10 at SF10-like rates, where its large rounds wedged the
+  half-duplex rig: it now caps window_max at 4 whenever the first-part
+  rate is below 1000 B/s, as `current` does, and a part timeout at that
+  tier no longer shrinks the window below the cap. Above the threshold it
+  keeps the PythonLike growth and the window_max-preserving timeout.
+  The default stays `current` until a rig A/B shows `adaptive` reliable.
+
 - leviculum-map-tool ground cut (#232, 1938): a TIFF input whose image
   directory sits at the end of the file and is cut inside its last entry
   is refused as a short directory; the reader panicked on it.
