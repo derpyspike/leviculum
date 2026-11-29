@@ -332,7 +332,13 @@ def findings(justfile, enumerated, metadata, elsewhere, prerequisites, forge_run
             f"whole `cargo test --workspace` (LV-1125); no other line of it "
             f"runs the targets {ELSEWHERE} does not claim."
         )
-    if WORKSPACE_RULE not in workspace_script:
+    # On a line that runs, not in a comment: a commented-out call keeps the
+    # text in the file while the suite runs bare (LV-1125 audit).
+    live = [
+        line for line in workspace_script.splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    if not any(WORKSPACE_RULE in line for line in live):
         out.append(
             f"{WORKSPACE_SCRIPT} no longer runs its suite through "
             f"`{WORKSPACE_RULE}`, so the census sees none of the tests the one "
@@ -410,7 +416,13 @@ ci-gate:
 
 FIXTURE_FORGE_RUNNER = 'GATED="$(python3 scripts/check-standard-integ.py --gated)"\n'
 FIXTURE_WORKSPACE_SCRIPT = (
-    "python3 scripts/run-with-manifest.py --gate workspace-tmp --timeout 7200 -- \\\n"
+    "python3 scripts/run-with-manifest.py --gate workspace-tmp --timeout 14400 -- \\\n"
+    '    env TMPDIR="$scratch" "${suite[@]}"\n'
+)
+# The manifest call is still in the text, but only as a comment: the suite
+# runs bare, and the census sees none of it.
+FIXTURE_WORKSPACE_COMMENTED = (
+    "# python3 scripts/run-with-manifest.py --gate workspace-tmp --timeout 14400 -- \\\n"
     '    env TMPDIR="$scratch" "${suite[@]}"\n'
 )
 
@@ -446,6 +458,11 @@ def selftest():
         ),
         (
             "the workspace run loses its manifest",
+            FIXTURE_JUSTFILE, targets, meta, good_claims, prereqs,
+            "scripts/tmp-leftovers.sh no longer runs its suite through",
+        ),
+        (
+            "the workspace run's manifest call is only a comment",
             FIXTURE_JUSTFILE, targets, meta, good_claims, prereqs,
             "scripts/tmp-leftovers.sh no longer runs its suite through",
         ),
@@ -511,7 +528,12 @@ def selftest():
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(text)
             runner = "" if "drops the required-features rule" in label else forge
-            workspace = "" if "loses its manifest" in label else FIXTURE_WORKSPACE_SCRIPT
+            if "loses its manifest" in label:
+                workspace = ""
+            elif "only a comment" in label:
+                workspace = FIXTURE_WORKSPACE_COMMENTED
+            else:
+                workspace = FIXTURE_WORKSPACE_SCRIPT
             got = findings(
                 path, enumerated, metadata, ("fixture", claims), ("fixture", pre), runner, workspace
             )
