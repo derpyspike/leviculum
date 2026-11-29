@@ -121,7 +121,8 @@ pub struct Gesture {
     /// The view's size in screen pixels.
     w: u32,
     h: u32,
-    /// `scale`, `offX`, `offY` (`MapView.java:221-230`).
+    /// `scale`, `offX`, `offY`, fields of
+    /// `loquax-android/android/src/network/leviculum/loquax/MapView.java#MapView`.
     scale: f64,
     off: (f64, f64),
     /// The pinch events' share of `off` (order 1833).
@@ -264,7 +265,9 @@ impl Gesture {
         }
     }
 
-    /// `place` (`MapView.java:1316-1388`) and the fields `drawFrames`
+    /// `place`
+    /// (`loquax-android/android/src/network/leviculum/loquax/MapView.java#MapView::place`)
+    /// and the fields `drawFrames`
     /// keeps from the answer: what the fingers did since the ask stays,
     /// the rest is absorbed by the frame. `moving` is a finger down or a
     /// fly running, as the Java reads `touching || flying || coasting`;
