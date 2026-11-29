@@ -77,10 +77,27 @@ fn a_globe_disk_with_content_on_space_passes_map_content() {
 }
 
 #[test]
+fn a_small_blank_globe_disk_on_space_fails_map_content() {
+    // Radius 80: space outnumbers paper, so were space counted, it would
+    // be the one colour and the whole bare disk content.
+    let small = frame(|x, y| {
+        let (dx, dy) = (x as f64 - 150.0, y as f64 - 200.0);
+        match dx * dx + dy * dy <= 80.0 * 80.0 {
+            true => PAPER,
+            false => SPACE,
+        }
+    });
+    let v = map_content(&small, &[], (0, 0), Some(SPACE), None);
+    assert!(!v.pass, "a small bare disk on space is a blank map: {v:?}");
+    assert!(v.note.contains("rgb(247, 243, 239)"), "{v:?}");
+}
+
+#[test]
 fn a_frame_of_space_alone_fails_map_content() {
     let v = map_content(&frame(|_, _| SPACE), &[], (0, 0), Some(SPACE), None);
     assert!(!v.pass, "space and no globe is no map: {v:?}");
     assert_eq!(v.value, 0.0, "{v:?}");
+    assert!(v.note.contains("space and no globe"), "{v:?}");
 }
 
 #[test]
