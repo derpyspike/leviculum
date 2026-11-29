@@ -3993,7 +3993,7 @@ fn a_pinch_out_over_open_sea_brings_the_world_back() {
             ask.zoom_milli = base.zoom_milli;
         }
         let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
-        java.place(&shown, moving);
+        java.place(&shown, moving, false, false);
         shown
     };
     let first = render(&mut java, false, true);
@@ -4156,7 +4156,7 @@ fn a_phone_pinch_as_java_sends_it_keeps_the_place() {
             ask.zoom_milli = base.zoom_milli;
         }
         let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
-        java.place(&shown, moving);
+        java.place(&shown, moving, false, false);
         shown
     };
     use leviculum_map::blend::Blend;
@@ -4313,7 +4313,7 @@ fn device_pinch(
             |java: &mut loquax_android::gesture::Gesture, mut ask: MapRequest, moving: bool| {
                 ask.moving = moving;
                 let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
-                java.place(&shown, moving);
+                java.place(&shown, moving, false, false);
                 shown
             };
         // The globe at its floor, turned so the dot sits where the
@@ -4591,7 +4591,7 @@ fn a_pinch_with_the_detectors_scroll_keeps_the_place_under_the_focal_point() {
             ask.zoom_milli = base.zoom_milli;
         }
         let (shown, _) = frame(&loquax_android::map::render(&ask, Some(Vec::new()), now()));
-        java.place(&shown, moving);
+        java.place(&shown, moving, false, false);
         shown
     };
     let blend = |s: &MapShown| {
@@ -4778,7 +4778,7 @@ fn a_drag_on_the_turning_globe_never_moves_the_shown_frame() {
         let render =
             |java: &mut loquax_android::gesture::Gesture, ask: &MapRequest, moving: bool| {
                 let (shown, _) = frame(&loquax_android::map::render(ask, Some(Vec::new()), now()));
-                java.place(&shown, moving);
+                java.place(&shown, moving, false, false);
                 shown
             };
         let first = MapRequest {
@@ -4832,4 +4832,90 @@ fn a_drag_on_the_turning_globe_never_moves_the_shown_frame() {
             "{name}: {landed} frames landed, turned {turned}"
         );
     }
+}
+
+/// LV-1077 through the map library (audit of 2203, condition 1): the
+/// small phone of the lev-apk smoke 20261128T155926 sat on the globe at
+/// z3.729 while a region loaded, so a re-ask was owed when the locate
+/// frame (the crosshair, `at_*` at z16) landed. `MapView.place` carried
+/// that frame as a gesture's continuation, a = 2^(3.729 - 16), the next
+/// request asked `zoom_by_milli=-12271` and the library drew the globe
+/// again. A jump's frame is the view asked: it lands as drawn whatever is
+/// owed, the next request asks no zoom and the view stays at z16 at
+/// Berlin. Driven through the device's gesture mirror, as Java asks.
+#[test]
+fn a_locate_answered_while_a_re_ask_is_owed_stays_at_the_street() {
+    use loquax_android::gesture::{jumps, Gesture};
+    let home = tempfile::tempdir().expect("home");
+    let maps = home.path().join("maps");
+    std::fs::create_dir_all(&maps).expect("maps");
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../leviculum-map/fixtures");
+    for name in ["wide.lmr", "mitte.lmr"] {
+        std::fs::copy(fixtures.join("berlin").join(name), maps.join(name)).expect("a region");
+    }
+    std::fs::write(
+        home.path().join(loquax::config::CONFIG_FILE),
+        "map_autoload = off\n",
+    )
+    .expect("config");
+    loquax_android::map::hold_rung(home.path(), Some(0));
+    let dir = home.path().display().to_string();
+    let berlin = LatLon::from_degrees(52.52, 13.405);
+    let at = project(berlin);
+    let mut java = Gesture::new(W, H);
+    let render =
+        |ask: &MapRequest| frame(&loquax_android::map::render(ask, Some(Vec::new()), now())).0;
+    // The globe frame the smoke sat on.
+    let globe = MapRequest {
+        dir: dir.clone(),
+        density_milli: 1000,
+        x: Some(at.x),
+        y: Some(at.y),
+        zoom_milli: Some(3_729),
+        moving: false,
+        ..java.ask()
+    };
+    let shown = render(&globe);
+    assert_eq!(shown.zoom_milli, 3_729, "the globe frame at z3.729");
+    java.place(&shown, false, jumps(&globe), false);
+    // The locate, answered while a load's re-ask is owed.
+    let locate = MapRequest {
+        dir: dir.clone(),
+        density_milli: 1000,
+        at_lat_e6: Some(52_520_000),
+        at_lon_e6: Some(13_405_000),
+        at_zoom_milli: Some(16_000),
+        moving: false,
+        ..java.ask()
+    };
+    assert!(jumps(&locate), "a locate is a jump");
+    let shown = render(&locate);
+    assert_eq!(shown.zoom_milli, 16_000, "the locate answered at z16");
+    java.place(&shown, false, jumps(&locate), true);
+    // The owed re-ask, as drawFrames builds it.
+    let next = MapRequest {
+        dir: dir.clone(),
+        density_milli: 1000,
+        moving: false,
+        ..java.ask()
+    };
+    assert_eq!(
+        next.zoom_by_milli, 0,
+        "the request after the locate asks a zoom of {} thousandths",
+        next.zoom_by_milli
+    );
+    let after = render(&next);
+    let centre = leviculum_map::mercator::unproject(World {
+        x: after.x,
+        y: after.y,
+    });
+    assert_eq!(
+        after.zoom_milli, 16_000,
+        "the frame after the locate stays at z16"
+    );
+    let (lat, lon) = (centre.lat_e7 / 10, centre.lon_e7 / 10);
+    assert!(
+        (lat - 52_520_000).abs() <= 1_000 && (lon - 13_405_000).abs() <= 1_000,
+        "the frame after the locate stays at Berlin, not {lat} {lon} (e6)"
+    );
 }

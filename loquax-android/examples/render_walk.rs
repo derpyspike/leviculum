@@ -1030,7 +1030,7 @@ impl Walk {
         // the device never calls — which is how the walk stayed green
         // (0 of 670) while the APK lost Morocco by 300 km.
         let mut mirror = loquax_android::gesture::Gesture::new(size.w, size.h);
-        mirror.place(&last, false);
+        mirror.place(&last, false, false, false);
         reset_peak();
         let heap_start = live();
         let mut held: Vec<u8> = Vec::new();
@@ -1178,7 +1178,12 @@ impl Walk {
                 );
             }
             if drawn.shown.ok {
-                mirror.place(&drawn.shown, ask.moving);
+                mirror.place(
+                    &drawn.shown,
+                    ask.moving,
+                    loquax_android::gesture::jumps(&ask),
+                    false,
+                );
             }
             if drawn.shown.ok && drawn.shown.turns {
                 if let Some(fit) = disk_fit(&java.screen, space) {
@@ -1244,9 +1249,10 @@ impl Walk {
             moving: false,
             ..mirror.ask()
         };
+        let rest_jumps = loquax_android::gesture::jumps(&rest);
         let drawn = java.settle(rest, self.fault);
         if drawn.shown.ok {
-            mirror.place(&drawn.shown, false);
+            mirror.place(&drawn.shown, false, rest_jumps, false);
         }
         let image = format!("{}-{name}-{}-rest", self.variant, size.name);
         let mut verdicts = self.judge(&java, &drawn, true, &image);

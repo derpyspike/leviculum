@@ -73,6 +73,21 @@ fn zoom_by(scale: f64, by: f64, zoom_milli: i64, min_zoom_milli: i64) -> f64 {
     least / scale
 }
 
+/// `MapFrame.jumps` (`MapFrame.java`, LV-1077): the request is a jump,
+/// the crosshair or a far fly (`at_lat_e6`) or "fit all" (`fit_window`).
+/// Its frame is the view asked, not the last one moved.
+pub fn jumps(request: &MapRequest) -> bool {
+    request.at_lat_e6.is_some() || request.fit_window
+}
+
+/// `MapFrame.asDrawn` (`MapFrame.java`, LV-1077): whether a landing
+/// frame is shown as drawn, the fingers' transform reset, rather than
+/// carried as the continuation of a gesture. `moving` stands for Java's
+/// `moving || touching || flying || coasting`.
+fn as_drawn(first: bool, jumped: bool, moving: bool, owed: bool) -> bool {
+    first || jumped || (!moving && !owed)
+}
+
 /// What the last request carried (`MapView.java`, the asked* fields).
 #[derive(Clone, Copy)]
 struct Asked {
@@ -249,18 +264,20 @@ impl Gesture {
         }
     }
 
-    /// `place` (`MapView.java:1320-1392`) and the fields `drawFrames`
+    /// `place` (`MapView.java:1316-1388`) and the fields `drawFrames`
     /// keeps from the answer: what the fingers did since the ask stays,
     /// the rest is absorbed by the frame. `moving` is a finger down or a
-    /// fly running, as the Java reads `touching || flying || coasting`.
-    pub fn place(&mut self, shown: &MapShown, moving: bool) {
+    /// fly running, as the Java reads `touching || flying || coasting`;
+    /// `jumped` the request was a jump ([`jumps`]); `owed` a frame was
+    /// asked again while this one rendered (`MapView.owed`).
+    pub fn place(&mut self, shown: &MapShown, moving: bool, jumped: bool, owed: bool) {
         let first = self.shown.is_none();
         let z1 = i64::from(shown.zoom_milli);
         if !moving {
             // Asked at rest: the fingers lifted, the pinch ended.
             self.scaling = false;
         }
-        if first || !moving {
+        if as_drawn(first, jumped, moving, owed) {
             self.scale = 1.0;
             self.off = (0.0, 0.0);
             self.pinch = (0.0, 0.0);
