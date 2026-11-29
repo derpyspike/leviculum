@@ -1477,9 +1477,8 @@ tree-clean-selftest:
 #
 # not-in-guards: check-processor-seam -- 8.2 s, under the ten, but it drives a
 #   compile-fail test target of its own (clause c)
-# not-in-guards: mvr -- 209 s (#316), the mvr suite itself
-# not-in-guards: build-integ-bins -- the integ binaries mvr runs against; the
-#   push path reaches it through mvr, nothing else does
+# not-in-guards: build-integ-bins -- the release binaries the mvr tests in
+#   tmp-leftovers' workspace run spawn; a release build of ten binaries
 # not-in-guards: supervised-spawn -- a cargo test target (clause c), ~10 s; its
 #   census half check-supervised-spawns is in `guards`
 # not-in-guards: lint-nrf -- cargo clippy over three firmware feature sets,
@@ -1563,7 +1562,8 @@ tree-clean-selftest:
 #   anchor rule in a script, and finder and fixer are one implementation here
 #   on purpose (docs/src/concepts/checks-and-citations.md:428)
 # not-in-guards: tmp-leftovers -- the whole `cargo test --workspace`, about
-#   ten minutes (730). Its subject is every test binary, so it has no subset.
+#   25 minutes on the land gate (730; 07aea402, 2026-11-29). Its subject is
+#   every test binary, so it has no subset.
 # not-in-guards: source-invariant-tests -- 18.8 s and a test runner of its
 #   own; its census half check-source-invariant-census is in `guards`.
 #   RUN IT BY HAND INSTEAD, before committing, whenever a pass edits a file
@@ -1598,8 +1598,8 @@ guards: tree-snapshot tree-clean-selftest check-submodules check-third-party che
 # + fmt + clippy (host + nrf) + rustdoc gate + tracing-shim + M0
 # gates + a compile check of every workspace target (#220) + a RUN of the
 # `tests/` targets whose subject is a file in this tree (the other half of
-# #220) + workspace lib
-# tests + the core suite on a 32-bit `usize` (#303) + a check of leviculum-std
+# #220) + the whole `cargo test --workspace`, once, in tmp-leftovers (LV-1125)
+# + the core suite on a 32-bit `usize` (#303) + a check of leviculum-std
 # on a target with no 64-bit atomic (#415 — a separate property from pointer
 # width: i686 is 32-bit and has one) + the citation guard +
 # the third-party notice guard (#288) + the process-supervision pair (census
@@ -1623,11 +1623,13 @@ guards: tree-snapshot tree-clean-selftest check-submodules check-third-party che
 # `check-all-targets` dependency compiles those targets but does not lint
 # them, which is exactly the gap.
 [doc('Tier 0 (~3.5 min): the gate every git push runs')]
-fast: tree-snapshot tree-clean-selftest check-submodules check-third-party check-trailers check-integ-bin-list check-ci-pipeline check-ci-secrets publish-selftest nightly-green-selftest check-publish-nightly-gate package-selftest site-publish-selftest site-unpack-docs-selftest deb-stamp-selftest version-guard lock-contention-selftest toolchain-status-selftest sweep-selftest tmp-leftovers-selftest window-bench-selftest dfu-exit-selftest m9-walk-selftest btvirt-selftest check-firmware-images check-plain-clone check-supervised-spawns check-core-lock-census check-env-knobs check-test-ports test-retry-guard no-printf-grep-pipes check-ignored-source check-just-docs check-guards-subset check-standard-integ check-python-test-prerequisites check-config-table-citations prepush-guard check-processor-seam mvr supervised-spawn lint-nrf lint-lr11xx nrf-stack-frames nrf-store-gap nrf-flash-budget m9-reproducible nrf-reproducible nrf-evt-max-size nrf-gap-device-name nrf-board-pins nrf-sd-guard nrf-uf2-volumes nrf-fw-readback rnode-chip-offsets nrf-shellcheck embassy-pins log-diff-mask-selftest firmware-no-hal firmware-no-chip-cfg nrf-module-reach hw-witness check-fuzz-lock fuzz-selftest fuzz-regress notices-guard doc-touched doc-gate changelog-links loquax-name core-no-tracing lnsd-minimal event-catalog m0-build-gate lxmf-embedded-gate loquax-core-no-std map-core-no-std lnomad-core-no-std m9-render-no-std lnomad-core-no-tui ui-no-terminal i686-usize-gate no-atomic64-gate check-all-targets deb-features-check deb-floor-check citation-guard source-invariant-tests tmp-leftovers nessa-check nessa-check-selftest walk-ratchet-selftest ux-walk-cli-selftest
+fast: tree-snapshot tree-clean-selftest check-submodules check-third-party check-trailers check-integ-bin-list check-ci-pipeline check-ci-secrets publish-selftest nightly-green-selftest check-publish-nightly-gate package-selftest site-publish-selftest site-unpack-docs-selftest deb-stamp-selftest version-guard lock-contention-selftest toolchain-status-selftest sweep-selftest tmp-leftovers-selftest window-bench-selftest dfu-exit-selftest m9-walk-selftest btvirt-selftest check-firmware-images check-plain-clone check-supervised-spawns check-core-lock-census check-env-knobs check-test-ports test-retry-guard no-printf-grep-pipes check-ignored-source check-just-docs check-guards-subset check-standard-integ check-python-test-prerequisites check-config-table-citations prepush-guard check-processor-seam build-integ-bins supervised-spawn lint-nrf lint-lr11xx nrf-stack-frames nrf-store-gap nrf-flash-budget m9-reproducible nrf-reproducible nrf-evt-max-size nrf-gap-device-name nrf-board-pins nrf-sd-guard nrf-uf2-volumes nrf-fw-readback rnode-chip-offsets nrf-shellcheck embassy-pins log-diff-mask-selftest firmware-no-hal firmware-no-chip-cfg nrf-module-reach hw-witness check-fuzz-lock fuzz-selftest fuzz-regress notices-guard doc-touched doc-gate changelog-links loquax-name core-no-tracing lnsd-minimal event-catalog m0-build-gate lxmf-embedded-gate loquax-core-no-std map-core-no-std lnomad-core-no-std m9-render-no-std lnomad-core-no-tui ui-no-terminal i686-usize-gate no-atomic64-gate check-all-targets deb-features-check deb-floor-check citation-guard source-invariant-tests tmp-leftovers nessa-check nessa-check-selftest walk-ratchet-selftest ux-walk-cli-selftest
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
-    {{manifest}} workspace-lib -- cargo test --workspace --lib
-    @# LAST, and after the three lines above rather than among the dependencies:
+    @# No `cargo test --workspace --lib` line (LV-1125): tmp-leftovers, a
+    @# dependency above, runs the whole `cargo test --workspace` under the
+    @# manifest gate `workspace-tmp`, every lib test among it.
+    @# LAST, and after the two lines above rather than among the dependencies:
     @# the subject is everything this tier did, and `cargo test` writing a file
     @# into the tree would refuse the next gate exactly as the fuzz build did.
     @# (`@#`, because just echoes a bare comment line into the gate log as if it
@@ -1741,49 +1743,41 @@ ci-gate:
 # after every commit until 2026-08-07 — a commit is not a unit anyone wants
 # tested, and forty minutes is not a wait a commit can absorb. See
 # docs/src/concepts/checks-and-citations.md.
-# Tier 1 (~15 min): Tier 0 + core/tests + ffi (incl. C-program + Python interop)
-# + proxy + rnsd_interop + the TCP-hub endurance smoke soak.
+# Tier 1 (about 90 min on the land gate before LV-1125: 07aea402 on
+# 2026-11-29 ran from before 08:28:55 to 09:58 UTC; the reviewer measures the
+# after): fast, which runs the whole workspace suite once (tmp-leftovers,
+# manifest gate `workspace-tmp`), plus what that one run cannot: the C API
+# against glibc (test-ffi), the Loquax suites that need the `tui` feature
+# (loquax-tui), the packaging check, standard-integ's per-package runs, the
+# TCP-hub endurance smoke soak, the #[ignore]d two-daemon status-parity suite
+# and the ignored-test census.
 #
-# Note on `--tests` targets: Tier 0 runs `--lib` only, so a crate's
-# tests/ directory is covered here or nowhere. Until #408 this recipe named
-# its suites one at a time and 94 of 139 targets were in no line of it;
-# loquax's python_interop was red on master for eight commits while two land
-# gates passed it (401). The lines below are the suites that need a flag, a
-# `-p` feature set or a manifest of their own; scripts/standard-integ.sh runs
-# every other target in the tree, computed rather than named, and
-# scripts/standard-integ-elsewhere.txt is the list of what it leaves to these
-# lines. check-standard-integ (in `guards`) keeps that list honest.
-[doc('Tier 1 (~15 min): fast plus the integration suites')]
+# Until LV-1125 this recipe also named core-tests, lblogd-tests, proxy,
+# rnsd-interop, event-log-subscriber, event-log-multiprocess,
+# lnode-debug-log-format, lxmf-node and a computed standard-integ run, and
+# `fast` named workspace-lib and mvr: 12582 test executions and 1651 s on the
+# land gate above, every one a test the workspace run had already executed
+# (checked by name against the `complete` manifest of b8b12eaaf: only two
+# core tests that exist without the `compression` feature were absent, and
+# core-no-tracing in `fast` runs both). What those lines gave beyond the run:
+#   * `--test-threads=1` for mvr and event_log_subscriber. Not kept: the
+#     host-wide port allocator removed the port contention and the subscriber
+#     suite takes its own lock (see `complete`), and the workspace run has
+#     executed both at default parallelism on every land gate since 730.
+#     `just mvr` keeps the flag for a pass that runs that suite alone.
+#   * rnsd_interop's 7200 s timeout for a starved host (698): the workspace
+#     run has the same 7200 s ceiling (scripts/tmp-leftovers.sh).
+#   * the manifests: the workspace run writes one, `workspace-tmp`.
+# scripts/standard-integ-elsewhere.txt claims what a recipe with its own
+# flags or features runs; check-standard-integ (in `guards`) holds those
+# claims to this file and requires `standard` to reach the workspace run.
+[doc('Tier 1: fast plus what one workspace run cannot cover')]
 standard: fast test-ffi verify-packaging loquax-tui
-    {{manifest}} core-tests -- cargo test -p leviculum-core --tests
-    # ~4 s: node_integ builds an in-process daemon + IPC + blog node, which
-    # is too slow for the Tier 0 push gate but trivial here.
-    {{manifest}} lblogd-tests -- cargo test -p lblogd --tests
-    {{manifest}} proxy -- cargo test -p leviculum-proxy
-    # 7200, not the wrapper's 1800 (698): 207 s and 396 s are the honest runs
-    # the manifests recorded, but under a quarter of a CPU the suite's 393
-    # tests summed to 2131 s of shard wall (689's survey on c4d29b71, against
-    # 355 s unconstrained), so a slow coder host exited 124 on a green suite.
-    # 7200 is 3.4x that, the wrapper default's own headroom over an honest run,
-    # and the ceiling workspace-all-targets already has. The forge does not run
-    # this suite (38ec9635).
-    {{manifest}} rnsd-interop --timeout 7200 -- cargo test -p leviculum-std --test rnsd_interop
-    {{manifest}} event-log-subscriber -- cargo test -p leviculum-std --test event_log_subscriber -- --test-threads=1
-    {{manifest}} event-log-multiprocess -- cargo test -p leviculum-std --test event_log_multiprocess
-    # The LNode debug-log format contract (Codeberg #65): pins the [HEAP] and
-    # [PANIC_COUNT] line shapes that catch-reboot.sh and the by-hand heap
-    # analysis grep, against the firmware source that emits them.
-    {{manifest}} lnode-debug-log-format -- cargo test -p leviculum-std --test lnode_debug_log_format
-    # The LXMF helper end to end (#196): two `lxmf-node` processors over TCP
-    # loopback exchange messages in both directions, plus the partitioned
-    # negative control. ~11 s, no docker — this is the part of the helper's
-    # evidence that does not need the rig, and Tier 0 runs `--lib` only, so a
-    # crate's tests/ directory is covered here or nowhere.
-    {{manifest}} lxmf-node -- cargo test -p leviculum-lxmf-node --test two_node_loopback
-    # #408: every integration target no line above or in `fast` runs, the
-    # reference/-bound suites included on a host that has the submodules
-    # (scripts/integ-prerequisites.txt). Measured cost is in the script's
-    # header.
+    # #408: the integration targets whose name another package's target
+    # shares run from their own package, and the targets whose run-time
+    # prerequisite is absent on this host are named (scripts/
+    # integ-prerequisites.txt). Everything else in the tree ran in the
+    # workspace run.
     bash scripts/standard-integ.sh
     # Endurance gate (#101): builds lnsd, boots it as a hub, asserts 100%
     # delivery + RSS plateau + no fd leak. ~15 s smoke; `--full` is on demand.
@@ -2589,10 +2583,19 @@ test-under-quota quota="25%" only="":
 # the suite in the ordinary way with TMPDIR pointed at a fresh directory of its
 # own and fails, naming them, on anything left in it once the suite exits;
 # another lane's run cannot write there, which is what keeps the verdict
-# deterministic where a diff of /tmp itself is not. About ten minutes, the
-# length of the suite it runs.
+# deterministic where a diff of /tmp itself is not. About 25 minutes, the
+# length of the suite it runs: the land gate on 07aea402 (2026-11-29) spent
+# 26 min between the end of source-invariant-tests and the start of the next
+# manifest gate, this recipe and four selftests, fmt and clippy together.
+#
+# It is also the one run of the whole workspace `fast` and `standard` make
+# (LV-1125): the suite runs under the manifest gate `workspace-tmp`, so the
+# census sees every test in it, and the named lines that only repeated its
+# tests (workspace-lib, mvr, core-tests, rnsd-interop and the rest, 12582
+# executions and 1651 s on that gate) are gone. The mvr tests in it spawn the
+# release binaries, hence the dependency.
 [doc('Fail if cargo test --workspace leaves entries in its TMPDIR')]
-tmp-leftovers:
+tmp-leftovers: build-integ-bins
     @bash scripts/tmp-leftovers.sh
 
 # 987: the recipe above must start the sccache server before it points TMPDIR

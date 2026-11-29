@@ -12,8 +12,8 @@ pipelines are below them.
 
 | Tier | Name | Trigger | Budget | Test scope |
 |------|------|---------|--------|------------|
-| 0 | `fast` | pre-push hook | ~3 min | fmt + clippy (host + nrf firmware workspace, both BSPs) + the firmware stack-frame gate + rustdoc gate + the [third-party notice guard](concepts/licensing-and-notices.md) + the pre-push guard selftest + workspace lib tests |
-| 1 | `standard` | on demand: `just standard`, once per batch | ~15 min (first run: 20-40 min cold compile) | Tier 0 + every integration-test target in the tree (the ones needing a flag or their own feature set by name, the rest computed by `scripts/standard-integ.sh`) + TCP-hub endurance smoke soak (see [Soak and endurance](soak-and-endurance.md)) + the `status_parity` two-daemon suite + the ignored-test census |
+| 0 | `fast` | pre-push hook | ~3 min | fmt + clippy (host + nrf firmware workspace, both BSPs) + the firmware stack-frame gate + rustdoc gate + the [third-party notice guard](concepts/licensing-and-notices.md) + the pre-push guard selftest + the whole `cargo test --workspace`, once (`tmp-leftovers`, manifest gate `workspace-tmp`, about 25 min on the land gate) |
+| 1 | `standard` | on demand: `just standard`, once per batch | about 90 min on the land gate before LV-1125 removed the repeated runs (07aea402, 2026-11-29) | Tier 0 (whose workspace run covers every integration-test target) + what that run cannot: the C API on glibc, the `tui`-feature Loquax suites, the per-package runs of `scripts/standard-integ.sh` + TCP-hub endurance smoke soak (see [Soak and endurance](soak-and-endurance.md)) + the `status_parity` two-daemon suite + the ignored-test census |
 | 2 | `extensive` | on demand: `systemctl --user start leviculum-ci-tier2.service`; scheduled as the tier-2 nightly, 03:37 daily | ~30-90 min | Tier 1 + the periculum `conformance/` and `regression/` corpora (docker) |
 | 3 | `nightly` (the recipe, not the nightly run) | the rig's hourly cadence of targeted hardware scenarios, plus a full run before a release | ~2-6h full | Tier 2 + LNode flash-from-HEAD + the periculum `hardware/` corpus |
 

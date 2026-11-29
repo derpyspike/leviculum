@@ -1,37 +1,35 @@
 #!/bin/bash
-# Every integration-test target `just standard` does not run by a line of its
-# own (#408).
+# What `just standard` runs of the integration-test targets beyond the one
+# workspace run (#408, LV-1125).
 #
 # `standard` used to name its integration suites one at a time, and a suite
 # nobody named ran in no tier below the nightly: on 2026-10-04 loquax's
 # python_interop was red on master for eight commits, the land gate's
 # `just standard` passed the red through twice, and only `just complete` on
 # origin/master saw it (401). That is the shape #194 describes, one tier up.
+# 408 made the selection computed: every target in the tree
+# (scripts/integ-targets.sh), less the ones claimed in
+# scripts/standard-integ-elsewhere.txt, less the targets and tests whose
+# run-time prerequisite is absent on this host (scripts/integ-prerequisites.txt),
+# each printed with the path it lacks.
 #
-# So the selection is computed, the way scripts/ci-gate-integ.sh computes the
-# forge's: every target in the tree (scripts/integ-targets.sh), less the ones
-# `standard` already runs by name (scripts/standard-integ-elsewhere.txt), less
-# the targets and tests whose run-time prerequisite is absent on this host
-# (scripts/integ-prerequisites.txt), each printed with the path it lacks. On
-# the land host the `reference/` submodules are checked out and nothing is
-# skipped. scripts/check-standard-integ.py, in `just guards`, holds the
-# declarations to the Justfile and the enumeration to `cargo metadata`.
+# Since LV-1125 the selection is no longer run here as one workspace-wide
+# `cargo test --test ...`: `fast` runs the whole `cargo test --workspace`
+# once (scripts/tmp-leftovers.sh, manifest gate `workspace-tmp`), and that run
+# executes every one of these targets. Running the selection again cost
+# 1028 s and 1641 test executions on the land gate on 07aea402 (2026-11-29),
+# every one a repeat. What stays:
 #
-# COST, priced from the per-binary runtimes of the 2026-10-04 nightly's
-# `cargo test --workspace --all-targets` on schneckenschreck: the 92 targets
-# this selects on the land host hold 189 s of test time, 62 s of it
-# leviculum-lxmf-node/peering_loopback, 31 s leviculum-std/discovery_autoconnect,
-# 16 s leviculum-lxmf-node/deferred_resource_builds, 11 s each
-# leviculum-cli/selftest_ratchet_message_count and loquax/python_interop,
-# 10 s leviculum-cli/client_tools, and under 9 s each for the other 86.
-# Cargo runs the binaries one after another, so that is wall time, plus
-# linking the test binaries on the first run after a change.
+#   * the prerequisite listing: the targets and tests left out on this host,
+#     by name, with the path each lacks;
+#   * the per-package runs: a selected target whose name a claimed target
+#     shares runs from its own package, `-p` resolving features for that
+#     package alone (1306, scripts/integ-targets.sh).
 #
-# `--bins` rides along for the unit tests inside bin targets, which `--lib`
-# never selects (0.1 s). `--no-fail-fast` so a red run reports every binary,
-# not a prefix. Through run-with-manifest.py, like every test gate.
+# scripts/check-standard-integ.py, in `just guards`, holds the declarations to
+# the Justfile and the enumeration to `cargo metadata`.
 #
-# Exit 0 = everything selected passed. Exit 1 = a test failed, or a
+# Exit 0 = every per-package run passed. Exit 1 = a test failed, or a
 # declaration names a target the tree does not have.
 #
 # Usage:
@@ -58,7 +56,7 @@ die() {
 ALL="$(integ_enumerate | sort)"
 [ -n "$ALL" ] || die "the enumeration found no integration-test target at all."
 
-# Targets another line of `standard` runs: `<dir>/<name>`, or `<dir>/*`.
+# Claimed targets (see the file): `<dir>/<name>`, or `<dir>/*`.
 ELSEWHERE="$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$ELSEWHERE_FILE" | awk '{ print $1 }')"
 UNMET="$(integ_unmet_prerequisites)"
 
@@ -96,17 +94,9 @@ fi
 [ -n "$SELECTED" ] || die "nothing is selected; a gate that measures nothing reads green forever."
 
 # A selected target whose name a target left out here shares runs from its own
-# package below, or `--test <name>` would take the other along (1306,
-# scripts/integ-targets.sh).
+# package below (1306, scripts/integ-targets.sh).
 RUN_GROUPS="$(integ_run_groups "$ALL" "$SELECTED")"
 SPLIT="$(awk -F'\t' '$1 != "-" { print $1 "/" $2 }' <<<"$RUN_GROUPS")"
-ARGS=()
-while read -r name; do
-    [ -n "$name" ] || continue
-    ARGS+=(--test "$name")
-done <<EOF
-$(awk -F'\t' '$1 == "-" { print $2 }' <<<"$RUN_GROUPS")
-EOF
 
 # Single tests whose prerequisite is absent, inside a target this run selects.
 # `--exact` below makes each `--skip` a whole test name. The membership test
@@ -124,10 +114,8 @@ done <<EOF
 $UNMET
 EOF
 
-say "$(printf '%s\n' "$ALL" | wc -l) integration-test targets in the tree, $(printf '%s\n' "$SELECTED" | wc -l) selected here"
-python3 scripts/run-with-manifest.py --gate standard-integ -- \
-    cargo test --workspace --bins "${ARGS[@]}" --no-fail-fast -- --exact "${SKIP_ARGS[@]}"
-rc=$?
+say "$(printf '%s\n' "$ALL" | wc -l) integration-test targets in the tree, $(printf '%s\n' "$SELECTED" | wc -l) selected and run by the workspace run (workspace-tmp), $(printf '%s' "$SPLIT" | grep -c .) of them again from their own package"
+rc=0
 while read -r target; do
     [ -n "$target" ] || continue
     pkg="$(integ_package "${target%/*}")"

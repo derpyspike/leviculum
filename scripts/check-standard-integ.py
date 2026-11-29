@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`just standard` runs every integration-test target in the tree (#408).
+"""`just standard` runs every integration-test target in the tree (#408, LV-1125).
 
 `standard` named its integration suites one at a time until 408, and 94 of
 the workspace's 139 `tests/` targets were in no line of it. loquax's
@@ -21,7 +21,12 @@ each of them:
      that recipe's body holds. A claim whose line was deleted is a target
      `standard` silently stopped running: the synthetic omission the
      fixtures below plant.
-  3. The call. `standard` itself must run scripts/standard-integ.sh.
+  3. The call. `standard` itself must run scripts/standard-integ.sh, and
+     must reach `tmp-leftovers`, whose scripts/tmp-leftovers.sh runs the
+     whole `cargo test --workspace` under the manifest gate `workspace-tmp`.
+     Since LV-1125 that is the run that executes every target without
+     required features; standard-integ.sh no longer runs a selection of its
+     own beside it, so losing it, or its manifest, is losing the tier.
   4. The features. The computed run is one plain `cargo test --test ...`
      list with no `--features`, and cargo refuses the whole invocation when
      one of its targets declares `required-features`. Every such target must
@@ -79,6 +84,11 @@ FORGE = "ci-gate"
 FORGE_RUNNER = "scripts/ci-gate-integ.sh"
 # The line of FORGE_RUNNER that excludes the targets with required features.
 FORGE_RULE = "check-standard-integ.py --gated"
+# The recipe that runs the whole workspace once, and the line of its script
+# that puts the run under a manifest (LV-1125).
+WORKSPACE_RECIPE = "tmp-leftovers"
+WORKSPACE_SCRIPT = "scripts/tmp-leftovers.sh"
+WORKSPACE_RULE = "run-with-manifest.py --gate workspace-tmp"
 ELSEWHERE = "scripts/standard-integ-elsewhere.txt"
 PREREQUISITES = "scripts/integ-prerequisites.txt"
 # The wrapper a recipe runs a gated target's tests through so that file's
@@ -214,12 +224,13 @@ def wrapped_targets(source, metadata, claims):
     return out
 
 
-def findings(justfile, enumerated, metadata, elsewhere, prerequisites, forge_runner):
+def findings(justfile, enumerated, metadata, elsewhere, prerequisites, forge_runner, workspace_script):
     """One line per way `standard` or the forge gate can miss a target.
 
     `metadata` is {`<dir>/<name>`: [required features]}; `elsewhere` and
     `prerequisites` are (path shown in messages, data_lines); `forge_runner`
-    is the text of scripts/ci-gate-integ.sh.
+    is the text of scripts/ci-gate-integ.sh, `workspace_script` the text of
+    scripts/tmp-leftovers.sh.
     """
     recipes = dump_recipes(justfile)
     with open(justfile, encoding="utf-8") as handle:
@@ -314,6 +325,19 @@ def findings(justfile, enumerated, metadata, elsewhere, prerequisites, forge_run
             f"`{ROOT}` does not run {RUNNER}, so every target "
             f"{ELSEWHERE} does not claim runs in no line of it."
         )
+    # 3b. The one workspace run, and its manifest (LV-1125).
+    if WORKSPACE_RECIPE not in reach:
+        out.append(
+            f"`{ROOT}` does not reach `{WORKSPACE_RECIPE}`, the one run of the "
+            f"whole `cargo test --workspace` (LV-1125); no other line of it "
+            f"runs the targets {ELSEWHERE} does not claim."
+        )
+    if WORKSPACE_RULE not in workspace_script:
+        out.append(
+            f"{WORKSPACE_SCRIPT} no longer runs its suite through "
+            f"`{WORKSPACE_RULE}`, so the census sees none of the tests the one "
+            f"workspace run of `{ROOT}` executed (LV-1125)."
+        )
 
     # 4. The prerequisites name real targets.
     claim_lines = lines
@@ -360,7 +384,10 @@ def findings(justfile, enumerated, metadata, elsewhere, prerequisites, forge_run
 FIXTURE_JUSTFILE = """\
 manifest := "true"
 
-fast: mvr
+fast: mvr tmp-leftovers
+
+tmp-leftovers:
+    @bash scripts/tmp-leftovers.sh
 
 mvr:
     {{manifest}} mvr -- cargo test -p a --test mvr
@@ -382,6 +409,10 @@ ci-gate:
 """
 
 FIXTURE_FORGE_RUNNER = 'GATED="$(python3 scripts/check-standard-integ.py --gated)"\n'
+FIXTURE_WORKSPACE_SCRIPT = (
+    "python3 scripts/run-with-manifest.py --gate workspace-tmp --timeout 7200 -- \\\n"
+    '    env TMPDIR="$scratch" "${suite[@]}"\n'
+)
 
 
 def selftest():
@@ -407,6 +438,16 @@ def selftest():
             "standard stops calling the runner",
             FIXTURE_JUSTFILE.replace("    bash scripts/standard-integ.sh\n", ""),
             targets, meta, good_claims, prereqs, "does not run scripts/standard-integ.sh",
+        ),
+        (
+            "standard stops reaching the workspace run",
+            FIXTURE_JUSTFILE.replace("fast: mvr tmp-leftovers", "fast: mvr"),
+            targets, meta, good_claims, prereqs, "does not reach `tmp-leftovers`",
+        ),
+        (
+            "the workspace run loses its manifest",
+            FIXTURE_JUSTFILE, targets, meta, good_claims, prereqs,
+            "scripts/tmp-leftovers.sh no longer runs its suite through",
         ),
         (
             "claim cites a recipe standard does not reach",
@@ -470,7 +511,10 @@ def selftest():
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(text)
             runner = "" if "drops the required-features rule" in label else forge
-            got = findings(path, enumerated, metadata, ("fixture", claims), ("fixture", pre), runner)
+            workspace = "" if "loses its manifest" in label else FIXTURE_WORKSPACE_SCRIPT
+            got = findings(
+                path, enumerated, metadata, ("fixture", claims), ("fixture", pre), runner, workspace
+            )
             if expect is None and got:
                 failed.append(f"{label}: expected no finding, got {got}")
             elif expect is not None and not any(expect in line for line in got):
@@ -554,7 +598,10 @@ def run_groups_selftest():
             ("the same name qualified", "a/same", None),
         ]:
             pre = [(1, ["reference/x", line])]
-            got = findings(path, enumerated, meta, ("fixture", claims), ("fixture", pre), FIXTURE_FORGE_RUNNER)
+            got = findings(
+                path, enumerated, meta, ("fixture", claims), ("fixture", pre),
+                FIXTURE_FORGE_RUNNER, FIXTURE_WORKSPACE_SCRIPT,
+            )
             if expect is None and got:
                 failed.append(f"{label}: expected no finding, got {got}")
             elif expect is not None and not any(expect in g for g in got):
@@ -614,6 +661,7 @@ def main():
             (ELSEWHERE, data_lines(os.path.join(REPO_DIR, ELSEWHERE))),
             (PREREQUISITES, data_lines(os.path.join(REPO_DIR, PREREQUISITES))),
             open(os.path.join(REPO_DIR, FORGE_RUNNER), encoding="utf-8").read(),
+            open(os.path.join(REPO_DIR, WORKSPACE_SCRIPT), encoding="utf-8").read(),
         )
     except RuntimeError as error:
         print(f"check-standard-integ: could not check: {error}", file=sys.stderr)
@@ -626,7 +674,8 @@ def main():
         return 1
     print(
         f"check-standard-integ: {len(enumerated)} test targets, cargo agrees; "
-        f"every claim in {ELSEWHERE} is backed by its recipe; `{ROOT}` runs {RUNNER}; "
+        f"every claim in {ELSEWHERE} is backed by its recipe; `{ROOT}` runs {RUNNER} "
+        f"and reaches the `workspace-tmp` run; "
         f"`{FORGE}` runs the recipe of every target with required features"
     )
     return 0

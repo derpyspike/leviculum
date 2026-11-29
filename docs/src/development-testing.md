@@ -135,7 +135,7 @@ cargo fmt                             # apply formatter (not --check)
 End of a batch of work:
 
 ```sh
-just standard                        # Tier 1 (~15 min)
+just standard                        # Tier 1 (about 90 min before LV-1125)
 ```
 
 This is the 15-minute check the project's test discipline asks for
