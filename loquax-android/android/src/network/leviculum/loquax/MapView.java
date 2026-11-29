@@ -1046,6 +1046,9 @@ final class MapView extends View {
             int w;
             int h;
             boolean ahead;
+            // The request jumps (the crosshair, "fit all", a far fly):
+            // its frame is the view asked and lands as drawn (LV-1077).
+            boolean jumped = false;
             synchronized (this) {
                 while (!owed || getWidth() == 0 || getHeight() == 0) {
                     if (idle && visible && !touching && !coasting && getWidth() > 0 && getHeight() > 0) {
@@ -1148,6 +1151,7 @@ final class MapView extends View {
                 if (fitWindowPressed) {
                     request.put("fit_window", true);
                     fitWindowPressed = false;
+                    jumped = true;
                 }
                 if (timeZonesPressed) {
                     request.put("time_zones_toggle", true);
@@ -1158,6 +1162,7 @@ final class MapView extends View {
                     trackPressed = null;
                 }
                 if (atLat != null) {
+                    jumped = true;
                     request.put("at_lat_e6", atLat);
                     request.put("at_lon_e6", atLon);
                     if (atZoom != null) request.put("at_zoom_milli", atZoom);
@@ -1183,7 +1188,7 @@ final class MapView extends View {
             final Map<String, Object> shown = Core.renderMap(request, next);
             if (Core.bool(shown, "ok")) {
                 synchronized (this) {
-                    place(shown, w, h, moving);
+                    place(shown, w, h, moving, jumped);
                     spare = retired;
                     retired = bitmap;
                     bitmap = next;
@@ -1303,13 +1308,15 @@ final class MapView extends View {
      * fingers did since, so the map stays under them. A frame asked at
      * rest, with no finger down and nothing asked since, is shown as
      * drawn: its zoom is the one the fingers left, to a thousandth of a
-     * step, its centre to half a pixel. Called holding `this`, before the
-     * last frame's view is replaced.
+     * step, its centre to half a pixel. A frame that answers a jump
+     * (`jumped`) is shown as drawn too: it is the view asked, not the
+     * last one moved (MapFrame.asDrawn, LV-1077). Called holding `this`,
+     * before the last frame's view is replaced.
      */
-    private void place(Map<String, Object> shown, int w, int h, boolean moving) {
+    private void place(Map<String, Object> shown, int w, int h, boolean moving, boolean jumped) {
         long z1 = Core.num(shown, "zoom_milli");
         boolean first = x == null || zoomMilli == null || y == null;
-        if (first || (!moving && !touching && !flying && !coasting && !owed)) {
+        if (MapFrame.asDrawn(first, jumped, moving, touching, flying, coasting, owed)) {
             scale = 1f;
             offX = 0;
             offY = 0;

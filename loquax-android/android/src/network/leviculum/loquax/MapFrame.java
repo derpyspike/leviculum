@@ -80,6 +80,27 @@ final class MapFrame {
     }
 
     /**
+     * Whether a landing frame is shown as drawn, the fingers' transform
+     * reset, rather than carried as the continuation of what the fingers
+     * did (MapView.place). The first frame is, and a frame that answers
+     * a jump (`jumped`: the crosshair, "fit all", a fly too far to pan)
+     * is: it is the view asked, not the last one moved, and carrying it
+     * maps it back onto the last frame, a = 2^(before - after), which
+     * the next request asks as a zoom and undoes the jump. Any other
+     * frame is drawn as is only at rest, with no finger down, no fly, no
+     * coast and nothing asked since.
+     *
+     * Before LV-1077 a jump's frame went by `owed` like any other: while
+     * a region loaded, the four re-asks a second set it again during the
+     * locate frame's render, and the small phone of 2026-11-28 stayed on
+     * the globe after a z16 locate (smoke run 20261128T155926).
+     */
+    static boolean asDrawn(boolean first, boolean jumped, boolean moving, boolean touching,
+            boolean flying, boolean coasting, boolean owed) {
+        return first || jumped || (!moving && !touching && !flying && !coasting && !owed);
+    }
+
+    /**
      * The factor a pinch of `by` may scale by, when the frame shown is at
      * `zoomMilli` and scaled by `scale` already: the view's zoom never
      * goes below `minZoomMilli`, the zoom where the world at its smallest

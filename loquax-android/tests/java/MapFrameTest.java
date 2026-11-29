@@ -47,6 +47,7 @@ final class MapFrameTest {
         check(Math.abs(at - 1f) < 1e-6, "at the floor a pinch out holds: " + at);
 
         dragOnTheGlobe();
+        aJumpLandsAsDrawn();
 
         System.out.println(checks + " checks passed");
     }
@@ -158,6 +159,46 @@ final class MapFrameTest {
         check(!MapFrame.turnsOnly(true, 1.2f, 1.2f, 1910, 2173), "a zoom is no pure turn");
         check(!MapFrame.turnsOnly(false, 1f, 1f, 1910, 1910), "a flat frame is no turn");
         check(!MapFrame.turnsOnly(true, 1f, 1f, 1910, 2000), "a frame at another zoom is no pure turn");
+    }
+
+    /**
+     * LV-1077, the lev-apk smoke of 2026-11-28 20261128T155926: the small
+     * phone sat on the globe at z3.729 while the map was still loading,
+     * so a frame was re-asked four times a second (`filling`,
+     * `loading_here`) and `owed` was set again while the locate frame
+     * rendered. That frame landed at z16 and place() carried it as a
+     * gesture, a = 2^(3.729 - 16): the next request asked
+     * `zoom_by_milli=-12271` and the library drew the globe again, at
+     * Berlin. The street zoom after it pinched about a point 167 px off
+     * the centre at z3.7 and walked the view into the Mediterranean, one
+     * colour. A jump's frame (the crosshair, "fit all", a far fly) is the
+     * view asked, never the last one moved: it lands as drawn, whatever
+     * is owed. A pinch's frame keeps its leftover as before.
+     */
+    private static void aJumpLandsAsDrawn() {
+        long before = 3729;
+        long after = 16000;
+        // The red run's state when the locate frame landed: at rest, no
+        // finger, no fly, a load's re-ask owed.
+        boolean asDrawn = MapFrame.asDrawn(false, true, false, false, false, false, true);
+        check(asDrawn, "a jump's frame lands as drawn while a load's re-ask is owed");
+        float landed = 1f;
+        if (!asDrawn) {
+            landed = (float) (landed * Math.pow(2, (before - after) / 1000.0));
+        }
+        long byMilli = Math.round(1000 * Math.log(landed) / Math.log(2));
+        check(byMilli == 0, "the request after the jump asks zoom_by_milli=" + byMilli + ", not 0");
+        // A jump's frame lands as drawn under any other state too.
+        check(MapFrame.asDrawn(false, true, true, true, true, true, true), "a jump under a finger");
+        // Not a jump: a frame owed again, or one under a gesture, carries
+        // the leftover, as the pinch's anchor of order 1840 needs.
+        check(!MapFrame.asDrawn(false, false, false, false, false, false, true), "an owed frame carries");
+        check(!MapFrame.asDrawn(false, false, true, false, false, false, false), "a moving frame carries");
+        check(!MapFrame.asDrawn(false, false, false, true, false, false, false), "a touched frame carries");
+        check(!MapFrame.asDrawn(false, false, false, false, true, false, false), "a flying frame carries");
+        check(!MapFrame.asDrawn(false, false, false, false, false, true, false), "a coasting frame carries");
+        check(MapFrame.asDrawn(false, false, false, false, false, false, false), "a frame at rest as drawn");
+        check(MapFrame.asDrawn(true, false, true, true, true, true, true), "the first frame as drawn");
     }
 
     private static void check(boolean ok, String what) {
