@@ -3475,6 +3475,85 @@ mod check_storage_usable_tests {
         );
     }
 
+    /// The twin of the test above, for the namespace side: a set-up that
+    /// may be skipped is skipped, with a `SKIPPED` line, only when
+    /// `ALLOW_NO_USERNS` is exactly 1, and fails with every other value.
+    /// A host that grants user namespaces never reaches this arm through
+    /// the real namespace tests, and the seccomp check of 2073 runs on
+    /// x86_64 only; this one asks `run_child` for a refused set-up
+    /// directly, so the arm runs on every Linux host (2178).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_namespace_set_up_is_skipped_only_with_the_opt_out() {
+        const NAME: &str = "storage::check_storage_usable_tests::\
+                            a_refused_namespace_set_up_is_skipped_only_with_the_opt_out";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            let opted_out = std::env::var_os(ALLOW_NO_USERNS).is_some_and(|v| v == "1");
+            let outcome = std::panic::catch_unwind(|| {
+                run_child(
+                    "storage::check_storage_usable_tests::no_test_has_this_name_2178",
+                    &dir,
+                    OnSetUpFailure::SkipWithOptOut,
+                    None,
+                    || Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                )
+                .map_err(|e| e.to_string())
+            });
+            if opted_out {
+                match outcome {
+                    Ok(result) => assert_eq!(
+                        result,
+                        Ok(false),
+                        "an opted-out refused namespace is a skip"
+                    ),
+                    Err(_) => panic!("the opt-out did not skip a refused namespace"),
+                }
+            } else {
+                let message = match outcome {
+                    Ok(result) => panic!("a refused namespace was not a failure: {result:?}"),
+                    Err(payload) => payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .unwrap_or_default(),
+                };
+                assert!(
+                    message.contains("the child's set-up failed at the set-up")
+                        && message.contains("=1 to skip it"),
+                    "failed for another reason: {message}"
+                );
+            }
+            return;
+        }
+
+        for value in [Some("1"), None, Some("0"), Some("yes")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD_DIR, dir.path())
+                .env_remove(ALLOW_NO_USERNS);
+            if let Some(value) = value {
+                command.env(ALLOW_NO_USERNS, value);
+            }
+            let output = command.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.success() && text.contains("test result: ok. 1 passed;"),
+                "{ALLOW_NO_USERNS}={value:?}: the child did not see what it expects:\n{text}"
+            );
+            assert_eq!(
+                text.contains("SKIPPED"),
+                value == Some("1"),
+                "{ALLOW_NO_USERNS}={value:?}: SKIPPED shows only for the opt-out:\n{text}"
+            );
+        }
+    }
+
     /// The result of a libc call as an `io::Result`.
     #[cfg(target_os = "linux")]
     fn cvt(rc: libc::c_int) -> std::io::Result<()> {
