@@ -283,16 +283,36 @@ pub struct EmptyScene<'a> {
     pub why: &'a str,
 }
 
-/// [`MAP_CONTENT`] for one screen: the per cent of its blocks that hold a
-/// pixel other than its most common colour, the shown `names` (in frame
-/// pixels, the frame's margins `margins`) and undrawn pixels aside. At
-/// least [`CONTENT_MIN_PCT`], or the frame is the named `scene` in its
-/// colour. Unlike [`bare_paper`] it needs no rest frame, so a view that
-/// is blank at rest too fails here.
+/// The views whose scene really is one colour (LV-1009): a frame whose
+/// image name holds the first word is the [`EmptyScene`] the second
+/// names, in the table's water ([`empty_scene`]).
+pub const EMPTY_SCENES: [(&str, &str); 1] = [(
+    "-north-pole-",
+    "the Arctic Ocean at 85 N, open sea with no feature in view",
+)];
+
+/// The [`EmptyScene`] of the walk frame named `image`, in the table's
+/// `water`, or `None` when the name holds none of [`EMPTY_SCENES`].
+pub fn empty_scene(image: &str, water: [u8; 3]) -> Option<EmptyScene<'static>> {
+    EMPTY_SCENES
+        .iter()
+        .find(|(at, _)| image.contains(at))
+        .map(|&(_, why)| EmptyScene { colour: water, why })
+}
+
+/// [`MAP_CONTENT`] for one screen's map area: the per cent of its blocks
+/// that hold a pixel other than its most common colour, the shown `names`
+/// (in frame pixels, the frame's margins `margins`), undrawn pixels and
+/// pixels of the globe's `space` colour aside. A block of nothing but
+/// space is not part of the map and is not counted; a screen of space
+/// alone shows no map and fails. At least [`CONTENT_MIN_PCT`], or the
+/// frame is the named `scene` in its colour. Unlike [`bare_paper`] it
+/// needs no rest frame, so a view that is blank at rest too fails here.
 pub fn map_content(
     screen: &Screen,
     names: &[DrawnName],
     margins: (u32, u32),
+    space: Option<[u8; 3]>,
     scene: Option<&EmptyScene<'_>>,
 ) -> Verdict {
     let (w, h) = (screen.w as usize, screen.h as usize);
@@ -309,6 +329,7 @@ pub fn map_content(
             }
         }
     }
+    let is_space = |c: [u8; 3]| space == Some(c);
     let rgb = |x: usize, y: usize| -> Option<[u8; 3]> {
         let i = y * w + x;
         let px = screen.rgba.get(i * 4..i * 4 + 4)?;
@@ -318,10 +339,13 @@ pub fn map_content(
         }
     };
     let mut counts: std::collections::HashMap<[u8; 3], usize> = Default::default();
+    let mut spaced = false;
     for y in (0..h).step_by(MASK_STEP) {
         for x in (0..w).step_by(MASK_STEP) {
-            if let Some(c) = rgb(x, y) {
-                *counts.entry(c).or_default() += 1;
+            match rgb(x, y) {
+                Some(c) if is_space(c) => spaced = true,
+                Some(c) => *counts.entry(c).or_default() += 1,
+                None => {}
             }
         }
     }
@@ -334,16 +358,28 @@ pub fn map_content(
             rule: MAP_CONTENT,
             value: 0.0,
             limit: CONTENT_MIN_PCT,
-            pass: true,
-            note: "nothing drawn: view_covered judges it".to_string(),
+            pass: !spaced,
+            note: match spaced {
+                true => "space and no globe: no map in view".to_string(),
+                false => "nothing drawn: view_covered judges it".to_string(),
+            },
         };
     };
     let (mut blocks, mut held) = (0usize, 0usize);
     for by in (0..h).step_by(MASK_BLOCK) {
         for bx in (0..w).step_by(MASK_BLOCK) {
+            let rows = by..(by + MASK_BLOCK).min(h);
+            let cols = bx..(bx + MASK_BLOCK).min(w);
+            let all_space = rows
+                .clone()
+                .all(|y| cols.clone().all(|x| rgb(x, y).is_some_and(is_space)));
+            if all_space {
+                continue;
+            }
             blocks += 1;
-            let holds = (by..(by + MASK_BLOCK).min(h)).any(|y| {
-                (bx..(bx + MASK_BLOCK).min(w)).any(|x| rgb(x, y).is_some_and(|c| c != one))
+            let holds = rows.clone().any(|y| {
+                cols.clone()
+                    .any(|x| rgb(x, y).is_some_and(|c| c != one && !is_space(c)))
             });
             held += usize::from(holds);
         }
@@ -539,8 +575,11 @@ pub struct FrameFacts<'a> {
     pub names: &'a [DrawnName],
     /// The frame is at rest and its fades are done: the label rules apply.
     pub settled: bool,
-    /// The space colour of the globe in the frame's table.
+    /// The space colour of the globe in the frame's table: not part of
+    /// the map area [`map_content`] measures.
     pub space: [u8; 3],
+    /// The frame's view is a named one-colour scene ([`empty_scene`]).
+    pub scene: Option<EmptyScene<'a>>,
 }
 
 /// The map's round buttons on a `w` x `h` screen at `density`, in screen
@@ -644,7 +683,8 @@ pub fn frame_rules(f: &FrameFacts<'_>) -> Vec<Verdict> {
         f.screen,
         f.names,
         (f.shown.margin_x, f.shown.margin_y),
-        None,
+        Some(f.space),
+        f.scene.as_ref(),
     ));
     if f.shown.ok {
         out.extend(label_rules(f));
@@ -1092,6 +1132,7 @@ mod tests {
             names,
             settled: true,
             space: [1, 2, 3],
+            scene: None,
         })
     }
 
@@ -1126,9 +1167,9 @@ mod tests {
             }
         }
         let ink = [name("A", 5, (70, 95, 140, 105))];
-        let v = map_content(&screen, &ink, (50, 75), None);
+        let v = map_content(&screen, &ink, (50, 75), None, None);
         assert!(!v.pass && v.value == 0.0, "{v:?}");
-        let v = map_content(&screen, &[], (50, 75), None);
+        let v = map_content(&screen, &[], (50, 75), None, None);
         assert!(v.value > 0.0, "without the name its ink is content: {v:?}");
     }
 
@@ -1139,18 +1180,18 @@ mod tests {
             why: "open sea",
         };
         let water = filled(300, 400, [160, 204, 230, 255]);
-        let v = map_content(&water, &[], (0, 0), Some(&sea));
+        let v = map_content(&water, &[], (0, 0), None, Some(&sea));
         assert!(v.pass && v.note.contains("open sea"), "{v:?}");
         let paper = filled(300, 400, [247, 243, 239, 255]);
-        let v = map_content(&paper, &[], (0, 0), Some(&sea));
+        let v = map_content(&paper, &[], (0, 0), None, Some(&sea));
         assert!(!v.pass, "a blank of paper at sea still fails: {v:?}");
         let (_, map, _) = clean();
-        assert!(map_content(&map, &[], (0, 0), Some(&sea)).pass);
+        assert!(map_content(&map, &[], (0, 0), None, Some(&sea)).pass);
     }
 
     #[test]
     fn an_undrawn_screen_is_left_to_view_covered() {
-        let v = map_content(&filled(300, 400, SENTINEL), &[], (0, 0), None);
+        let v = map_content(&filled(300, 400, SENTINEL), &[], (0, 0), None, None);
         assert!(v.pass && v.note.contains("view_covered"), "{v:?}");
     }
 
@@ -1338,6 +1379,7 @@ mod tests {
             names: &names,
             settled: false,
             space: [1, 2, 3],
+            scene: None,
         });
         assert!(v.iter().all(|v| v.rule != LABEL_CURRENT_ZOOM));
     }
@@ -1513,6 +1555,7 @@ mod tests {
             names: &names,
             settled: false,
             space: [1, 2, 3],
+            scene: None,
         });
         assert!(!verdict(&v, LABEL_INSIDE_VIEW).pass);
         assert!(v.iter().all(|v| v.rule != LABEL_CURRENT_ZOOM));
