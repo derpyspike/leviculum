@@ -499,34 +499,51 @@ impl Clock for Wall {
     }
 }
 
-/// How many turns of the loop with no redraw count as idle in [`Paced`]:
-/// the loop sleeps 200 us a turn when it waits, so at least 100 ms of
-/// waiting, and a turn that builds a view is one turn however long the
-/// build takes.
+/// How many turns of the loop with no redraw count as idle in a [`Paced`]
+/// built with [`Paced::new`]: the loop sleeps 200 us a turn when it waits,
+/// so at least 100 ms of waiting, and a turn that builds a view is one
+/// turn however long the build takes. The threshold does not wait out a
+/// timed redraw: a widget's `RedrawRequest::At` is a wall instant the
+/// loop keeps apart (`redraw_at` in [`drive_on`]) and draws when the wall
+/// reaches it, whatever this clock says.
 pub const IDLE_TURNS: u32 = 500;
 
 /// A clock that the window's redraws move rather than the wall (1472,
 /// a clock since 1619): each redraw moves it `step` on, and a stretch
 /// with none of the script's events in it is skipped, so a frame sees the
 /// script's events of one step whatever the machine's speed. A window
-/// that redraws nothing for [`IDLE_TURNS`] turns moves it on too, so an
-/// event that changes nothing cannot stall the script.
+/// that redraws nothing for its idle turns ([`IDLE_TURNS`] unless built
+/// with [`Paced::with_idle`]) moves it on too, so an event that changes
+/// nothing cannot stall the script.
 pub struct Paced {
     /// When the script's events are due, sorted.
     times: Vec<std::time::Duration>,
     step: std::time::Duration,
     clock: std::time::Duration,
     idle: u32,
+    /// The turns without a redraw after which the clock moves on.
+    idle_turns: u32,
 }
 
 impl Paced {
-    pub fn new(mut times: Vec<std::time::Duration>, step: std::time::Duration) -> Self {
+    /// Moved on after [`IDLE_TURNS`] turns without a redraw.
+    pub fn new(times: Vec<std::time::Duration>, step: std::time::Duration) -> Self {
+        Self::with_idle(times, step, IDLE_TURNS)
+    }
+
+    /// Moved on after `idle_turns` turns without a redraw.
+    pub fn with_idle(
+        mut times: Vec<std::time::Duration>,
+        step: std::time::Duration,
+        idle_turns: u32,
+    ) -> Self {
         times.sort();
         Self {
             times,
             step,
             clock: std::time::Duration::ZERO,
             idle: 0,
+            idle_turns,
         }
     }
 }
@@ -534,7 +551,7 @@ impl Paced {
 impl Clock for Paced {
     fn turn(&mut self, redrawn: bool) {
         self.idle += 1;
-        if redrawn || self.idle >= IDLE_TURNS {
+        if redrawn || self.idle >= self.idle_turns {
             self.idle = 0;
             let stepped = self.clock + self.step;
             // The next event not yet due: the stretch before it is skipped.
@@ -1044,5 +1061,27 @@ mod tests {
         let px = render(view, &Theme::Light, Color::BLACK, ground, 8, 4).expect("a renderer");
         assert_eq!(px.len(), 8 * 4 * 3);
         assert_eq!(&px[..3], &[10, 20, 30]);
+    }
+
+    /// A paced clock built with its own idle threshold moves on after that
+    /// many turns without a redraw, and one built with `new` after
+    /// [`IDLE_TURNS`].
+    #[test]
+    fn a_paced_clock_moves_on_after_its_own_idle_turns() {
+        let step = std::time::Duration::from_millis(50);
+        let mut brisk = Paced::with_idle(Vec::new(), step, 3);
+        for _ in 0..2 {
+            brisk.turn(false);
+        }
+        assert_eq!(brisk.now(), std::time::Duration::ZERO);
+        brisk.turn(false);
+        assert_eq!(brisk.now(), step);
+        let mut plain = Paced::new(Vec::new(), step);
+        for _ in 0..IDLE_TURNS - 1 {
+            plain.turn(false);
+        }
+        assert_eq!(plain.now(), std::time::Duration::ZERO);
+        plain.turn(false);
+        assert_eq!(plain.now(), step);
     }
 }
