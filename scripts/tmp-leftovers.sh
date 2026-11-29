@@ -31,7 +31,7 @@
 # voice round trip's `c2enc: No such file or directory` where its line in
 # that file says a host without the tool leaves it out. This gate's subject
 # is the temp directory, not the codecs; on a host with every prerequisite
-# the command is the plain `cargo test --workspace`, unchanged.
+# the command is `cargo test --workspace --no-fail-fast`, unchanged.
 #
 # The suite runs under scripts/run-with-manifest.py as gate `workspace-tmp`:
 # since LV-1125 it is the one run of the whole workspace `fast` and `standard`
@@ -87,7 +87,12 @@ before=$(list_tmp)
 # The targets with a prerequisite absent here; a whole-target one is refused
 # by the wrapper, naming it, since `--workspace` cannot leave a target out.
 unmet_targets=$(integ_unmet_prerequisites | cut -f1 | sort -u)
-suite=(cargo test --workspace)
+# `--no-fail-fast`: without it cargo stops after the first red binary, and the
+# workspace-tmp manifest of a red run covers a prefix of the workspace while
+# reading as the whole of it (LV-1125 audit). scripts/with-prerequisites.sh
+# passes the flag through on both its paths, the untouched exec and the
+# listing-then-skip run, since it is part of the command it is handed.
+suite=(cargo test --workspace --no-fail-fast)
 if [ -n "$unmet_targets" ]; then
     mapfile -t unmet_list <<<"$unmet_targets"
     suite=(bash scripts/with-prerequisites.sh "${unmet_list[@]}" -- "${suite[@]}")
@@ -98,13 +103,21 @@ fi
 # its tests as a dozen named lines (workspace-lib, core-tests, rnsd-interop,
 # mvr, the computed standard-integ run, ...), about 1650 s of repeats. The
 # manifest is what lets the census see every test this run executed, and the
-# wrapper brings the timeout and the reaping every gate has. 7200 s, the
-# ceiling `complete`'s workspace-all-targets has for the same suite: about
-# 25 min warm on the land gate, and the named rnsd_interop line it replaces
-# had 7200 for a starved host. TMPDIR is set for the suite only, inside the
-# wrapper, so the wrapper's own files never land in the scratch directory.
+# wrapper brings the timeout and the reaping every gate has. The ceiling is
+# 14400 s, derived from the under-quota survey's recorded totals
+# (~/.local/state/leviculum-ci/under-quota/, `just test-under-quota`): the
+# one survey that ran the whole workspace at both quotas, cc6aa9b58b1c,
+# summed 833 s unconstrained and 3287 s under CPUQuota=25 % (3.9x); the
+# worst factor over the units both runs of a survey share is 6.8x
+# (ee9541afe73f), in line with the 6x 698 measured for rnsd_interop (355 s
+# to 2131 s). The suite takes about 25 min (1500 s) warm on the land gate,
+# so a host starved to a quarter CPU needs up to 1500 x 6.8 = 10200 s; 14400
+# leaves 40 % on top. The 7200 s this had first, and the named rnsd_interop
+# line it replaced, would have ended a green suite on such a host with exit
+# 124. TMPDIR is set for the suite only, inside the wrapper, so the
+# wrapper's own files never land in the scratch directory.
 status=0
-python3 scripts/run-with-manifest.py --gate workspace-tmp --timeout 7200 -- \
+python3 scripts/run-with-manifest.py --gate workspace-tmp --timeout 14400 -- \
     env TMPDIR="$scratch" "${suite[@]}" >"$log" 2>&1 || status=$?
 # What the wrapper left out, and why; the rest of its output is the suite's.
 skipped=$(grep -e '^\[with-prerequisites\]' -e '^with-prerequisites:' "$log" || true)
@@ -118,7 +131,7 @@ outside=$(comm -13 <(echo "$before") <(echo "$after") | grep -v -x -e "${scratch
 leftovers=$(find "$scratch" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
 
 if [ "$status" -ne 0 ]; then
-    echo "tmp-leftovers: cargo test --workspace failed (exit $status); its output:" >&2
+    echo "tmp-leftovers: cargo test --workspace --no-fail-fast failed (exit $status); its output:" >&2
     cat "$log" >&2
     echo "tmp-leftovers: FAIL, the suite is red, so the leftover count below is not a verdict" >&2
 fi
@@ -148,4 +161,4 @@ fi
 
 [ "$status" -eq 0 ] || exit 1
 passed=$(awk '/^test result: ok\./ { binaries++; passed += $4 } END { printf "%d tests passed in %d test binaries", passed, binaries }' "$log")
-echo "tmp-leftovers: ok, cargo test --workspace ($passed) left nothing in its TMPDIR"
+echo "tmp-leftovers: ok, cargo test --workspace --no-fail-fast ($passed) left nothing in its TMPDIR"

@@ -12,7 +12,7 @@
 # Asserted against a stub `cargo` and a stub `sccache` on PATH, so no build
 # runs and the test costs about a second. The stub cargo makes one wrapper
 # call, as the first compile of a real suite would; the stub sccache records
-# the TMPDIR of whichever call brought its "server" up. Four cases:
+# the TMPDIR of whichever call brought its "server" up. Five cases:
 #
 #   1. no server yet   -- the server comes up under the caller's TMPDIR,
 #                         never under the script's /tmp/tl.* scratch
@@ -23,6 +23,11 @@
 #                         as gate `workspace-tmp`, so the census sees every
 #                         test it ran (LV-1125: `just standard` no longer
 #                         repeats them by name)
+#   5. no-fail-fast    -- every `cargo test` call the suite makes carries
+#                         `--no-fail-fast`, so a red run still executes and
+#                         records every binary after the first red one, and
+#                         the workspace-tmp manifest covers the whole
+#                         workspace, not a prefix of it
 #
 # Positive control, i.e. proof the test can fail: point it at the script from
 # before 987 and case 1 must go red, naming the scratch path.
@@ -67,6 +72,7 @@ cat > "$WORK/bin/cargo" <<'STUB'
 if [ "${1:-}" = metadata ]; then
     exec env -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER "$REAL_CARGO" "$@"
 fi
+echo "$*" >> "$STUB_DIR/cargo-args"
 if [ -n "${RUSTC_WRAPPER:-}" ]; then
     "$RUSTC_WRAPPER" rustc --version || exit 1
 fi
@@ -139,8 +145,24 @@ elif ! grep -q 'stub_passes' "$manifest"; then
     fail "manifest: workspace-tmp.json does not name the test the suite ran: $(head -c 400 "$manifest")"
 fi
 
+# 5. --no-fail-fast on the suite (LV-1125 audit): without it cargo stops at
+# the first red binary, and the manifest of a red land gate covers only the
+# binaries before it while reading as the whole workspace. Checked on every
+# `cargo test` call of the cold case, the wrapper's listing call included.
+test_calls=$(grep -E '^test( |$)' "$WORK/cold/cargo-args" 2>/dev/null || true)
+if [ -z "$test_calls" ]; then
+    fail "no-fail-fast: the stub cargo recorded no \`cargo test\` call: $(cat "$WORK/cold/cargo-args" 2>&1)"
+else
+    while IFS= read -r call; do
+        case " $call " in
+            *" --no-fail-fast "*) ;;
+            *) fail "no-fail-fast: the suite ran \`cargo $call\` without --no-fail-fast" ;;
+        esac
+    done <<<"$test_calls"
+fi
+
 if [ "$failures" -ne 0 ]; then
     echo "test-tmp-leftovers: $failures failure(s)"
     exit 1
 fi
-echo "test-tmp-leftovers: ok, the sccache server starts outside the scratch TMPDIR and the suite leaves its manifest (4 cases)"
+echo "test-tmp-leftovers: ok, the sccache server starts outside the scratch TMPDIR and the suite leaves its manifest from a --no-fail-fast run (5 cases)"

@@ -1766,7 +1766,13 @@ ci-gate:
 #     executed both at default parallelism on every land gate since 730.
 #     `just mvr` keeps the flag for a pass that runs that suite alone.
 #   * rnsd_interop's 7200 s timeout for a starved host (698): the workspace
-#     run has the same 7200 s ceiling (scripts/tmp-leftovers.sh).
+#     run's ceiling is 14400 s (scripts/tmp-leftovers.sh), from the
+#     under-quota survey: about 25 min warm, at most 6.8x under a quarter
+#     CPU (ee9541afe73f; the whole-workspace survey cc6aa9b58b1c measured
+#     833 s against 3287 s), so up to 10200 s on a starved host.
+#   * `--no-fail-fast` on the computed standard-integ run, so a red run
+#     reports every binary: the workspace run carries it too, and its
+#     `workspace-tmp` manifest covers the whole workspace on a red run.
 #   * the manifests: the workspace run writes one, `workspace-tmp`.
 # scripts/standard-integ-elsewhere.txt claims what a recipe with its own
 # flags or features runs; check-standard-integ (in `guards`) holds those
