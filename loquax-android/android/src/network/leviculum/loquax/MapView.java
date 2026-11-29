@@ -1048,6 +1048,7 @@ final class MapView extends View {
             boolean ahead;
             // The request jumps (the crosshair, "fit all", a far fly):
             // its frame is the view asked and lands as drawn (LV-1077).
+            // Which fields make a jump is MapFrame.jumps, host-tested.
             boolean jumped = false;
             synchronized (this) {
                 while (!owed || getWidth() == 0 || getHeight() == 0) {
@@ -1151,7 +1152,6 @@ final class MapView extends View {
                 if (fitWindowPressed) {
                     request.put("fit_window", true);
                     fitWindowPressed = false;
-                    jumped = true;
                 }
                 if (timeZonesPressed) {
                     request.put("time_zones_toggle", true);
@@ -1162,7 +1162,6 @@ final class MapView extends View {
                     trackPressed = null;
                 }
                 if (atLat != null) {
-                    jumped = true;
                     request.put("at_lat_e6", atLat);
                     request.put("at_lon_e6", atLon);
                     if (atZoom != null) request.put("at_zoom_milli", atZoom);
@@ -1177,6 +1176,7 @@ final class MapView extends View {
                 atLat = null;
                 atLon = null;
                 atZoom = null;
+                jumped = MapFrame.jumps(request);
             }
             // The frame is the view and the margins on both sides (the
             // margins are at most a quarter screen, within the library's

@@ -48,6 +48,7 @@ final class MapFrameTest {
 
         dragOnTheGlobe();
         aJumpLandsAsDrawn();
+        whatIsAJump();
 
         System.out.println(checks + " checks passed");
     }
@@ -176,18 +177,13 @@ final class MapFrameTest {
      * is owed. A pinch's frame keeps its leftover as before.
      */
     private static void aJumpLandsAsDrawn() {
-        long before = 3729;
-        long after = 16000;
         // The red run's state when the locate frame landed: at rest, no
-        // finger, no fly, a load's re-ask owed.
-        boolean asDrawn = MapFrame.asDrawn(false, true, false, false, false, false, true);
-        check(asDrawn, "a jump's frame lands as drawn while a load's re-ask is owed");
-        float landed = 1f;
-        if (!asDrawn) {
-            landed = (float) (landed * Math.pow(2, (before - after) / 1000.0));
-        }
-        long byMilli = Math.round(1000 * Math.log(landed) / Math.log(2));
-        check(byMilli == 0, "the request after the jump asks zoom_by_milli=" + byMilli + ", not 0");
+        // finger, no fly, a load's re-ask owed. What the next request
+        // then asks is the map library's test
+        // a_locate_answered_while_a_re_ask_is_owed_stays_at_the_street
+        // (tests/map.rs), through the gesture mirror.
+        check(MapFrame.asDrawn(false, true, false, false, false, false, true),
+                "a jump's frame lands as drawn while a load's re-ask is owed");
         // A jump's frame lands as drawn under any other state too.
         check(MapFrame.asDrawn(false, true, true, true, true, true, true), "a jump under a finger");
         // Not a jump: a frame owed again, or one under a gesture, carries
@@ -206,5 +202,39 @@ final class MapFrameTest {
             throw new AssertionError(what);
         }
         checks++;
+    }
+    /**
+     * The request fields drawFrames marks a jump by (audit of 2203,
+     * condition 2): the crosshair, a locate or a far fly carries
+     * `at_lat_e6`, "fit all" carries `fit_window` true. A track window or
+     * the time zones' toggle alone keeps the view where the fingers left
+     * it and is no jump, nor is a plain gesture request.
+     */
+    private static void whatIsAJump() {
+        java.util.Map<String, Object> plain = new java.util.HashMap<String, Object>();
+        plain.put("zoom_by_milli", 0L);
+        plain.put("moving", false);
+        check(!MapFrame.jumps(plain), "a plain request is no jump");
+        java.util.Map<String, Object> locate = new java.util.HashMap<String, Object>(plain);
+        locate.put("at_lat_e6", 52520000L);
+        locate.put("at_lon_e6", 13405000L);
+        locate.put("at_zoom_milli", 16000L);
+        check(MapFrame.jumps(locate), "a locate is a jump");
+        java.util.Map<String, Object> far = new java.util.HashMap<String, Object>(plain);
+        far.put("at_lat_e6", 31203400L);
+        far.put("at_lon_e6", -4043000L);
+        check(MapFrame.jumps(far), "a far fly without a zoom is a jump");
+        java.util.Map<String, Object> fit = new java.util.HashMap<String, Object>(plain);
+        fit.put("fit_window", true);
+        check(MapFrame.jumps(fit), "\"fit all\" is a jump");
+        java.util.Map<String, Object> notFit = new java.util.HashMap<String, Object>(plain);
+        notFit.put("fit_window", false);
+        check(!MapFrame.jumps(notFit), "fit_window false is no jump");
+        java.util.Map<String, Object> track = new java.util.HashMap<String, Object>(plain);
+        track.put("track_window", "day");
+        check(!MapFrame.jumps(track), "a track window alone is no jump");
+        java.util.Map<String, Object> zones = new java.util.HashMap<String, Object>(plain);
+        zones.put("time_zones_toggle", true);
+        check(!MapFrame.jumps(zones), "the time zones' toggle alone is no jump");
     }
 }

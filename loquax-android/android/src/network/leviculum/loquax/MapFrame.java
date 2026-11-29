@@ -101,6 +101,17 @@ final class MapFrame {
     }
 
     /**
+     * Whether a frame request is a jump (LV-1077, the audit of 2203): it
+     * carries `at_lat_e6` (the crosshair, a locate, a fly too far to pan)
+     * or `fit_window` true ("fit all"). Its frame is the view asked and
+     * lands as drawn (asDrawn). A track window or the time zones' toggle
+     * alone is no jump: the view stays where the fingers left it.
+     */
+    static boolean jumps(java.util.Map<String, Object> request) {
+        return request.get("at_lat_e6") != null || Boolean.TRUE.equals(request.get("fit_window"));
+    }
+
+    /**
      * The factor a pinch of `by` may scale by, when the frame shown is at
      * `zoomMilli` and scaled by `scale` already: the view's zoom never
      * goes below `minZoomMilli`, the zoom where the world at its smallest
