@@ -207,3 +207,24 @@ fn a_frame_not_named_for_a_scene_gets_no_exception() {
     assert!(empty_scene("globe-north-pole", WATER).is_none());
     assert!(empty_scene("globe-northpole-z3", WATER).is_none());
 }
+
+#[test]
+fn a_scene_frame_at_the_limit_passes_as_a_map_not_as_the_scene() {
+    // 160 x 160 is 100 blocks; one ink pixel holds one: exactly the
+    // limit, which is a map's verdict, not the empty scene's.
+    let (w, h) = (160usize, 160usize);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for i in 0..w * h {
+        px.extend_from_slice(&rgba(if i == 0 { INK } else { WATER }));
+    }
+    let screen = Screen {
+        w: w as u32,
+        h: h as u32,
+        rgba: px,
+        zoom_milli: 3000,
+    };
+    let scene = empty_scene("globe-north-pole-160x160-z03000", WATER).expect("a scene");
+    let v = map_content(&screen, &[], (0, 0), Some(SPACE), Some(&scene));
+    assert_eq!(v.value, 1.0, "{v:?}");
+    assert!(v.pass && v.note.contains("blocks beside"), "{v:?}");
+}
