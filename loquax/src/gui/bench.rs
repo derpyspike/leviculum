@@ -336,44 +336,26 @@ impl headless::Clock for Held {
     }
 }
 
-/// The turns without a redraw after which [`Brisk`] moves the clock on:
-/// at least 20 ms of the loop's 200 us waits, longer than a timed redraw
-/// one 60 Hz frame out.
-const BRISK_TURNS: u32 = 100;
+/// The turns without a redraw after which the gesture tests' paced clock
+/// ([`paced`]) moves on, rather than [`headless::IDLE_TURNS`]: at least
+/// 20 ms of the loop's 200 us waits. A timed redraw (the rows' settle,
+/// the cursor's blink) is not waited out by it: the drive keeps those
+/// against the wall and draws them when due. Measured on
+/// [`the_benchs_gestures_move_the_window`]: the scrollbar's drag reaches
+/// the top at 1.4 s of its 2.4 s, and every step after changes nothing;
+/// 21 such steps of 500 turns were 4.0 s of the case's 4.4 s on a quiet
+/// host, all of it the loop's sleeps, which a loaded host stretches
+/// further.
+const IDLE_TURNS: u32 = 100;
 
-/// [`headless::Paced`], moved on after [`BRISK_TURNS`] turns without a
-/// redraw rather than [`headless::IDLE_TURNS`]. Measured on this test: the
-/// scrollbar's drag reaches the top at 1.4 s of its 2.4 s, and every step
-/// after changes nothing; 21 such steps of 500 turns were 4.0 s of the
-/// case's 4.4 s on a quiet host, all of it the loop's sleeps, which a
-/// loaded host stretches further.
-struct Brisk {
-    paced: headless::Paced,
-    idle: u32,
-}
-
-impl Brisk {
-    fn new(times: Vec<Duration>, step: Duration) -> Self {
-        Self {
-            paced: headless::Paced::new(times, step),
-            idle: 0,
-        }
-    }
-}
-
-impl headless::Clock for Brisk {
-    fn turn(&mut self, redrawn: bool) {
-        self.idle += 1;
-        let moved = redrawn || self.idle >= BRISK_TURNS;
-        if moved {
-            self.idle = 0;
-        }
-        self.paced.turn(moved);
-    }
-
-    fn now(&self) -> Duration {
-        self.paced.now()
-    }
+/// The paced clock the gesture tests run on: moved [`PACE`] (times
+/// `slow`) by a redraw, and on after [`IDLE_TURNS`] turns without one.
+fn paced(events: &[(Duration, iced::Event)], slow: u32) -> headless::Paced {
+    headless::Paced::with_idle(
+        events.iter().map(|(t, _)| *t).collect(),
+        PACE * slow,
+        IDLE_TURNS,
+    )
 }
 
 /// The clock a case is measured on.
@@ -382,7 +364,7 @@ enum Pace {
     /// The wall's: the bench's measurements (frames a second are a wall's).
     Wall,
     /// The test's: a gesture paced by the window's redraws
-    /// ([`Brisk`], [`PACE`] a redraw), the idle case's blink
+    /// ([`paced`], [`PACE`] a redraw), the idle case's blink
     /// held for [`IDLE_FRAMES`] frames ([`Held`]).
     Test,
 }
@@ -591,10 +573,7 @@ fn measure_on(case: Case, w: u32, h: u32, overlay: bool, slow: u32, pace: Pace) 
     let mut clock: Box<dyn headless::Clock> = match (pace, until) {
         (Pace::Wall, _) => Box::new(headless::Wall::new()),
         (Pace::Test, Some(until)) => Box::new(Held::new(from, until, IDLE_FRAMES)),
-        (Pace::Test, None) => Box::new(Brisk::new(
-            events.iter().map(|(t, _)| *t).collect(),
-            PACE * slow,
-        )),
+        (Pace::Test, None) => Box::new(paced(&events, slow)),
     };
     let mut window = Window::new(app);
     let mut script = script(events);
@@ -734,7 +713,7 @@ fn one_gesture_for_a_profiler() {
 /// release bench runs them (`the_real_chat_is_shaped_like_lews` holds the
 /// fixture in every build). Every gesture counted draws more than three
 /// frames, in either build: the gestures run on a clock the window's
-/// redraws move ([`Brisk`]) and the idle case holds the focus
+/// redraws move ([`paced`]) and the idle case holds the focus
 /// until the blink drew [`IDLE_FRAMES`] frames ([`Held`]), so a host
 /// slowed by a parallel run stretches the test, not its count (1619:
 /// `chat-idle frames=0` beside 1100 tests, where a wall window of 2.4 s
@@ -862,7 +841,7 @@ fn a_scroll_drawn_as_a_shift_is_the_scroll_drawn_whole() {
         ] {
             let (app, events) = case.setup(w, h);
             let mut window = Window::new(app);
-            let mut clock = headless::Paced::new(events.iter().map(|(t, _)| *t).collect(), PACE);
+            let mut clock = paced(&events, 1);
             let mut script = script(events);
             let run = headless::drive_twinned(&mut window, w, h, &mut clock, &mut script, SETTLE)
                 .expect("the software renderer");
