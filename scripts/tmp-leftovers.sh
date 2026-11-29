@@ -33,6 +33,10 @@
 # is the temp directory, not the codecs; on a host with every prerequisite
 # the command is the plain `cargo test --workspace`, unchanged.
 #
+# The suite runs under scripts/run-with-manifest.py as gate `workspace-tmp`:
+# since LV-1125 it is the one run of the whole workspace `fast` and `standard`
+# make, and the manifest is how the census sees the tests in it.
+#
 # Exit 0 = the suite passed and left nothing in its TMPDIR.
 # Exit 1 = it left entries (named), or the suite itself failed.
 set -euo pipefail
@@ -89,11 +93,25 @@ if [ -n "$unmet_targets" ]; then
     suite=(bash scripts/with-prerequisites.sh "${unmet_list[@]}" -- "${suite[@]}")
 fi
 
+# The suite runs under the manifest wrapper (LV-1125). This is the one run of
+# the whole workspace `just standard` makes; until LV-1125 `standard` reran
+# its tests as a dozen named lines (workspace-lib, core-tests, rnsd-interop,
+# mvr, the computed standard-integ run, ...), about 1650 s of repeats. The
+# manifest is what lets the census see every test this run executed, and the
+# wrapper brings the timeout and the reaping every gate has. 7200 s, the
+# ceiling `complete`'s workspace-all-targets has for the same suite: about
+# 25 min warm on the land gate, and the named rnsd_interop line it replaces
+# had 7200 for a starved host. TMPDIR is set for the suite only, inside the
+# wrapper, so the wrapper's own files never land in the scratch directory.
 status=0
-TMPDIR="$scratch" "${suite[@]}" >"$log" 2>&1 || status=$?
+python3 scripts/run-with-manifest.py --gate workspace-tmp --timeout 7200 -- \
+    env TMPDIR="$scratch" "${suite[@]}" >"$log" 2>&1 || status=$?
 # What the wrapper left out, and why; the rest of its output is the suite's.
 skipped=$(grep -e '^\[with-prerequisites\]' -e '^with-prerequisites:' "$log" || true)
 [ -z "$skipped" ] || echo "$skipped"
+# The wrapper's own lines: what the manifest recorded, and where it is.
+manifest_lines=$(grep -e '^\[manifest\]' "$log" || true)
+[ -z "$manifest_lines" ] || echo "$manifest_lines"
 
 after=$(list_tmp)
 outside=$(comm -13 <(echo "$before") <(echo "$after") | grep -v -x -e "${scratch#/tmp/}" -e "${log#/tmp/}" || true)
