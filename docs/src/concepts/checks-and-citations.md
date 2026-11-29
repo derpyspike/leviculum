@@ -1441,7 +1441,8 @@ Two consequences worth writing down:
   worth recording where people read rather than only in the diff.
 
 The same reasoning is why `.githooks/commit-msg` and the Tier 0 half of
-`.githooks/pre-push` stay: milliseconds and ~3 minutes respectively,
+`.githooks/pre-push` stay: milliseconds and, since the workspace suite
+moved into Tier 0 (LV-1125), over 25 minutes respectively,
 deterministic given the tree, and each fails naming a file the author can
 open. It is also why neither of them is the *enforcement* — a fresh clone
 has no hooks at all. The forge check is the gate; the hook is the same

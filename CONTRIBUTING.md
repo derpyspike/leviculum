@@ -23,12 +23,13 @@ Four tiers, each including the ones before it:
 * **Per batch of work:** `cargo fmt`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `just guards` (the sub-ten-second
   guards and censuses, about 20 s) and `cargo test --workspace`; then
-  `just standard` (Tier 1, about 15 minutes warm) once the batch is
-  done.
+  `just standard` (Tier 1; Tier 0's whole-workspace run alone takes
+  about 25 minutes warm on the land gate) once the batch is done.
 * **Before pushing:** `just fast` (Tier 0: fmt, clippy, the rustdoc,
-  citation, submodule and commit-trailer gates and the workspace lib
-  tests). The pre-push hook runs it for you once `scripts/install-ci.sh`
-  has set `core.hooksPath`. A change that touches a core type runs
+  citation, submodule and commit-trailer gates and the whole
+  `cargo test --workspace`, once; over 25 minutes warm). The pre-push
+  hook runs it for you once `scripts/install-ci.sh` has set
+  `core.hooksPath`. A change that touches a core type runs
   `just standard` first; a protocol- or daemon-touching one adds
   `periculum run conformance`, every scenario green. The corpus grows,
   so `periculum list conformance` prints the live count rather than

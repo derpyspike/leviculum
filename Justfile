@@ -1593,7 +1593,8 @@ tree-clean-selftest:
 [doc('The coder-pass gate: every guard in `fast` that costs under 10 s')]
 guards: tree-snapshot tree-clean-selftest check-submodules check-third-party check-trailers check-integ-bin-list check-ci-pipeline check-ci-secrets publish-selftest nightly-green-selftest check-publish-nightly-gate package-selftest site-publish-selftest site-unpack-docs-selftest deb-stamp-selftest version-guard lock-contention-selftest toolchain-status-selftest sweep-selftest tmp-leftovers-selftest window-bench-selftest dfu-exit-selftest m9-walk-selftest btvirt-selftest check-firmware-images check-plain-clone check-supervised-spawns check-core-lock-census check-env-knobs check-test-ports test-retry-guard no-printf-grep-pipes check-ignored-source check-just-docs check-guards-subset check-standard-integ check-python-test-prerequisites check-config-table-citations prepush-guard nrf-evt-max-size nrf-gap-device-name nrf-board-pins nrf-sd-guard nrf-uf2-volumes nrf-fw-readback rnode-chip-offsets nrf-shellcheck embassy-pins log-diff-mask-selftest firmware-no-hal firmware-no-chip-cfg nrf-module-reach check-fuzz-lock changelog-links loquax-name m0-build-gate lxmf-embedded-gate loquax-core-no-std map-core-no-std lnomad-core-no-std m9-render-no-std lnomad-core-no-tui-static ui-no-terminal-static check-source-invariant-census nessa-check nessa-check-selftest walk-ratchet-selftest ux-walk-cli-selftest
 
-# Tier 0 (~3.5 min, runs on every git push): submodule pins + commit-message
+# Tier 0 (over 25 min warm, most of it the one workspace run in
+# tmp-leftovers; runs on every git push): submodule pins + commit-message
 # trailers + the single-integ-bin-list guard (#310)
 # + fmt + clippy (host + nrf) + rustdoc gate + tracing-shim + M0
 # gates + a compile check of every workspace target (#220) + a RUN of the
@@ -1622,7 +1623,7 @@ guards: tree-snapshot tree-clean-selftest check-submodules check-third-party che
 # while every per-batch and pre-push run of this recipe stayed green. The
 # `check-all-targets` dependency compiles those targets but does not lint
 # them, which is exactly the gap.
-[doc('Tier 0 (~3.5 min): the gate every git push runs')]
+[doc('Tier 0 (over 25 min): the gate every git push runs')]
 fast: tree-snapshot tree-clean-selftest check-submodules check-third-party check-trailers check-integ-bin-list check-ci-pipeline check-ci-secrets publish-selftest nightly-green-selftest check-publish-nightly-gate package-selftest site-publish-selftest site-unpack-docs-selftest deb-stamp-selftest version-guard lock-contention-selftest toolchain-status-selftest sweep-selftest tmp-leftovers-selftest window-bench-selftest dfu-exit-selftest m9-walk-selftest btvirt-selftest check-firmware-images check-plain-clone check-supervised-spawns check-core-lock-census check-env-knobs check-test-ports test-retry-guard no-printf-grep-pipes check-ignored-source check-just-docs check-guards-subset check-standard-integ check-python-test-prerequisites check-config-table-citations prepush-guard check-processor-seam build-integ-bins supervised-spawn lint-nrf lint-lr11xx nrf-stack-frames nrf-store-gap nrf-flash-budget m9-reproducible nrf-reproducible nrf-evt-max-size nrf-gap-device-name nrf-board-pins nrf-sd-guard nrf-uf2-volumes nrf-fw-readback rnode-chip-offsets nrf-shellcheck embassy-pins log-diff-mask-selftest firmware-no-hal firmware-no-chip-cfg nrf-module-reach hw-witness check-fuzz-lock fuzz-selftest fuzz-regress notices-guard doc-touched doc-gate changelog-links loquax-name core-no-tracing lnsd-minimal event-catalog m0-build-gate lxmf-embedded-gate loquax-core-no-std map-core-no-std lnomad-core-no-std m9-render-no-std lnomad-core-no-tui ui-no-terminal i686-usize-gate no-atomic64-gate check-all-targets deb-features-check deb-floor-check citation-guard source-invariant-tests tmp-leftovers nessa-check nessa-check-selftest walk-ratchet-selftest ux-walk-cli-selftest
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
@@ -2122,7 +2123,7 @@ nightly-publish:
 # Deliberately not part of any test tier: it presupposes a build-deb run,
 # which does a `cargo clean` on three crates and cross-builds for three
 # targets. That is minutes of rebuild plus a zig toolchain, which does
-# not belong in the 15-minute Tier 1 budget. Run it by hand whenever
+# not belong in Tier 1. Run it by hand whenever
 # packaging changes, together with a real install test in a systemd
 # container — the structural checks here cannot see a service that
 # installs cleanly and then fails to start.

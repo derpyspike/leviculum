@@ -54,8 +54,8 @@ up from scratch.
 
 | Tier | When                              | Command         | Time      | Scope |
 |------|-----------------------------------|-----------------|-----------|-------|
-| 0    | on `git push` (hook)              | `just fast`     | ~3 min    | fmt + clippy + workspace lib tests |
-| 1    | on demand, once per batch[^t1]     | `just standard` | ~15 min (40 min cold[^cold]) | Tier 0 + core/tests + ffi + proxy + rnsd_interop |
+| 0    | on `git push` (hook)              | `just fast`     | over 25 min warm (the workspace run alone takes about 25 min on the land gate) | fmt + clippy + the guard, build and firmware gates + the whole `cargo test --workspace`, once (`tmp-leftovers`) |
+| 1    | on demand, once per batch[^t1]     | `just standard` | Tier 0 plus the rest, not yet measured after LV-1125 (about 90 min on the land gate before it; more cold[^cold]) | Tier 0 + the C API on glibc + the `tui` Loquax suites + the per-package integration runs + soak + status-parity + the ignored-test census |
 | 2    | on demand: `systemctl --user start leviculum-ci-tier2.service`[^t2]; the tier-2 nightly, 03:37 daily | `just extensive` | 30–90 min | Tier 1 + periculum `conformance/` + `regression/` |
 | 3    | hourly targeted rig scenarios; the full corpus before a release | `just nightly`  | 2–6 h full | Tier 2 + LNode flash-from-HEAD + periculum `hardware/` |
 
@@ -113,7 +113,8 @@ see [CI Pipeline](development-ci.md) and the hook rule in
 over the same incremental cache — belongs to `scripts/run-tier1.sh`,
 which nothing has started since the post-commit hook went. Either way the
 first run against a cold target dir compiles the workspace from scratch
-(~40 min); subsequent runs are incremental (~15 min).
+before any test runs, on top of the warm times in the table; later runs
+are incremental.
 
 Results go to `~/.local/state/leviculum-ci/last-results.txt`:
 `GREEN` = passed, `RED` = failed, `SKIPPED` = deferred because another
@@ -138,7 +139,7 @@ End of a batch of work:
 just standard                        # Tier 1 (about 90 min before LV-1125)
 ```
 
-This is the 15-minute check the project's test discipline asks for
+This is the end-of-batch check the project's test discipline asks for
 after every batch of work, and typing it is the only thing that runs it.
 
 **Never** run a full scenario corpus casually:
