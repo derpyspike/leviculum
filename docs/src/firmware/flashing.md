@@ -261,7 +261,7 @@ The firmware crate `leviculum-nrf` is its own Cargo workspace, separate
 from the repo-root workspace, and is cross-compiled. The flash recipes
 hand the board's binary and features to `scripts/nrf-flash.sh`, which
 runs cargo in `leviculum-nrf` through `scripts/nrf-rustflags.sh`.
-(`Justfile:2230-2233`)
+(`Justfile#flash`)
 
 A plain build (no flash) is:
 
@@ -329,7 +329,7 @@ against mixed firmware versions. Use this as your default for T114s.
 bash scripts/nrf-flash.sh t114 bsp-t114
 ```
 
-(`Justfile:2234-2236`; rationale `leviculum-nrf/README.md:25`)
+(`Justfile#flash`; rationale `leviculum-nrf/README.md:25`)
 
 ### `just flash-one PORT` — a single T114
 
@@ -362,7 +362,7 @@ LEVICULUM_USB_PID=0002 LEVICULUM_BOARD_NAME=RAK4631 \
   bash scripts/nrf-flash.sh rak4631 bsp-rak4631,rak-baseboard
 ```
 
-(`Justfile:2259-2267`)
+(`Justfile#flash-rak4631`)
 
 ### `just flash-rak4631-one PORT` — a single RAK4631
 
@@ -381,7 +381,7 @@ LEVICULUM_FLASH_ONLY=<PORT> LEVICULUM_USB_PID=0002 \
   bash scripts/nrf-flash.sh rak4631 bsp-rak4631,rak-baseboard
 ```
 
-(`Justfile:2269-2273`)
+(`Justfile#flash-rak4631-one`)
 
 ### `just flash-rak4631-pocket` — WisMesh Pocket V2, full baseboard
 
@@ -396,7 +396,7 @@ LEVICULUM_USB_PID=0002 LEVICULUM_BOARD_NAME=RAK4631 \
   bash scripts/nrf-flash.sh rak4631 bsp-rak4631,rak-baseboard
 ```
 
-(`Justfile:2275-2283`; `rak-baseboard` aggregate
+(`Justfile#flash-rak4631-pocket`; `rak-baseboard` aggregate
 `leviculum-nrf/Cargo.toml:457`)
 
 ### `just dfu-rak4631 PORT` — DFU entry for stock Meshtastic
