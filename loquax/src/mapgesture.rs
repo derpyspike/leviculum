@@ -356,4 +356,178 @@ mod tests {
             assert!(!blends(&ExactView::new(at, 14_000, w, h)));
         }
     }
+
+    /// One `lev-apk-smoke` pinch-keeps-place run, as the app's logcat
+    /// says it went (MAPGESTURE lines of the 2026-11-28 run on
+    /// bb0bf8f805e9): the map view's size, the zoom at rest before the
+    /// first pinch, the fingers' focal point in view pixels as Java sent
+    /// it (`about_x` + `about_xm`), the millizooms one pinch adds, and
+    /// the millizooms of one scale event.
+    struct SmokeRun {
+        size: (u32, u32),
+        start_milli: u32,
+        focus: (f64, f64),
+        pinch_milli: u32,
+        event_milli: u32,
+    }
+
+    /// The phone: view (0,253)-(1224,2447) on 1224x2700, z3.909 at the
+    /// centre's ground, six pinches of 1.1 zoom levels in events of 44
+    /// to 45 millizooms, the focal point 557.912, 772.849 (329 px off
+    /// the view's centre).
+    const PHONE: SmokeRun = SmokeRun {
+        size: (1224, 2194),
+        start_milli: 3_909,
+        focus: (557.912, 772.849),
+        pinch_milli: 1_100,
+        event_milli: 44,
+    };
+
+    /// The small screen: view (0,220)-(1080,1880) on 1080x2160, z3.729,
+    /// pinches of 1.295 zoom levels, the focal point 491.930, 543.792.
+    const SMALL: SmokeRun = SmokeRun {
+        size: (1080, 1660),
+        start_milli: 3_729,
+        focus: (491.930, 543.792),
+        pinch_milli: 1_295,
+        event_milli: 45,
+    };
+
+    /// The zooms a run's six pinches pass through, event by event, and
+    /// for each event whether a pinch has come to rest there.
+    fn smoke_ladder(run: &SmokeRun) -> Vec<(u32, Option<usize>)> {
+        let mut out = Vec::new();
+        let mut z = run.start_milli;
+        for pinch in 1..=6 {
+            let end = run.start_milli + pinch * run.pinch_milli;
+            while z < end {
+                z = (z + run.event_milli).min(end);
+                out.push((z, (z == end).then_some(pinch as usize)));
+            }
+        }
+        out
+    }
+
+    /// Drive `zoom` over a run's ladder and say, at the rest after each
+    /// pinch, how far from the focus the ground is drawn that was drawn
+    /// at `seed` (screen pixels) before the first pinch.
+    fn smoke_drift(
+        run: &SmokeRun,
+        seed: (f64, f64),
+        zoom: impl Fn(&mut ExactView, u32, f64, f64),
+    ) -> Vec<f64> {
+        let (w, h) = run.size;
+        let mut view = ExactView::new(
+            leviculum_map::mercator::World {
+                x: 1 << 31,
+                y: 1 << 31,
+            },
+            run.start_milli,
+            w,
+            h,
+        );
+        let b0 = Blend::new(view.centre, view.zoom(), w, h);
+        let held = ground_under(&view, seed.0, seed.1).expect("the seed is on the globe");
+        let (sx, sy) = b0.to_screen(held);
+        assert!(
+            libm::hypot(sx - seed.0, sy - seed.1) < 1e-3,
+            "the seed's ground is drawn at the seed"
+        );
+        let mut rests = Vec::new();
+        for (z, rest) in smoke_ladder(run) {
+            zoom(&mut view, z, run.focus.0, run.focus.1);
+            if rest.is_some() {
+                let (px, py) = Blend::new(view.centre, view.zoom(), w, h).to_screen(held);
+                rests.push(libm::hypot(px - run.focus.0, py - run.focus.1));
+            }
+        }
+        rests
+    }
+
+    /// LV-1076, the oracle of the smoke's pinch-keeps-place: the smoke's
+    /// six pinches, at both screen sizes, zoom about a focal point some
+    /// 300 px off the view's centre, and the ground under the fingers
+    /// stays under them within half a pixel at every rest.
+    ///
+    /// The control: the same ladder through Mercator's `zoom_about`, the
+    /// rule before order 1818, loses the ground in the blended globe by
+    /// more than the half pixel, so the oracle can see a drift.
+    #[test]
+    fn the_smokes_pinches_keep_the_ground_under_the_fingers() {
+        for (name, run) in [("phone", &PHONE), ("small", &SMALL)] {
+            let (w, h) = run.size;
+            let off = libm::hypot(
+                run.focus.0 - f64::from(w) / 2.0,
+                run.focus.1 - f64::from(h) / 2.0,
+            );
+            assert!(
+                off > 290.0,
+                "{name}: the focus is {off:.0} px off the centre"
+            );
+            let drift = smoke_drift(run, run.focus, zoom_about);
+            std::eprintln!("ORACLE {name} focus held: {drift:.4?}");
+            assert_eq!(drift.len(), 6, "{name}: six rests");
+            for (i, d) in drift.iter().enumerate() {
+                assert!(
+                    *d <= 0.5,
+                    "{name} in{}: the ground under the fingers moved {d:.3} px",
+                    i + 1
+                );
+            }
+            let control = smoke_drift(run, run.focus, |v: &mut ExactView, z, x, y| {
+                v.zoom_about(z, x, y)
+            });
+            std::eprintln!("ORACLE {name} Mercator control: {control:.2?}");
+            assert!(
+                control.iter().any(|d| *d > 0.5),
+                "{name}: the control must drift, or the oracle sees nothing: {control:?}"
+            );
+        }
+    }
+
+    /// LV-1076, what the smoke measures instead: the own-position dot is
+    /// not the ground under the fingers but a point a quarter of a pixel
+    /// beside it (the smoke aims at the dot's whole-pixel centre, and
+    /// its touch mapping lands the fingers' focal point 0.35 to 0.43 px
+    /// right of and below that; logcat about_xm/about_ym). A zoom that
+    /// holds the focus exactly carries every other point away from it by
+    /// the zoom's own scale, so after the six pinches (6.6 zoom levels
+    /// on the phone, 130 times with the globe's foreshortening) a quarter
+    /// of a pixel is some 33 px. The seed (-0.169, -0.191) px is the
+    /// phone's own dot after in6 in logcat (own_x=536 own_y=748 against
+    /// the focus 557.912, 772.849) divided back by that scale, which a
+    /// seed of (-0.226, -0.256) measured here: 44.39 px from 0.3415 px.
+    /// The series it gives must be
+    /// the smoke's in1..in6 = 1.0 1.4 2.8 6.4 15.6 33.3 px within the
+    /// smoke's own whole-pixel dot finding, and each rest's distance is
+    /// the last one's times the pinch's scale: magnified, never added.
+    #[test]
+    fn a_point_beside_the_focus_drifts_by_the_zooms_scale() {
+        let seed = (PHONE.focus.0 - 0.169, PHONE.focus.1 - 0.191);
+        let dot = smoke_drift(&PHONE, seed, zoom_about);
+        std::eprintln!("ORACLE phone dot a quarter of a pixel beside the focus: {dot:.2?}");
+        let smoke = [1.0, 1.4, 2.8, 6.4, 15.6, 33.3];
+        for (i, (d, s)) in dot.iter().zip(smoke).enumerate() {
+            assert!(
+                (d - s).abs() <= 1.5,
+                "in{}: {d:.2} px here, {s} px in the smoke",
+                i + 1
+            );
+        }
+        let seed_px = libm::hypot(0.169, 0.191);
+        let mut last = seed_px;
+        for (i, d) in dot.iter().enumerate() {
+            let ratio = d / last;
+            std::eprintln!("ORACLE in{} grew {ratio:.3} times", i + 1);
+            // One pinch is 1.1 zoom levels: 2^1.1 = 2.14 on a flat map;
+            // the globe's foreshortening adds up to a tenth, most at the
+            // first pinch off the floor (2.38 measured).
+            assert!(
+                (2.0..2.5).contains(&ratio),
+                "in{}: the distance grew {ratio:.3} times, not by the pinch's scale",
+                i + 1
+            );
+            last = *d;
+        }
+    }
 }
