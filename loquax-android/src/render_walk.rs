@@ -21,11 +21,12 @@
 //!   [`SPACE_MAX_PCT`] per cent of the middle line across the shorter side
 //!   is space: the world at its smallest fills the view (1796).
 //! - [`NO_ERROR_TEXT`]: the frame says no error and no notice.
-//! - [`MAP_CONTENT`]: at least [`CONTENT_MIN_PCT`] per cent of the
-//!   screen's blocks hold something besides the frame's one most common
-//!   colour, names aside ([`map_content`], LV-1009): a blank frame fails
-//!   whatever its rest frame shows, unless the walk names its view an
-//!   [`EmptyScene`] and the one colour is that scene's.
+//! - [`MAP_CONTENT`]: at least [`CONTENT_MIN_PCT`] per cent of the map
+//!   area's blocks hold something besides the map's one most common
+//!   colour, names and the globe's space aside ([`map_content`],
+//!   LV-1009): a blank frame fails whatever its rest frame shows, unless
+//!   its name makes its view an [`EmptyScene`] ([`empty_scene`]) and the
+//!   one colour is that scene's.
 //! - [`NO_MAP_CHIP_OVER_DATA`]: no "no map here" chip where the world's
 //!   outline is drawn (zoom at most [`leviculum_map::outline::MAX_ZOOM`]).
 //! - [`LABEL_INSIDE_VIEW`]: no shown name straddles the screen's edge.
@@ -264,13 +265,15 @@ pub const ZOOM_KEEPS_THE_PLACE: &str = "zoom_keeps_the_place";
 pub const BARE_PAPER: &str = "bare_paper";
 pub const MAP_CONTENT: &str = "map_content";
 
-/// Per cent of a frame's [`MASK_BLOCK`] blocks that must hold a pixel
-/// other than the frame's one most common colour, names aside, for
-/// [`MAP_CONTENT`] (LV-1009). Measured on the walks' full-size frames of
-/// 2026-11-26 to 2026-11-29: the blank ones hold 0.0 % (bare paper, or
-/// paper and one name) up to 0.7 % (paper, a name and a scrap of border
-/// in a corner); the sparsest frame that shows a map, country borders
-/// and a river across a 1800 x 1320 window, holds 1.7 %.
+/// Per cent of a frame's map-area [`MASK_BLOCK`] blocks that must hold a
+/// pixel other than the map's one most common colour, names and space
+/// aside, for [`MAP_CONTENT`] (LV-1009). Measured on the walks' full-size
+/// frames of 2026-11-26 to 2026-11-29: the blank ones hold 0.0 % (bare
+/// paper, or paper and one name) up to 0.7 % (paper, a name and a scrap
+/// of border in a corner). The good fixture, the window's wheel-in rest
+/// at 1800 x 1320 (a border and a river across the whole screen and a
+/// corner of Berlin's patch, fully drawn), holds 3.3 %: 2.3 points, or
+/// 3.3 times the limit, above it.
 pub const CONTENT_MIN_PCT: f64 = 1.0;
 
 /// A view whose scene really is one colour, named by the walk: open sea

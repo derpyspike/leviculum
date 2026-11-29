@@ -11,9 +11,14 @@
 //! - `globe-pinch-out-in-1080x2400-f054`: bare paper, the name
 //!   "Deutschland" and a scrap of border in a corner: as empty to a
 //!   person, the case the limit is drawn above;
-//! - `window-wheel-in-1800x1320-f000`: the sparsest frame of the walks
-//!   that shows a map, country borders and a river across the screen:
-//!   the good frame the limit must let through.
+//! - `window-wheel-in-1800x1320-rest`: a sparse frame of the walks that
+//!   shows a map, a country border and a river across the whole screen
+//!   and the corner of Berlin's patch, fully drawn (the wheel-in's rest:
+//!   `view_covered` 0.000 in the walk of 2026-11-29): the good frame the
+//!   limit must let through, at 3.3 %. Until the audit of 2207 this was
+//!   the glide's first frame f000, whose scaled view lay inside the
+//!   screen (`load_walk.rs`, the wheel exemption of 1441), so its lines
+//!   stopped at y 158 and y 1160: not a drawn view.
 //!
 //! None of these passed through a rule before: `bare_paper` compares with
 //! the rest frame, and those rest frames were blank too.
@@ -120,6 +125,6 @@ fn a_scrap_of_border_in_a_corner_is_not_a_map() {
 
 #[test]
 fn borders_across_the_screen_pass_map_content() {
-    let v = content(&frame("window-wheel-in-1800x1320-f000"), &[]);
+    let v = content(&frame("window-wheel-in-1800x1320-rest"), &[]);
     assert!(v.pass, "{v:?}");
 }
