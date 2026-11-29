@@ -48,8 +48,9 @@ use loquax::when::WallTime;
 use loquax_android::map;
 use loquax_android::render_walk::{
     bare_paper, disk_fit, frame_rules, globe_disk_centred, globe_disk_fixed, java_margin,
-    sequence_rules, view_only_by_input, zoom_keeps_the_place, FrameFacts, JavaBitmap, PaperMask,
-    Played, Screen, Verdict, BARE_MAX_PCT, BARE_PAPER, REST_HOLD_MS, SENTINEL,
+    map_content, sequence_rules, view_only_by_input, zoom_keeps_the_place, EmptyScene, FrameFacts,
+    JavaBitmap, PaperMask, Played, Screen, Verdict, BARE_MAX_PCT, BARE_PAPER, MAP_CONTENT,
+    REST_HOLD_MS, SENTINEL,
 };
 use loquax_android::schema::{MapRequest, MapShown};
 
@@ -262,6 +263,14 @@ const GROUND: [&str; 3] = [
 
 const HZ: f64 = 60.0;
 
+/// The views whose scene really is one colour (LV-1009): a frame whose
+/// image name holds the first word passes `map_content` with the second
+/// as its reason, and only while its one colour is the table's water.
+const EMPTY_SCENES: [(&str, &str); 1] = [(
+    "-north-pole-",
+    "the Arctic Ocean at 85 N, open sea with no feature in view",
+)];
+
 /// The light table's paper as the screen shows it (RGB 565 widened):
 /// what [`PaperMask`] calls bare.
 fn paper() -> [u8; 3] {
@@ -290,6 +299,10 @@ enum Fault {
     /// Every moving frame's lower half painted bare paper: the emptied
     /// frame `bare_paper` must catch (order 1853).
     BareFrame,
+    /// Every frame, moving or at rest, painted bare paper whole: the
+    /// blank view whose rest frame is blank too, which `bare_paper`
+    /// passes and `map_content` must catch (LV-1009).
+    BlankFrame,
     /// A view written with no input (1819): the second frame asked again
     /// at rest with the same view answers a zoom half a step out, as the
     /// desktop's minute beat and a landed region did; the stray view
@@ -311,6 +324,7 @@ impl Fault {
             "disk-shift" => Self::DiskShift,
             "zoom-drift" => Self::ZoomDrift,
             "bare-frame" => Self::BareFrame,
+            "blank-frame" => Self::BlankFrame,
             "stray-view" => Self::StrayView,
             _ => return None,
         })
@@ -449,6 +463,12 @@ impl Java {
                 let paper = paper();
                 let half = self.screen.rgba.len() / 8 * 4;
                 for px in self.screen.rgba[half..].chunks_exact_mut(4) {
+                    px.copy_from_slice(&[paper[0], paper[1], paper[2], 255]);
+                }
+            }
+            Some(Fault::BlankFrame) => {
+                let paper = paper();
+                for px in self.screen.rgba.chunks_exact_mut(4) {
                     px.copy_from_slice(&[paper[0], paper[1], paper[2], 255]);
                 }
             }
@@ -764,6 +784,23 @@ impl Walk {
             settled,
             space: leviculum_mapfill::frame::rgb888(leviculum_map::outline::space(table)),
         });
+        if let Some((_, why)) = EMPTY_SCENES.iter().find(|(at, _)| image.contains(at)) {
+            let scene = EmptyScene {
+                colour: leviculum_mapfill::frame::rgb888(
+                    table.palette().area(leviculum_mapfill::style::Class::Water),
+                ),
+                why,
+            };
+            let excused = map_content(
+                &java.screen,
+                &drawn.names,
+                (drawn.shown.margin_x, drawn.shown.margin_y),
+                Some(&scene),
+            );
+            for v in verdicts.iter_mut().filter(|v| v.rule == MAP_CONTENT) {
+                *v = excused.clone();
+            }
+        }
         // A settle asked its view again with no input (1819): every
         // frame of it shows the view it started at.
         if settled && drawn.views.len() > 1 {

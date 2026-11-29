@@ -158,6 +158,7 @@ live in `loquax-android/src/render_walk.rs`.
 | `view_covered` | every map frame | more than 0.5 % of the screen is undrawn (magenta on the sheet) |
 | `world_spans_view` | a turning globe | more than 2 % of the middle line across the shorter side is space |
 | `no_error_text` | every map frame | the frame says an error or a notice |
+| `map_content` | every map frame | fewer than 1 % of the screen's 16 px blocks hold a pixel other than the frame's one most common colour, shown name boxes and undrawn pixels aside (LV-1009: blank globe frames, bare paper with only "Deutschland" on it, passed `bare_paper` because their rest frame was blank too). The limit is measured on the walks' own frames: blank ones hold 0.0 to 0.7 %, the sparsest real map, borders and a river across a 1800 x 1320 window, 1.7 %. A view whose scene really is one colour is named in the walk's `EMPTY_SCENES` (the north pole: open sea) and passes only while its one colour is the table's water |
 | `no_map_chip_over_data` | every map frame | the "no map here" chip is up at a zoom where the world's outline is drawn (z10 or shallower) |
 | `label_inside_view` | every map frame | a shown name straddles the screen's edge |
 | `label_clear_of_controls` | every map frame | a shown name lies under the map's two round buttons (56 dp, 16 dp from the end, 16 dp and 84 dp from the bottom) |
@@ -211,6 +212,7 @@ turn its rules red on a frame or gesture where the clean walk is green.
 | `disk-shift` (every moving frame's picture 3 px right) | `globe_disk_fixed` |
 | `zoom-drift` (the view pushed 5 px once a zoom stands in the handover) | `zoom_keeps_the_place` |
 | `bare-frame` (every moving frame's lower half painted paper) | `bare_paper` |
+| `blank-frame` (every frame, moving or at rest, painted paper whole) | `map_content` |
 | `stray-view` (the second frame asked again at rest answers a zoom half a step out) | `view_only_by_input` |
 
 On the host the clean walk fails `frame_p95` on nearly every gesture. The

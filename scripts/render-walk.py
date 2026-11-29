@@ -85,6 +85,7 @@ CONTROLS = {
     "disk-shift": ["globe_disk_fixed"],
     "zoom-drift": ["zoom_keeps_the_place"],
     "bare-frame": ["bare_paper"],
+    "blank-frame": ["map_content"],
     "stray-view": ["view_only_by_input"],
 }
 STEP = {"frame_p95": 15.0}

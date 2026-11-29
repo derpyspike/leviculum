@@ -21,6 +21,11 @@
 //!   [`SPACE_MAX_PCT`] per cent of the middle line across the shorter side
 //!   is space: the world at its smallest fills the view (1796).
 //! - [`NO_ERROR_TEXT`]: the frame says no error and no notice.
+//! - [`MAP_CONTENT`]: at least [`CONTENT_MIN_PCT`] per cent of the
+//!   screen's blocks hold something besides the frame's one most common
+//!   colour, names aside ([`map_content`], LV-1009): a blank frame fails
+//!   whatever its rest frame shows, unless the walk names its view an
+//!   [`EmptyScene`] and the one colour is that scene's.
 //! - [`NO_MAP_CHIP_OVER_DATA`]: no "no map here" chip where the world's
 //!   outline is drawn (zoom at most [`leviculum_map::outline::MAX_ZOOM`]).
 //! - [`LABEL_INSIDE_VIEW`]: no shown name straddles the screen's edge.
@@ -257,6 +262,111 @@ pub const VIEW_KEPT: &str = "view_kept";
 pub const GLOBE_DISK_FIXED: &str = "globe_disk_fixed";
 pub const ZOOM_KEEPS_THE_PLACE: &str = "zoom_keeps_the_place";
 pub const BARE_PAPER: &str = "bare_paper";
+pub const MAP_CONTENT: &str = "map_content";
+
+/// Per cent of a frame's [`MASK_BLOCK`] blocks that must hold a pixel
+/// other than the frame's one most common colour, names aside, for
+/// [`MAP_CONTENT`] (LV-1009). Measured on the walks' full-size frames of
+/// 2026-11-26 to 2026-11-29: the blank ones hold 0.0 % (bare paper, or
+/// paper and one name) up to 0.7 % (paper, a name and a scrap of border
+/// in a corner); the sparsest frame that shows a map, country borders
+/// and a river across a 1800 x 1320 window, holds 1.7 %.
+pub const CONTENT_MIN_PCT: f64 = 1.0;
+
+/// A view whose scene really is one colour, named by the walk: open sea
+/// at a zoom with no feature in view. [`map_content`] passes such a frame
+/// only while its one colour is `colour`, so a blank of paper there still
+/// fails.
+#[derive(Clone, Copy, Debug)]
+pub struct EmptyScene<'a> {
+    pub colour: [u8; 3],
+    pub why: &'a str,
+}
+
+/// [`MAP_CONTENT`] for one screen: the per cent of its blocks that hold a
+/// pixel other than its most common colour, the shown `names` (in frame
+/// pixels, the frame's margins `margins`) and undrawn pixels aside. At
+/// least [`CONTENT_MIN_PCT`], or the frame is the named `scene` in its
+/// colour. Unlike [`bare_paper`] it needs no rest frame, so a view that
+/// is blank at rest too fails here.
+pub fn map_content(
+    screen: &Screen,
+    names: &[DrawnName],
+    margins: (u32, u32),
+    scene: Option<&EmptyScene<'_>>,
+) -> Verdict {
+    let (w, h) = (screen.w as usize, screen.h as usize);
+    let mut aside = vec![false; w * h];
+    for b in names
+        .iter()
+        .filter(|n| n.alpha > 0)
+        .filter_map(|n| name_box(n, margins))
+    {
+        let clamp = |v: i32, max: usize| (v.max(0) as usize).min(max);
+        for y in clamp(b.y0, h)..clamp(b.y1, h) {
+            for flag in &mut aside[y * w + clamp(b.x0, w)..y * w + clamp(b.x1, w)] {
+                *flag = true;
+            }
+        }
+    }
+    let rgb = |x: usize, y: usize| -> Option<[u8; 3]> {
+        let i = y * w + x;
+        let px = screen.rgba.get(i * 4..i * 4 + 4)?;
+        match px == SENTINEL || aside[i] {
+            true => None,
+            false => Some([px[0], px[1], px[2]]),
+        }
+    };
+    let mut counts: std::collections::HashMap<[u8; 3], usize> = Default::default();
+    for y in (0..h).step_by(MASK_STEP) {
+        for x in (0..w).step_by(MASK_STEP) {
+            if let Some(c) = rgb(x, y) {
+                *counts.entry(c).or_default() += 1;
+            }
+        }
+    }
+    let Some(one) = counts
+        .into_iter()
+        .max_by_key(|&(c, n)| (n, c))
+        .map(|(c, _)| c)
+    else {
+        return Verdict {
+            rule: MAP_CONTENT,
+            value: 0.0,
+            limit: CONTENT_MIN_PCT,
+            pass: true,
+            note: "nothing drawn: view_covered judges it".to_string(),
+        };
+    };
+    let (mut blocks, mut held) = (0usize, 0usize);
+    for by in (0..h).step_by(MASK_BLOCK) {
+        for bx in (0..w).step_by(MASK_BLOCK) {
+            blocks += 1;
+            let holds = (by..(by + MASK_BLOCK).min(h)).any(|y| {
+                (bx..(bx + MASK_BLOCK).min(w)).any(|x| rgb(x, y).is_some_and(|c| c != one))
+            });
+            held += usize::from(holds);
+        }
+    }
+    let pct = held as f64 * 100.0 / blocks.max(1) as f64;
+    let colour = format!("rgb({}, {}, {})", one[0], one[1], one[2]);
+    let (pass, note) = match scene {
+        Some(s) if pct < CONTENT_MIN_PCT && s.colour == one => {
+            (true, format!("empty scene, {colour}: {}", s.why))
+        }
+        _ => (
+            pct >= CONTENT_MIN_PCT,
+            format!("blocks beside the one colour {colour}"),
+        ),
+    };
+    Verdict {
+        rule: MAP_CONTENT,
+        value: pct,
+        limit: CONTENT_MIN_PCT,
+        pass,
+        note,
+    }
+}
 
 /// Per cent of a gesture frame's screen that may be bare paper where the
 /// same view at rest shows map content: a strip a pan uncovers before
@@ -529,6 +639,12 @@ pub fn frame_rules(f: &FrameFacts<'_>) -> Vec<Verdict> {
         f64::from(u8::from(chip)),
         0.0,
         String::new(),
+    ));
+    out.push(map_content(
+        f.screen,
+        f.names,
+        (f.shown.margin_x, f.shown.margin_y),
+        None,
     ));
     if f.shown.ok {
         out.extend(label_rules(f));
@@ -952,7 +1068,19 @@ mod tests {
             name("A", 5, (60, 85, 100, 95)),
             name("B", 3, (60, 120, 100, 130)),
         ];
-        (shown(5), filled(300, 400, [9, 9, 9, 255]), names)
+        (shown(5), lined(filled(300, 400, [9, 9, 9, 255])), names)
+    }
+
+    /// `screen` with a line of another colour down every 16th column:
+    /// map content in every block.
+    fn lined(mut screen: Screen) -> Screen {
+        let w = screen.w as usize;
+        for (i, px) in screen.rgba.chunks_exact_mut(4).enumerate() {
+            if (i % w).is_multiple_of(MASK_BLOCK) {
+                px.copy_from_slice(&[200, 100, 50, 255]);
+            }
+        }
+        screen
     }
 
     fn rules(s: &MapShown, screen: &Screen, names: &[DrawnName]) -> Vec<Verdict> {
@@ -971,8 +1099,59 @@ mod tests {
     fn a_clean_frame_passes_every_rule() {
         let (s, screen, names) = clean();
         let v = rules(&s, &screen, &names);
-        assert_eq!(v.len(), 9);
+        assert_eq!(v.len(), 10);
         assert!(v.iter().all(|v| v.pass), "{v:?}");
+    }
+
+    #[test]
+    fn a_frame_of_one_colour_fails_map_content_without_a_rest_frame() {
+        let (s, _, names) = clean();
+        let v = verdict(
+            &rules(&s, &filled(300, 400, [9, 9, 9, 255]), &names),
+            MAP_CONTENT,
+        );
+        assert!(!v.pass && v.value == 0.0, "{v:?}");
+        assert!(v.note.contains("rgb(9, 9, 9)"), "{v:?}");
+    }
+
+    #[test]
+    fn a_name_alone_is_not_map_content() {
+        // One name's ink on a blank screen: the name is set aside, the
+        // screen is still one colour. Frame pixels; the margin is 50, 75.
+        let mut screen = filled(300, 400, [9, 9, 9, 255]);
+        for y in 20..30 {
+            for x in 20..90 {
+                let i = (y * 300 + x) * 4;
+                screen.rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let ink = [name("A", 5, (70, 95, 140, 105))];
+        let v = map_content(&screen, &ink, (50, 75), None);
+        assert!(!v.pass && v.value == 0.0, "{v:?}");
+        let v = map_content(&screen, &[], (50, 75), None);
+        assert!(v.value > 0.0, "without the name its ink is content: {v:?}");
+    }
+
+    #[test]
+    fn an_empty_scene_passes_only_in_its_own_colour() {
+        let sea = EmptyScene {
+            colour: [160, 204, 230],
+            why: "open sea",
+        };
+        let water = filled(300, 400, [160, 204, 230, 255]);
+        let v = map_content(&water, &[], (0, 0), Some(&sea));
+        assert!(v.pass && v.note.contains("open sea"), "{v:?}");
+        let paper = filled(300, 400, [247, 243, 239, 255]);
+        let v = map_content(&paper, &[], (0, 0), Some(&sea));
+        assert!(!v.pass, "a blank of paper at sea still fails: {v:?}");
+        let (_, map, _) = clean();
+        assert!(map_content(&map, &[], (0, 0), Some(&sea)).pass);
+    }
+
+    #[test]
+    fn an_undrawn_screen_is_left_to_view_covered() {
+        let v = map_content(&filled(300, 400, SENTINEL), &[], (0, 0), None);
+        assert!(v.pass && v.note.contains("view_covered"), "{v:?}");
     }
 
     #[test]
