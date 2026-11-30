@@ -27,8 +27,9 @@
 //!   LV-1009): a blank frame fails whatever its rest frame shows, unless
 //!   its name makes its view an [`EmptyScene`] ([`empty_scene`]) and the
 //!   one colour is that scene's, or its [`Ground`] holds no data at all
-//!   ([`NO_REGION_DATA`]: no region tile under its keys and no outline
-//!   line across it).
+//!   ([`NO_REGION_DATA`]: no region tile under its keys, no ground or
+//!   height pack block under it and no outline line across it) and the
+//!   one colour is the bare ground's there ([`bare_ground`]).
 //! - [`NO_MAP_CHIP_OVER_DATA`]: no "no map here" chip where the world's
 //!   outline is drawn (zoom at most [`leviculum_map::outline::MAX_ZOOM`]).
 //! - [`LABEL_INSIDE_VIEW`]: no shown name straddles the screen's edge.
@@ -87,6 +88,7 @@ use leviculum_map::labels::Rect;
 use leviculum_map::mercator::World;
 use leviculum_map::outline::MAX_ZOOM;
 use leviculum_map::viewport::{ExactView, Viewport, MILLI};
+use leviculum_mapfill::style::MapTheme;
 use loquax::mapframe::DrawnName;
 
 use crate::map::Canvas;
@@ -309,12 +311,24 @@ pub fn empty_scene(image: &str, water: [u8; 3]) -> Option<EmptyScene<'static>> {
 }
 
 /// Where a frame's data lies (LV-1009): the maps directory of the home
-/// it was drawn from, the store at hand, and the frame's view at the
-/// step its data is looked up in ([`ExactView::at_zoom`]).
+/// it was drawn from, the store at hand, the frame's view at the step its
+/// data is looked up in ([`ExactView::at_zoom`]), and its table.
 #[derive(Clone, Copy, Debug)]
 pub struct Ground<'a> {
     pub maps: &'a Path,
     pub view: Viewport,
+    /// The frame is in the map's dark table ([`MapShown::dark`]).
+    pub dark: bool,
+}
+
+/// What the renderer rightly draws where a frame has no data
+/// ([`Ground::nothing`]): why, which bare ground the view lies on, and
+/// that ground's colour in the frame's table, as the screen shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bare {
+    pub why: String,
+    pub kind: &'static str,
+    pub colour: [u8; 3],
 }
 
 impl<'a> Ground<'a> {
@@ -337,24 +351,36 @@ impl<'a> Ground<'a> {
         Some(Self {
             maps,
             view: exact.at_zoom(shown.tile_zoom),
+            dark: shown.dark,
         })
     }
 
-    /// Why the frame has nothing to draw ([`NO_REGION_DATA`]), or `None`
-    /// where it has: a region of the store holds, or is still loading,
-    /// a tile under one of the view's keys at the region's zooms, or the
-    /// world outline draws a line in the view. A store that cannot be
-    /// read answers `None` too: the frame keeps its failure.
-    pub fn nothing(&self) -> Option<String> {
+    /// Why the frame has nothing to draw ([`NO_REGION_DATA`]) and the bare
+    /// ground it lies on ([`bare_ground`]), or `None` where it has: a
+    /// region of the store holds, or is still loading, a tile under one of
+    /// the view's keys at the region's zooms, a ground or height pack
+    /// holds a block under the view, or the world outline draws a line in
+    /// the view. A store that cannot be read answers `None` too: the frame
+    /// keeps its failure.
+    pub fn nothing(&self) -> Option<Bare> {
         let (regions, held) = region_data(self.maps, &self.view).ok()?;
         if held || outline_in(&self.view) {
             return None;
         }
         let z = self.view.zoom();
-        Some(format!(
-            "{NO_REGION_DATA}: none of {regions} regions holds a tile under the view's {} keys at z{z}, and no outline line crosses it",
-            self.view.tiles(z..=z).len()
-        ))
+        let theme = match self.dark {
+            true => MapTheme::Dark,
+            false => MapTheme::Light,
+        };
+        let (kind, colour) = bare_ground(&self.view, theme);
+        Some(Bare {
+            why: format!(
+                "{NO_REGION_DATA}: none of {regions} regions holds a tile under the view's {} keys at z{z}, no pack a block, and no outline line crosses it",
+                self.view.tiles(z..=z).len()
+            ),
+            kind,
+            colour,
+        })
     }
 }
 
@@ -365,14 +391,26 @@ pub const NO_REGION_DATA: &str = "no-region-data";
 /// How many regions the maps directory `maps` holds (its `.lmr` files)
 /// and whether one of them holds, or is still loading, a tile under
 /// `view` at its zooms ([`Viewport::tiles`], the keys the renderer asks
-/// it for), or a coarser one that stands in.
+/// it for), or a coarser one that stands in; or whether a ground pack
+/// (`.lmg`) or height pack (`.lmh`) beside them holds a block under the
+/// view: a region's pass lays ground and relief over its whole box, a
+/// tile in view or not (`loquax::picture`, the audit of 2224).
 fn region_data(maps: &Path, view: &Viewport) -> Result<(usize, bool), String> {
+    use leviculum_map::elevation::PackKind;
     use leviculum_map::region::{Region, Slot};
     let mut regions = 0;
+    let mut held = false;
     let dir = std::fs::read_dir(maps).map_err(|e| format!("{}: {e}", maps.display()))?;
     for entry in dir {
         let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("lmr") {
+        let kind = match path.extension().and_then(|e| e.to_str()) {
+            Some("lmr") => None,
+            Some("lmg") => Some(PackKind::Ground),
+            Some("lmh") => Some(PackKind::Heights),
+            _ => continue,
+        };
+        if let Some(kind) = kind {
+            held |= pack_under(&path, kind, view)?;
             continue;
         }
         let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -382,11 +420,122 @@ fn region_data(maps: &Path, view: &Viewport) -> Result<(usize, bool), String> {
             let slot = region.find_slot(tile.id).map_err(|e| format!("{e:?}"))?;
             let stand_in = region.stand_in(tile.id).map_err(|e| format!("{e:?}"))?;
             if !matches!(slot, Slot::Empty) || stand_in.is_some() {
-                return Ok((regions, true));
+                held = true;
             }
         }
     }
-    Ok((regions, false))
+    Ok((regions, held))
+}
+
+/// Whether the pack of `kind` at `path` holds a block under `view`: a
+/// block is a tile at the pack's block zoom.
+fn pack_under(
+    path: &Path,
+    kind: leviculum_map::elevation::PackKind,
+    view: &Viewport,
+) -> Result<bool, String> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let index = leviculum_map::elevation::PackIndex::read_of(kind, len, |at, buf| {
+        file.read_exact_at(buf, at).is_ok()
+    })
+    .map_err(|e| format!("{}: {e:?}", path.display()))?;
+    let bz = index.block_zoom();
+    let shift = 32 - u32::from(bz);
+    let [west, north, east, south] = view_rect(view);
+    let grid = 1i64 << bz;
+    let (y0, y1) = (
+        (north.max(0) >> shift),
+        ((south - 1).max(0) >> shift).min(grid - 1),
+    );
+    let (x0, x1) = (west >> shift, (east - 1) >> shift);
+    for y in y0..=y1 {
+        for x in x0..=x1.min(x0 + grid - 1) {
+            let x = x.rem_euclid(grid);
+            if index.block_for(bz, x as u32, y as u32).is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `view`'s rectangle in world units: west, north, east, south.
+fn view_rect(view: &Viewport) -> [i64; 4] {
+    let unit = 1i64 << (24 - u32::from(view.zoom().min(24)));
+    let (w, h) = view.size();
+    let (cx, cy) = (i64::from(view.centre.x), i64::from(view.centre.y));
+    let (hw, hh) = (i64::from(w) * unit / 2, i64::from(h) * unit / 2);
+    [cx - hw, cy - hh, cx + hw, cy + hh]
+}
+
+/// The bare ground under the middle of `view` and its colour in `theme`,
+/// as [`leviculum_map::outline::draw_world`] lays it with no region drawn
+/// over it: the ice ([`leviculum_map::outline::ice`]) on glaciated land
+/// and ice shelves, the water on a lake and at sea, else the land (the
+/// table's background, the paper). Past [`MAX_ZOOM`] the outline draws
+/// the land alone, so there Antarctica's ice and the lakes are land. Where
+/// no outline line crosses the view ([`outline_in`]) the whole view lies
+/// on this one ground.
+pub fn bare_ground(view: &Viewport, theme: MapTheme) -> (&'static str, [u8; 3]) {
+    use leviculum_map::outline::{self, WORLD};
+    use leviculum_mapfill::frame::rgb888;
+    let p = (i64::from(view.centre.x), i64::from(view.centre.y));
+    let shallow = view.zoom() <= MAX_ZOOM;
+    if shallow && (covers(WORLD.ice, p) || covers(WORLD.shelves, p)) {
+        return ("ice", rgb888(outline::ice(theme)));
+    }
+    let land = covers(WORLD.land, p);
+    if land && !(shallow && covers(WORLD.lakes, p)) {
+        return ("land", rgb888(theme.palette().background));
+    }
+    match land {
+        true => ("lake", rgb888(outline::water(theme))),
+        false => ("sea", rgb888(outline::water(theme))),
+    }
+}
+
+/// Whether the ring table `table` holds the world point `p`, even-odd
+/// over all its rings, holes included.
+fn covers(table: &[u8], (px, py): (i64, i64)) -> bool {
+    use leviculum_map::outline;
+    let Some(bits) = outline::bits(table) else {
+        return false;
+    };
+    let shift = 32 - bits;
+    let mut inside = false;
+    for ring in outline::rings(table) {
+        let [west, north, east, south] = ring.bbox.map(|v| i64::from(v) << shift);
+        if px < west || px > east || py < north || py > south {
+            continue;
+        }
+        let points: Vec<(i64, i64)> = ring
+            .points()
+            .map(|(x, y)| (i64::from(x) << shift, i64::from(y) << shift))
+            .collect();
+        let Some(&first) = points.first() else {
+            continue;
+        };
+        let mut a = first;
+        for &b in points.iter().skip(1).chain(core::iter::once(&first)) {
+            if (a.1 > py) != (b.1 > py) {
+                // The edge's x at py lies east of px, cross-multiplied
+                // with the sign of by - ay; i128 since each product needs
+                // 65 bits.
+                let lhs = i128::from(px - a.0) * i128::from(b.1 - a.1);
+                let rhs = i128::from(b.0 - a.0) * i128::from(py - a.1);
+                if (b.1 > a.1 && lhs < rhs) || (b.1 < a.1 && lhs > rhs) {
+                    inside = !inside;
+                }
+            }
+            a = b;
+        }
+    }
+    inside
 }
 
 /// Whether the world outline ([`leviculum_map::outline::WORLD`]) draws a
@@ -395,11 +544,7 @@ fn region_data(maps: &Path, view: &Viewport) -> Result<(usize, bool), String> {
 /// [`leviculum_map::outline::draw_world`] draws the land alone).
 pub fn outline_in(view: &Viewport) -> bool {
     use leviculum_map::outline::{self, WORLD};
-    let unit = 1i64 << (24 - u32::from(view.zoom().min(24)));
-    let (w, h) = view.size();
-    let (cx, cy) = (i64::from(view.centre.x), i64::from(view.centre.y));
-    let (hw, hh) = (i64::from(w) * unit / 2, i64::from(h) * unit / 2);
-    let rect = [cx - hw, cy - hh, cx + hw, cy + hh];
+    let rect = view_rect(view);
     let deep = view.zoom() > MAX_ZOOM;
     let rings = [
         (WORLD.land, true),
@@ -577,13 +722,24 @@ pub fn map_content(
         Some(s) if pct < CONTENT_MIN_PCT && s.colour == one => {
             (true, format!("empty scene, {colour}: {}", s.why))
         }
-        // A one-colour frame over keys that hold nothing (LV-1009): the
-        // renderer rightly drew the bare ground, the reason is named.
+        // A one-colour frame over keys that hold nothing (LV-1009) passes
+        // only in the colour of the bare ground the view lies on in the
+        // frame's table ([`bare_ground`]): what the renderer draws there.
         _ => match (pct < CONTENT_MIN_PCT)
             .then(|| ground.and_then(Ground::nothing))
             .flatten()
         {
-            Some(why) => (true, format!("{why}; one colour {colour}")),
+            Some(bare) if bare.colour == one => (
+                true,
+                format!("{}; one colour {colour}, the bare {}", bare.why, bare.kind),
+            ),
+            Some(bare) => (
+                false,
+                format!(
+                    "blocks beside the one colour {colour}, which is not the bare {} rgb({}, {}, {}) where no data lies",
+                    bare.kind, bare.colour[0], bare.colour[1], bare.colour[2]
+                ),
+            ),
             None => (
                 pct >= CONTENT_MIN_PCT,
                 format!("blocks beside the one colour {colour}"),
