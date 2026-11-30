@@ -53,6 +53,9 @@ use loquax_android::render_walk::{
     SENTINEL,
 };
 use loquax_android::schema::{MapRequest, MapShown};
+use loquax_android::walk_scenes::{
+    Centre, Motion, Scene, Size, DESERT, GROUND, OVER_DATA, REGIONS, SIZES,
+};
 
 /// The blend the facade drew the view through: what the walk's gesture
 /// rules project grounds with (order 1818). The zoom is the EXACT one
@@ -120,57 +123,6 @@ fn reset_peak() {
     PEAK.store(live(), Ordering::Relaxed);
 }
 
-/// A screen the walk draws for: Lew's phone, a tall phone, a tablet, the
-/// window, and Lew's phone turned.
-#[derive(Clone, Copy)]
-struct Size {
-    name: &'static str,
-    w: u32,
-    h: u32,
-    density_milli: u32,
-}
-
-const SIZES: [Size; 5] = [
-    Size {
-        name: "1224x2197",
-        w: 1224,
-        h: 2197,
-        density_milli: 2750,
-    },
-    Size {
-        name: "1080x2400",
-        w: 1080,
-        h: 2400,
-        density_milli: 2625,
-    },
-    Size {
-        name: "1600x2560",
-        w: 1600,
-        h: 2560,
-        density_milli: 2000,
-    },
-    Size {
-        name: "900x560",
-        w: 900,
-        h: 560,
-        density_milli: 1000,
-    },
-    Size {
-        name: "2197x1224",
-        w: 2197,
-        h: 1224,
-        density_milli: 2750,
-    },
-];
-
-/// A fixed centre of the ladder.
-#[derive(Clone, Copy)]
-struct Centre {
-    name: &'static str,
-    lat: f64,
-    lon: f64,
-}
-
 const CENTRES: [Centre; 10] = [
     Centre {
         name: "germany",
@@ -230,36 +182,10 @@ const CENTRES: [Centre; 10] = [
     },
 ];
 
-/// The regions every walk home holds (`leviculum-map/fixtures`).
-const REGIONS: [&str; 4] = [
-    "firenze.lmr",
-    "berlin/wide.lmr",
-    "berlin/mitte.lmr",
-    "frankfurt/roemer.lmr",
-];
-
-/// The desert regions every walk home holds, under the names the autoload
-/// gives them ([`loquax::mapload::auto_name`]): regions on disk, whose
-/// height packs the loader brings (1868).
-const DESERT: [&str; 3] = [
-    "morocco/merzouga.lmr",
-    "morocco/chegaga.lmr",
-    "morocco/bani.lmr",
-];
-
 /// The height packs a local range server holds beside its catalogue, one
 /// block each under the desert regions: what the loader fetches into every
 /// home ([`fetch_heights`]), never copied there (the audit of 1863).
 const PACKS: [&str; 3] = ["erg-chebbi-z10.lmh", "erg-chegaga-z10.lmh", "bani-z11.lmh"];
-
-/// The ground packs every walk home holds (1743): one z9 block each under
-/// the desert centres, cut from the Morocco pilot box. No loader brings
-/// ground packs yet, so they are copied in, as a hand-installed pack is.
-const GROUND: [&str; 3] = [
-    "ground-chebbi-z9.lmg",
-    "ground-chegaga-z9.lmg",
-    "ground-bani-z9.lmg",
-];
 
 const HZ: f64 = 60.0;
 
@@ -1424,9 +1350,53 @@ impl Walk {
         map::tune_tiles(&home, None, true);
     }
 
+    /// `scene` on `size` ([`OVER_DATA`]): a drag east or a pinch out to
+    /// the world at its smallest and back in to the start's zoom.
+    fn over_data(&mut self, size: Size, scene: &Scene) {
+        let top = scene.zoom_milli;
+        match scene.motion {
+            Motion::Pan(px) => self.gesture(
+                scene.name,
+                size,
+                scene.centre,
+                top,
+                scene.steps,
+                0.0,
+                &|_, _, ask| Some(MapRequest { pan_x: px, ..ask }),
+            ),
+            Motion::PinchOutIn { thumb } => {
+                let about = thumb.then_some(((size.w / 3) as i32, (size.h / 3) as i32));
+                let out = std::cell::Cell::new(true);
+                let step = move |_, last: &MapShown, ask: MapRequest| {
+                    let zoom = ask.zoom_milli.unwrap_or(top);
+                    if out.get() && zoom <= last.min_zoom_milli {
+                        out.set(false);
+                    }
+                    if !out.get() && zoom >= top {
+                        return None;
+                    }
+                    let by = if out.get() { -250 } else { 250 };
+                    Some(match about {
+                        Some((about_x, about_y)) => MapRequest {
+                            zoom_by_milli: by,
+                            about_x,
+                            about_y,
+                            ..ask
+                        },
+                        None => MapRequest {
+                            zoom_by_milli: by,
+                            ..ask
+                        },
+                    })
+                };
+                self.gesture(scene.name, size, scene.centre, top, scene.steps, 0.0, &step);
+            }
+        }
+    }
+
     /// The gestures on `size`.
     fn gestures(&mut self, size: Size) {
-        let [germany, _, _, _, _, berlin, _, erg, _, bani] = CENTRES;
+        let [germany, _, _, _, _, berlin, _, erg, _, _] = CENTRES;
         // Over the relief (order 1853): Erg Chebbi's packs and region,
         // each gesture in a fresh home, so the relief store starts cold.
         // Across the relief tiles' seams at z12, 40 px a frame east, 24
@@ -1458,71 +1428,10 @@ impl Walk {
                 })
             }
         });
-        // Over the Bani escarpment's relief (1868): its region on disk,
-        // its pack brought by the loader; across the seams at z12 as
-        // over the erg.
-        self.gesture(
-            "bani-pan-seam",
-            size,
-            bani,
-            12 * MILLI,
-            24,
-            0.0,
-            &|_, _, ask| Some(MapRequest { pan_x: 40, ..ask }),
-        );
-        // Across tile seams at z13 over Berlin's region: 40 px a frame
-        // east, 24 frames, three seams.
-        self.gesture(
-            "pan-seam",
-            size,
-            berlin,
-            13 * MILLI,
-            24,
-            0.0,
-            &|_, _, ask| Some(MapRequest { pan_x: 40, ..ask }),
-        );
-        // Pinched out from z12 to the world at its smallest, a quarter
-        // step a frame, then back in to z12.
-        self.gesture("pinch-out-in", size, germany, 12 * MILLI, 120, 0.0, &{
-            let out = std::cell::Cell::new(true);
-            move |_, last: &MapShown, ask| {
-                let zoom = ask.zoom_milli.unwrap_or(12 * MILLI);
-                if out.get() && zoom <= last.min_zoom_milli {
-                    out.set(false);
-                }
-                if !out.get() && zoom >= 12 * MILLI {
-                    return None;
-                }
-                let by = if out.get() { -250 } else { 250 };
-                Some(MapRequest {
-                    zoom_by_milli: by,
-                    ..ask
-                })
-            }
-        });
-        // The same pinch about a thumb's off-centre focus (order 1818):
-        // the ground under the focus must stay under it through the
-        // whole handover, where the Mercator rule lost Morocco to Spain.
-        let (tx, ty) = ((size.w / 3) as i32, (size.h / 3) as i32);
-        self.gesture("pinch-at-thumb", size, germany, 12 * MILLI, 120, 0.0, &{
-            let out = std::cell::Cell::new(true);
-            move |_, last: &MapShown, ask| {
-                let zoom = ask.zoom_milli.unwrap_or(12 * MILLI);
-                if out.get() && zoom <= last.min_zoom_milli {
-                    out.set(false);
-                }
-                if !out.get() && zoom >= 12 * MILLI {
-                    return None;
-                }
-                let by = if out.get() { -250 } else { 250 };
-                Some(MapRequest {
-                    zoom_by_milli: by,
-                    about_x: tx,
-                    about_y: ty,
-                    ..ask
-                })
-            }
-        });
+        // The gestures that must move over the homes' data (LV-1009).
+        for scene in &OVER_DATA {
+            self.over_data(size, scene);
+        }
         // The world dragged toward the north pole, then around: 40 px a
         // frame, 30 frames each way. The globe turns.
         self.gesture(

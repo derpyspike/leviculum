@@ -42,6 +42,9 @@ pub mod pull_line;
 pub mod render_walk;
 pub mod rooms;
 pub mod schema;
+// The render walk's screens, homes and moving scenes (LV-1009), host only.
+#[cfg(not(target_os = "android"))]
+pub mod walk_scenes;
 /// The scanner's decoder, the one the desktop reads a picture of a code
 /// with too (1341).
 pub use loquax::scan;
