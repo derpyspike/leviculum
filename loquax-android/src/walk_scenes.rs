@@ -103,25 +103,35 @@ pub struct Scene {
     pub motion: Motion,
 }
 
-/// Berlin's centre, where `berlin/wide.lmr` and `berlin/mitte.lmr` lie.
-const BERLIN: Centre = Centre {
-    name: "berlin",
+/// West of Berlin's regions by 500 screen pixels at z13: the middle of
+/// `berlin/wide.lmr` (13.37 to 13.45 E, 466 px wide there) lies 500 px
+/// east, so a drag of 24 frames of 40 px carries its box across the
+/// screen, from 460 px right of the middle to 460 px left (order 2238:
+/// from Berlin's centre the drag left the box after 17 frames).
+const BERLIN_WEST: Centre = Centre {
+    name: "berlin-west",
     lat: 52.52,
-    lon: 13.405,
+    lon: 13.3242,
 };
 
-/// The middle of the `bani-z11.lmh` block, `morocco/bani.lmr` over it.
-const BANI: Centre = Centre {
-    name: "bani",
+/// West of `morocco/bani.lmr` by 500 screen pixels at z12: the region's
+/// middle (6.7676 W, its box 512 px wide there) lies 500 px east, so the
+/// drag carries the box across the screen as over Berlin.
+const BANI_WEST: Centre = Centre {
+    name: "bani-west",
     lat: 29.7643,
-    lon: -6.7676,
+    lon: -6.9393,
 };
 
-/// The middle of Germany, where no fixture holds data.
-const GERMANY: Centre = Centre {
-    name: "germany",
-    lat: 51.0,
-    lon: 10.0,
+/// Erg Chebbi, the middle of `morocco/merzouga.lmr` (zooms 10 to 14) and
+/// inside the `ground-chebbi-z9.lmg` block: data from z9 to z14 under
+/// the middle, and under the thumb's focus a third in from the top left
+/// on every screen, so a pinch has data under it wherever a fixture can
+/// hold any (order 2238: over Germany none did).
+const ERG_CHEBBI: Centre = Centre {
+    name: "erg-chebbi",
+    lat: 31.2034,
+    lon: -4.0430,
 };
 
 /// The gestures whose frames must stay over the homes' data while they
@@ -131,28 +141,28 @@ const GERMANY: Centre = Centre {
 pub const OVER_DATA: [Scene; 4] = [
     // Over the Bani escarpment's relief (1868): its region on disk, its
     // pack brought by the loader; across the seams at z12, 40 px a
-    // frame east, 24 frames.
+    // frame east, 24 frames, the region crossing the screen.
     Scene {
         name: "bani-pan-seam",
-        centre: BANI,
+        centre: BANI_WEST,
         zoom_milli: 12_000,
         steps: 24,
         motion: Motion::Pan(40),
     },
     // Across tile seams at z13 over Berlin's region: 40 px a frame east,
-    // 24 frames, three seams.
+    // 24 frames, three seams, the region crossing the screen.
     Scene {
         name: "pan-seam",
-        centre: BERLIN,
+        centre: BERLIN_WEST,
         zoom_milli: 13_000,
         steps: 24,
         motion: Motion::Pan(40),
     },
-    // Pinched out from z12 to the world at its smallest, a quarter step a
-    // frame, then back in to z12.
+    // Pinched out from z12 over Erg Chebbi to the world at its smallest,
+    // a quarter step a frame, then back in to z12.
     Scene {
         name: "pinch-out-in",
-        centre: GERMANY,
+        centre: ERG_CHEBBI,
         zoom_milli: 12_000,
         steps: 120,
         motion: Motion::PinchOutIn { thumb: false },
@@ -162,7 +172,7 @@ pub const OVER_DATA: [Scene; 4] = [
     // handover, where the Mercator rule lost Morocco to Spain.
     Scene {
         name: "pinch-at-thumb",
-        centre: GERMANY,
+        centre: ERG_CHEBBI,
         zoom_milli: 12_000,
         steps: 120,
         motion: Motion::PinchOutIn { thumb: true },
