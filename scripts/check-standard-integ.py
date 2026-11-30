@@ -237,7 +237,11 @@ def findings(justfile, enumerated, metadata, elsewhere, prerequisites, forge_run
         source = handle.read()
     if ROOT not in recipes:
         raise RuntimeError(f"no `{ROOT}` recipe in {justfile}")
-    reach = reached(recipes, ROOT)
+    # `standard` may hand the tier to the timed walk (LV-1127); the recipe
+    # it names is the one whose graph and body run.
+    tier = re.search(r"scripts/just-timed\.py (\S+)", recipe_body(source, ROOT) or "")
+    tier = tier.group(1) if tier and tier.group(1) in recipes else ROOT
+    reach = reached(recipes, ROOT) | reached(recipes, tier)
     gated = {t: f for t, f in metadata.items() if f}
     metadata = set(metadata)
     out = []
@@ -319,7 +323,7 @@ def findings(justfile, enumerated, metadata, elsewhere, prerequisites, forge_run
             )
 
     # 3. The call itself.
-    body = recipe_body(source, ROOT) or ""
+    body = recipe_body(source, tier) or ""
     if RUNNER not in body:
         out.append(
             f"`{ROOT}` does not run {RUNNER}, so every target "
