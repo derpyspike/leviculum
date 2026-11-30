@@ -397,3 +397,42 @@ fn a_blank_frame_over_a_height_pack_fails_map_content() {
     assert!(!on.pass, "{on:?}");
     assert!(!on.note.contains(NO_REGION_DATA), "{on:?}");
 }
+
+/// Lake Michigan's middle: up to the outline's deepest zoom the lake is
+/// filled with water over the land, so its bare ground is the water; past
+/// it the outline draws the land alone and the lake is land. (A frame
+/// there never reaches the colour check: the lake's centre line, drawn
+/// with the rivers, crosses every such view.)
+#[test]
+fn on_a_lake_the_bare_ground_is_water_up_to_z10() {
+    use leviculum_map::viewport::Viewport;
+    use leviculum_mapfill::style::MapTheme;
+    use loquax_android::render_walk::bare_ground;
+    let view = |zoom: u8| Viewport::new(project(LatLon::from_degrees(44.0, -87.0)), zoom, 900, 560);
+    assert_eq!(bare_ground(&view(10), MapTheme::Light), ("lake", water()));
+    assert_eq!(bare_ground(&view(11), MapTheme::Light), ("land", PAPER));
+}
+
+/// In the dark table the bare land is the dark table's background, so the
+/// light table's paper fails there.
+#[test]
+fn the_dark_table_has_its_own_bare_land() {
+    let home = maps();
+    let at = MapShown {
+        dark: true,
+        ..shown(51.0, 10.0, 11, (900, 560))
+    };
+    let dark = leviculum_mapfill::frame::rgb888(
+        leviculum_mapfill::style::MapTheme::Dark
+            .palette()
+            .background,
+    );
+    assert_ne!(dark, PAPER);
+    let v = content_in(&at, home.path(), dark);
+    assert!(v.pass, "{v:?}");
+    assert!(v.note.contains("the bare land"), "{v:?}");
+    assert!(
+        !content_in(&at, home.path(), PAPER).pass,
+        "paper in the dark"
+    );
+}
