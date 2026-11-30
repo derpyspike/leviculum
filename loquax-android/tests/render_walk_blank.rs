@@ -95,6 +95,7 @@ fn content(screen: &Screen, names: &[DrawnName]) -> Verdict {
         settled: false,
         space: [41, 52, 66],
         scene: None,
+        ground: None,
     });
     let found = verdicts.iter().find(|v| v.rule == MAP_CONTENT).cloned();
     found.unwrap_or_else(|| panic!("no {MAP_CONTENT} verdict among {verdicts:?}"))

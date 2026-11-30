@@ -26,7 +26,9 @@
 //!   colour, names and the globe's space aside ([`map_content`],
 //!   LV-1009): a blank frame fails whatever its rest frame shows, unless
 //!   its name makes its view an [`EmptyScene`] ([`empty_scene`]) and the
-//!   one colour is that scene's.
+//!   one colour is that scene's, or its [`Ground`] holds no data at all
+//!   ([`NO_REGION_DATA`]: no region tile under its keys and no outline
+//!   line across it).
 //! - [`NO_MAP_CHIP_OVER_DATA`]: no "no map here" chip where the world's
 //!   outline is drawn (zoom at most [`leviculum_map::outline::MAX_ZOOM`]).
 //! - [`LABEL_INSIDE_VIEW`]: no shown name straddles the screen's edge.
@@ -79,9 +81,12 @@
 //!
 //! Host only: nothing of this is in the app.
 
+use std::path::Path;
+
 use leviculum_map::labels::Rect;
+use leviculum_map::mercator::World;
 use leviculum_map::outline::MAX_ZOOM;
-use leviculum_map::viewport::MILLI;
+use leviculum_map::viewport::{ExactView, Viewport, MILLI};
 use loquax::mapframe::DrawnName;
 
 use crate::map::Canvas;
@@ -303,6 +308,184 @@ pub fn empty_scene(image: &str, water: [u8; 3]) -> Option<EmptyScene<'static>> {
         .map(|&(_, why)| EmptyScene { colour: water, why })
 }
 
+/// Where a frame's data lies (LV-1009): the maps directory of the home
+/// it was drawn from, the store at hand, and the frame's view at the
+/// step its data is looked up in ([`ExactView::at_zoom`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Ground<'a> {
+    pub maps: &'a Path,
+    pub view: Viewport,
+}
+
+impl<'a> Ground<'a> {
+    /// The ground of the flat frame `shown` drawn from the home whose maps
+    /// directory is `maps`; `None` for a failed frame and for a turning or
+    /// blended globe, whose picture the flat view does not describe.
+    pub fn of(maps: &'a Path, shown: &MapShown) -> Option<Self> {
+        if !shown.ok || shown.turns || shown.blended {
+            return None;
+        }
+        let exact = ExactView::new(
+            World {
+                x: shown.x,
+                y: shown.y,
+            },
+            shown.zoom_milli,
+            shown.w,
+            shown.h,
+        );
+        Some(Self {
+            maps,
+            view: exact.at_zoom(shown.tile_zoom),
+        })
+    }
+
+    /// Why the frame has nothing to draw ([`NO_REGION_DATA`]), or `None`
+    /// where it has: a region of the store holds, or is still loading,
+    /// a tile under one of the view's keys at the region's zooms, or the
+    /// world outline draws a line in the view. A store that cannot be
+    /// read answers `None` too: the frame keeps its failure.
+    pub fn nothing(&self) -> Option<String> {
+        let (regions, held) = region_data(self.maps, &self.view).ok()?;
+        if held || outline_in(&self.view) {
+            return None;
+        }
+        let z = self.view.zoom();
+        Some(format!(
+            "{NO_REGION_DATA}: none of {regions} regions holds a tile under the view's {} keys at z{z}, and no outline line crosses it",
+            self.view.tiles(z..=z).len()
+        ))
+    }
+}
+
+/// The reason [`map_content`] names for a one-colour frame whose keys
+/// hold no data at all ([`Ground::nothing`]).
+pub const NO_REGION_DATA: &str = "no-region-data";
+
+/// How many regions the maps directory `maps` holds (its `.lmr` files)
+/// and whether one of them holds, or is still loading, a tile under
+/// `view` at its zooms ([`Viewport::tiles`], the keys the renderer asks
+/// it for), or a coarser one that stands in.
+fn region_data(maps: &Path, view: &Viewport) -> Result<(usize, bool), String> {
+    use leviculum_map::region::{Region, Slot};
+    let mut regions = 0;
+    let dir = std::fs::read_dir(maps).map_err(|e| format!("{}: {e}", maps.display()))?;
+    for entry in dir {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("lmr") {
+            continue;
+        }
+        let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let region = Region::open(file).map_err(|e| format!("{}: {e:?}", path.display()))?;
+        regions += 1;
+        for tile in view.tiles(region.zooms()) {
+            let slot = region.find_slot(tile.id).map_err(|e| format!("{e:?}"))?;
+            let stand_in = region.stand_in(tile.id).map_err(|e| format!("{e:?}"))?;
+            if !matches!(slot, Slot::Empty) || stand_in.is_some() {
+                return Ok((regions, true));
+            }
+        }
+    }
+    Ok((regions, false))
+}
+
+/// Whether the world outline ([`leviculum_map::outline::WORLD`]) draws a
+/// line across `view`: a coast at any zoom, and up to [`MAX_ZOOM`] the
+/// lakes, rivers, ice, shelves, borders and disputed lines too (past it
+/// [`leviculum_map::outline::draw_world`] draws the land alone).
+pub fn outline_in(view: &Viewport) -> bool {
+    use leviculum_map::outline::{self, WORLD};
+    let unit = 1i64 << (24 - u32::from(view.zoom().min(24)));
+    let (w, h) = view.size();
+    let (cx, cy) = (i64::from(view.centre.x), i64::from(view.centre.y));
+    let (hw, hh) = (i64::from(w) * unit / 2, i64::from(h) * unit / 2);
+    let rect = [cx - hw, cy - hh, cx + hw, cy + hh];
+    let deep = view.zoom() > MAX_ZOOM;
+    let rings = [
+        (WORLD.land, true),
+        (WORLD.lakes, !deep),
+        (WORLD.ice, !deep),
+        (WORLD.shelves, !deep),
+    ];
+    let lines = [
+        (WORLD.rivers, !deep),
+        (WORLD.borders, !deep),
+        (WORLD.disputed, !deep),
+    ];
+    let crosses = |table: &[u8], closed: bool| {
+        let Some(bits) = outline::bits(table) else {
+            return false;
+        };
+        let shift = 32 - bits;
+        let world = |(x, y): (u32, u32)| (i64::from(x) << shift, i64::from(y) << shift);
+        let entries: Box<dyn Iterator<Item = outline::Ring<'_>>> = match closed {
+            true => Box::new(outline::rings(table)),
+            false => Box::new(outline::lines(table)),
+        };
+        entries.into_iter().any(|ring| {
+            let [west, north, east, south] = ring.bbox;
+            let (w0, n0) = world((west, north));
+            let (e0, s0) = world((east, south));
+            let near = (-1i64..=1).any(|k| {
+                let r = shifted(rect, k);
+                w0 <= r[2] && e0 >= r[0] && n0 <= r[3] && s0 >= r[1]
+            });
+            if !near {
+                return false;
+            }
+            let points: Vec<(i64, i64)> = ring.points().map(world).collect();
+            let closing = match closed {
+                true => points.last().copied().zip(points.first().copied()),
+                false => None,
+            };
+            points
+                .windows(2)
+                .map(|p| (p[0], p[1]))
+                .chain(closing)
+                .any(|(a, b)| (-1i64..=1).any(|k| segment_meets(a, b, shifted(rect, k))))
+        })
+    };
+    rings.iter().any(|&(t, on)| on && crosses(t, true))
+        || lines.iter().any(|&(t, on)| on && crosses(t, false))
+}
+
+/// `rect` (west, north, east, south in world units) moved `k` worlds east.
+fn shifted(rect: [i64; 4], k: i64) -> [i64; 4] {
+    let d = k << 32;
+    [rect[0] + d, rect[1], rect[2] + d, rect[3]]
+}
+
+/// Whether the segment `a`..`b` meets `rect` (west, north, east, south),
+/// by Liang and Barsky's clip.
+fn segment_meets(a: (i64, i64), b: (i64, i64), rect: [i64; 4]) -> bool {
+    let (x0, y0) = (a.0 as f64, a.1 as f64);
+    let (dx, dy) = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
+    let [west, north, east, south] = rect.map(|v| v as f64);
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for (p, q) in [
+        (-dx, x0 - west),
+        (dx, east - x0),
+        (-dy, y0 - north),
+        (dy, south - y0),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+            continue;
+        }
+        let t = q / p;
+        match p < 0.0 {
+            true => lo = lo.max(t),
+            false => hi = hi.min(t),
+        }
+        if lo > hi {
+            return false;
+        }
+    }
+    true
+}
+
 /// [`MAP_CONTENT`] for one screen's map area: the per cent of its blocks
 /// that hold a pixel other than its most common colour, the shown `names`
 /// (in frame pixels, the frame's margins `margins`), undrawn pixels and
@@ -317,6 +500,7 @@ pub fn map_content(
     margins: (u32, u32),
     space: Option<[u8; 3]>,
     scene: Option<&EmptyScene<'_>>,
+    ground: Option<&Ground<'_>>,
 ) -> Verdict {
     let (w, h) = (screen.w as usize, screen.h as usize);
     let mut aside = vec![false; w * h];
@@ -393,10 +577,18 @@ pub fn map_content(
         Some(s) if pct < CONTENT_MIN_PCT && s.colour == one => {
             (true, format!("empty scene, {colour}: {}", s.why))
         }
-        _ => (
-            pct >= CONTENT_MIN_PCT,
-            format!("blocks beside the one colour {colour}"),
-        ),
+        // A one-colour frame over keys that hold nothing (LV-1009): the
+        // renderer rightly drew the bare ground, the reason is named.
+        _ => match (pct < CONTENT_MIN_PCT)
+            .then(|| ground.and_then(Ground::nothing))
+            .flatten()
+        {
+            Some(why) => (true, format!("{why}; one colour {colour}")),
+            None => (
+                pct >= CONTENT_MIN_PCT,
+                format!("blocks beside the one colour {colour}"),
+            ),
+        },
     };
     Verdict {
         rule: MAP_CONTENT,
@@ -583,6 +775,9 @@ pub struct FrameFacts<'a> {
     pub space: [u8; 3],
     /// The frame's view is a named one-colour scene ([`empty_scene`]).
     pub scene: Option<EmptyScene<'a>>,
+    /// Where the frame's data lies ([`Ground::of`]), `None` where the
+    /// walk does not know it.
+    pub ground: Option<Ground<'a>>,
 }
 
 /// The map's round buttons on a `w` x `h` screen at `density`, in screen
@@ -688,6 +883,7 @@ pub fn frame_rules(f: &FrameFacts<'_>) -> Vec<Verdict> {
         (f.shown.margin_x, f.shown.margin_y),
         Some(f.space),
         f.scene.as_ref(),
+        f.ground.as_ref(),
     ));
     if f.shown.ok {
         out.extend(label_rules(f));
@@ -1136,6 +1332,7 @@ mod tests {
             settled: true,
             space: [1, 2, 3],
             scene: None,
+            ground: None,
         })
     }
 
@@ -1170,9 +1367,9 @@ mod tests {
             }
         }
         let ink = [name("A", 5, (70, 95, 140, 105))];
-        let v = map_content(&screen, &ink, (50, 75), None, None);
+        let v = map_content(&screen, &ink, (50, 75), None, None, None);
         assert!(!v.pass && v.value == 0.0, "{v:?}");
-        let v = map_content(&screen, &[], (50, 75), None, None);
+        let v = map_content(&screen, &[], (50, 75), None, None, None);
         assert!(v.value > 0.0, "without the name its ink is content: {v:?}");
     }
 
@@ -1183,18 +1380,18 @@ mod tests {
             why: "open sea",
         };
         let water = filled(300, 400, [160, 204, 230, 255]);
-        let v = map_content(&water, &[], (0, 0), None, Some(&sea));
+        let v = map_content(&water, &[], (0, 0), None, Some(&sea), None);
         assert!(v.pass && v.note.contains("open sea"), "{v:?}");
         let paper = filled(300, 400, [247, 243, 239, 255]);
-        let v = map_content(&paper, &[], (0, 0), None, Some(&sea));
+        let v = map_content(&paper, &[], (0, 0), None, Some(&sea), None);
         assert!(!v.pass, "a blank of paper at sea still fails: {v:?}");
         let (_, map, _) = clean();
-        assert!(map_content(&map, &[], (0, 0), None, Some(&sea)).pass);
+        assert!(map_content(&map, &[], (0, 0), None, Some(&sea), None).pass);
     }
 
     #[test]
     fn an_undrawn_screen_is_left_to_view_covered() {
-        let v = map_content(&filled(300, 400, SENTINEL), &[], (0, 0), None, None);
+        let v = map_content(&filled(300, 400, SENTINEL), &[], (0, 0), None, None, None);
         assert!(v.pass && v.note.contains("view_covered"), "{v:?}");
     }
 
@@ -1383,6 +1580,7 @@ mod tests {
             settled: false,
             space: [1, 2, 3],
             scene: None,
+            ground: None,
         });
         assert!(v.iter().all(|v| v.rule != LABEL_CURRENT_ZOOM));
     }
@@ -1559,6 +1757,7 @@ mod tests {
             settled: false,
             space: [1, 2, 3],
             scene: None,
+            ground: None,
         });
         assert!(!verdict(&v, LABEL_INSIDE_VIEW).pass);
         assert!(v.iter().all(|v| v.rule != LABEL_CURRENT_ZOOM));

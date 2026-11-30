@@ -99,6 +99,7 @@ fn a_frame_in_the_java_bitmap_fits_and_covers_and_the_1796_bitmap_does_not() {
             settled: true,
             space,
             scene: None,
+            ground: None,
         })
     };
     let good = facts(&shown, &screen);

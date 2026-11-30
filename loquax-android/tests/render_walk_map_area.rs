@@ -62,7 +62,7 @@ fn name(boxed: Rect, alpha: u8) -> DrawnName {
 
 #[test]
 fn a_blank_globe_disk_on_space_fails_map_content() {
-    let v = map_content(&disk(false), &[], (0, 0), Some(SPACE), None);
+    let v = map_content(&disk(false), &[], (0, 0), Some(SPACE), None, None);
     assert!(!v.pass, "a bare-paper disk on space is a blank map: {v:?}");
     assert_eq!(v.value, 0.0, "{v:?}");
     assert!(v.note.contains("rgb(247, 243, 239)"), "{v:?}");
@@ -70,7 +70,7 @@ fn a_blank_globe_disk_on_space_fails_map_content() {
 
 #[test]
 fn a_globe_disk_with_content_on_space_passes_map_content() {
-    let v = map_content(&disk(true), &[], (0, 0), Some(SPACE), None);
+    let v = map_content(&disk(true), &[], (0, 0), Some(SPACE), None, None);
     assert!(v.pass, "{v:?}");
     // The disk's blocks hold a line each; the space blocks do not count.
     assert!(v.value > 90.0, "{v:?}");
@@ -87,14 +87,14 @@ fn a_small_blank_globe_disk_on_space_fails_map_content() {
             false => SPACE,
         }
     });
-    let v = map_content(&small, &[], (0, 0), Some(SPACE), None);
+    let v = map_content(&small, &[], (0, 0), Some(SPACE), None, None);
     assert!(!v.pass, "a small bare disk on space is a blank map: {v:?}");
     assert!(v.note.contains("rgb(247, 243, 239)"), "{v:?}");
 }
 
 #[test]
 fn a_frame_of_space_alone_fails_map_content() {
-    let v = map_content(&frame(|_, _| SPACE), &[], (0, 0), Some(SPACE), None);
+    let v = map_content(&frame(|_, _| SPACE), &[], (0, 0), Some(SPACE), None, None);
     assert!(!v.pass, "space and no globe is no map: {v:?}");
     assert_eq!(v.value, 0.0, "{v:?}");
     assert!(v.note.contains("space and no globe"), "{v:?}");
@@ -114,8 +114,8 @@ fn a_name_sets_aside_only_its_own_box() {
         x1: 200,
         y1: 210,
     };
-    let with = map_content(&screen, &[name(boxed, 255)], (0, 0), None, None);
-    let without = map_content(&screen, &[], (0, 0), None, None);
+    let with = map_content(&screen, &[name(boxed, 255)], (0, 0), None, None, None);
+    let without = map_content(&screen, &[], (0, 0), None, None, None);
     assert!(without.value > 20.0, "{without:?}");
     assert_eq!(
         with.value, without.value,
@@ -140,8 +140,8 @@ fn a_name_on_a_later_row_sets_aside_only_its_own_rows() {
         x1: 300,
         y1: 310,
     };
-    let with = map_content(&screen, &[name(boxed, 255)], (0, 0), None, None);
-    let without = map_content(&screen, &[], (0, 0), None, None);
+    let with = map_content(&screen, &[name(boxed, 255)], (0, 0), None, None, None);
+    let without = map_content(&screen, &[], (0, 0), None, None, None);
     assert!(without.value > 0.0, "{without:?}");
     assert_eq!(
         with.value, without.value,
@@ -161,7 +161,7 @@ fn an_invisible_name_sets_nothing_aside() {
         x1: 300,
         y1: 400,
     };
-    let v = map_content(&screen, &[name(everywhere, 0)], (0, 0), None, None);
+    let v = map_content(&screen, &[name(everywhere, 0)], (0, 0), None, None, None);
     assert!(
         v.pass && v.value > 50.0,
         "an alpha-0 name hid the map: {v:?}"
@@ -176,7 +176,7 @@ fn the_one_colour_is_the_most_common_not_the_brightest() {
             false => SPACE,
         },
     );
-    let v = map_content(&screen, &[], (0, 0), None, None);
+    let v = map_content(&screen, &[], (0, 0), None, None, None);
     assert!(v.note.contains("rgb(41, 52, 66)"), "{v:?}");
 }
 
@@ -185,7 +185,14 @@ fn a_north_pole_frame_in_water_passes_with_the_scenes_reason() {
     let image = "globe-north-pole-1224x2197-z03000";
     let scene = empty_scene(image, WATER).expect("the north pole is an empty scene");
     assert_eq!(scene.colour, WATER);
-    let v = map_content(&frame(|_, _| WATER), &[], (0, 0), Some(SPACE), Some(&scene));
+    let v = map_content(
+        &frame(|_, _| WATER),
+        &[],
+        (0, 0),
+        Some(SPACE),
+        Some(&scene),
+        None,
+    );
     assert!(v.pass, "{v:?}");
     assert!(
         v.note.contains(scene.why) && v.note.contains("Arctic"),
@@ -197,7 +204,14 @@ fn a_north_pole_frame_in_water_passes_with_the_scenes_reason() {
 fn a_north_pole_frame_of_bare_paper_fails() {
     let image = "globe-north-pole-1224x2197-z03000";
     let scene = empty_scene(image, WATER).expect("the north pole is an empty scene");
-    let v = map_content(&frame(|_, _| PAPER), &[], (0, 0), Some(SPACE), Some(&scene));
+    let v = map_content(
+        &frame(|_, _| PAPER),
+        &[],
+        (0, 0),
+        Some(SPACE),
+        Some(&scene),
+        None,
+    );
     assert!(!v.pass, "a blank of paper at the pole still fails: {v:?}");
 }
 
@@ -224,7 +238,7 @@ fn a_scene_frame_at_the_limit_passes_as_a_map_not_as_the_scene() {
         zoom_milli: 3000,
     };
     let scene = empty_scene("globe-north-pole-160x160-z03000", WATER).expect("a scene");
-    let v = map_content(&screen, &[], (0, 0), Some(SPACE), Some(&scene));
+    let v = map_content(&screen, &[], (0, 0), Some(SPACE), Some(&scene), None);
     assert_eq!(v.value, 1.0, "{v:?}");
     assert!(v.pass && v.note.contains("blocks beside"), "{v:?}");
 }

@@ -48,8 +48,9 @@ use loquax::when::WallTime;
 use loquax_android::map;
 use loquax_android::render_walk::{
     bare_paper, disk_fit, empty_scene, frame_rules, globe_disk_centred, globe_disk_fixed,
-    java_margin, sequence_rules, view_only_by_input, zoom_keeps_the_place, FrameFacts, JavaBitmap,
-    PaperMask, Played, Screen, Verdict, BARE_MAX_PCT, BARE_PAPER, REST_HOLD_MS, SENTINEL,
+    java_margin, sequence_rules, view_only_by_input, zoom_keeps_the_place, FrameFacts, Ground,
+    JavaBitmap, PaperMask, Played, Screen, Verdict, BARE_MAX_PCT, BARE_PAPER, REST_HOLD_MS,
+    SENTINEL,
 };
 use loquax_android::schema::{MapRequest, MapShown};
 
@@ -766,6 +767,7 @@ impl Walk {
                 );
             }
         }
+        let maps = Path::new(&java.dir).join("maps");
         let mut verdicts = frame_rules(&FrameFacts {
             shown: &drawn.shown,
             screen: &java.screen,
@@ -780,6 +782,7 @@ impl Walk {
                     table.palette().area(leviculum_mapfill::style::Class::Water),
                 ),
             ),
+            ground: Ground::of(&maps, &drawn.shown),
         });
         // A settle asked its view again with no input (1819): every
         // frame of it shows the view it started at.
