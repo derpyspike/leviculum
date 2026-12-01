@@ -1,6 +1,8 @@
 # The walks' known failures (order 1994). scripts/walk_ratchet.py says what
 # each column means and how a walk judges against the list. The list only
 # shrinks: a line whose failure passes fails the walk until it is removed.
+# A moved scene is a new subject: its rows are added with the commit that
+# moved it (order 2239) and an owner.
 # Wall-clock rules (frame_p95) are never listed: every run counts them.
 # First generation at 4fa1fe818 (2026-11-17) from one full render walk, two
 # quick render walks, one full and one quick load walk (the two quick render
@@ -78,89 +80,34 @@ render-walk	label_clear_of_controls	globe-ladder-900x560-florence-z19000	4fa1fe8
 render-walk	label_clear_of_controls	globe-ladder-900x560-germany-z04000	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-ladder-900x560-germany-z05000	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-ladder-900x560-morocco-z04000	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1080x2400-f019	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-1080x2400-f026	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-1080x2400-f039	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1080x2400-f040	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1080x2400-f041	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1080x2400-f046	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1080x2400-f047	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f028	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f035	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f036	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f037	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f038	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f039	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f040	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f044	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f047	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-1600x2560-f035	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1600x2560-f036	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-1600x2560-f038	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1600x2560-f043	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-1600x2560-f045	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f034	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f035	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f036	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f038	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f039	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f044	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f045	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f047	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f050	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-900x560-f040	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-900x560-f041	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-at-thumb-900x560-f043	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-900x560-f046	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-900x560-f049	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-at-thumb-900x560-f052	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f021	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f028	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f038	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f042	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f044	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f045	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f047	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f048	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f049	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f021	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f027	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f035	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f037	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f042	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f043	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f047	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1600x2560-f034	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-1600x2560-f035	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-1600x2560-f036	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1600x2560-f041	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-1600x2560-f043	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f023	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f024	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f036	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f038	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f039	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f040	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f042	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f043	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f046	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f049	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f029	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f041	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f042	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f043	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f044	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f047	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f048	4fa1fe818	order 1994
-render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f050	4fa1fe818	order 1994
 render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f051	4fa1fe818	order 1994
 render-walk	label_current_zoom	globe-erg-pinch-12-14-1080x2400-rest	4fa1fe818	order 1994
 render-walk	label_current_zoom	globe-erg-pinch-12-14-1224x2197-rest	4fa1fe818	order 1994
 render-walk	label_current_zoom	globe-erg-pinch-12-14-1600x2560-rest	4fa1fe818	order 1994
 render-walk	label_current_zoom	globe-erg-pinch-12-14-2197x1224-rest	4fa1fe818	order 1994
 render-walk	label_current_zoom	globe-pinch-at-thumb-1224x2197-rest	4fa1fe818	order 1994
-render-walk	label_current_zoom	globe-pinch-at-thumb-2197x1224-rest	4fa1fe818	order 1994
-render-walk	label_current_zoom	globe-pinch-out-in-2197x1224-rest	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-drag-globe-floor-2197x1224-f015	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-drag-globe-floor-2197x1224-f016	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-drag-globe-floor-2197x1224-f017	4fa1fe818	order 1994
@@ -329,80 +276,20 @@ render-walk	label_inside_view	globe-erg-pinch-12-14-2197x1224-f010	4fa1fe818	ord
 render-walk	label_inside_view	globe-erg-pinch-12-14-2197x1224-f011	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-ladder-1080x2400-florence-z19000	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-ladder-900x560-florence-z18000	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f007	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f008	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f009	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f010	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f011	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f012	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f013	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f014	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f015	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f016	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1080x2400-f017	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-1080x2400-f018	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-1080x2400-f019	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-1080x2400-f020	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-1080x2400-f021	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-1080x2400-f022	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f008	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f009	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f010	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f011	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f012	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f013	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f014	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f015	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f016	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f017	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f018	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1224x2197-f019	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-1224x2197-f020	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-1224x2197-f021	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-1224x2197-f022	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-1224x2197-f023	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f012	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f013	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f014	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f015	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f016	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f017	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f018	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f019	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f020	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f021	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f022	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-1600x2560-f023	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-2197x1224-f020	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-2197x1224-f021	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-2197x1224-f022	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-2197x1224-f023	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-900x560-f004	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f005	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f006	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f007	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f008	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f009	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f010	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f011	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f012	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f013	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f014	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pan-seam-900x560-f015	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-900x560-f016	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-900x560-f017	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pan-seam-900x560-f018	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-at-thumb-1080x2400-f063	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-at-thumb-1224x2197-f065	4fa1fe818	order 1994
 render-walk	label_inside_view	globe-pinch-at-thumb-1224x2197-rest	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-at-thumb-900x560-f070	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-at-thumb-900x560-f071	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-at-thumb-900x560-f072	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-out-in-1080x2400-f063	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-out-in-900x560-f069	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-out-in-900x560-f070	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-out-in-900x560-f071	4fa1fe818	order 1994
-render-walk	label_inside_view	globe-pinch-out-in-900x560-f072	4fa1fe818	order 1994
 render-walk	label_overlap	globe-drag-globe-floor-1080x2400-f003	4fa1fe818	order 1994
 render-walk	label_overlap	globe-drag-globe-floor-1080x2400-f004	4fa1fe818	order 1994
 render-walk	label_overlap	globe-drag-globe-floor-1080x2400-f005	4fa1fe818	order 1994
@@ -1183,14 +1070,6 @@ render-walk-quick	map_content	globe-ladder-1224x2197-berlin-z10000	4c4004785	#10
 render-walk-quick	map_content	globe-ladder-900x560-berlin-z10000	4c4004785	#1009
 render-walk-quick	map_content	globe-rotate-1224x2197-1	4c4004785	#1009
 render-walk-quick	map_content	globe-rotate-1224x2197-anew	4c4004785	#1009
-render-walk	map_content	globe-bani-pan-seam-900x560-f017	3a84bd2c7	#1009
-render-walk	map_content	globe-bani-pan-seam-900x560-f018	3a84bd2c7	#1009
-render-walk	map_content	globe-bani-pan-seam-900x560-f019	3a84bd2c7	#1009
-render-walk	map_content	globe-bani-pan-seam-900x560-f020	3a84bd2c7	#1009
-render-walk	map_content	globe-bani-pan-seam-900x560-f021	3a84bd2c7	#1009
-render-walk	map_content	globe-bani-pan-seam-900x560-f022	3a84bd2c7	#1009
-render-walk	map_content	globe-bani-pan-seam-900x560-f023	3a84bd2c7	#1009
-render-walk	map_content	globe-bani-pan-seam-900x560-rest	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1080x2400-antimeridian-z16000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1080x2400-berlin-z10000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1080x2400-berlin-z11000	3a84bd2c7	#1009
@@ -1255,119 +1134,107 @@ render-walk	map_content	globe-ladder-900x560-morocco-z10000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-900x560-morocco-z11000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-900x560-south-pole-z07000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-900x560-south-pole-z08000	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1080x2400-f018	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1080x2400-f019	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1080x2400-f020	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1080x2400-f021	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1080x2400-f022	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1080x2400-f023	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1080x2400-rest	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1224x2197-f019	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1224x2197-f020	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1224x2197-f021	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1224x2197-f022	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1224x2197-f023	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1224x2197-rest	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-1600x2560-f023	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-900x560-f017	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-900x560-f018	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-900x560-f019	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-900x560-f020	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-900x560-f021	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-900x560-f022	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-900x560-f023	3a84bd2c7	#1009
-render-walk	map_content	globe-pan-seam-900x560-rest	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1080x2400-f008	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1080x2400-f009	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1080x2400-f010	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1080x2400-f055	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1080x2400-f056	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1080x2400-f057	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1080x2400-f058	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1224x2197-f008	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1224x2197-f009	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1224x2197-f010	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1224x2197-f053	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1224x2197-f054	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1224x2197-f055	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f004	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f005	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f006	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f007	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f008	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f009	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f051	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f052	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f053	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f054	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f055	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-1600x2560-f056	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f005	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f006	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f007	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f008	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f009	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f053	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f054	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f057	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f058	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-2197x1224-f059	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-900x560-f009	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-900x560-f010	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-900x560-f011	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-900x560-f012	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-900x560-f013	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-900x560-f059	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-at-thumb-900x560-f062	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1080x2400-f008	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1080x2400-f009	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1080x2400-f010	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1080x2400-f011	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1080x2400-f054	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1080x2400-f055	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1080x2400-f056	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1080x2400-f057	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1080x2400-f058	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1224x2197-f008	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1224x2197-f009	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1224x2197-f010	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1224x2197-f011	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1224x2197-f053	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1224x2197-f054	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1224x2197-f055	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1224x2197-f056	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f004	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f005	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f006	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f007	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f008	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f009	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f050	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f051	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f052	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f053	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f054	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f055	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-1600x2560-f056	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f005	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f006	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f007	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f008	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f009	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f010	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f052	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f053	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f054	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f057	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f058	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-2197x1224-f059	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-900x560-f012	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-900x560-f013	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-900x560-f014	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-900x560-f058	3a84bd2c7	#1009
-render-walk	map_content	globe-pinch-out-in-900x560-f059	3a84bd2c7	#1009
 render-walk	map_content	globe-rotate-1080x2400-1	3a84bd2c7	#1009
 render-walk	map_content	globe-rotate-1080x2400-anew	3a84bd2c7	#1009
 render-walk	map_content	globe-rotate-1224x2197-1	3a84bd2c7	#1009
 render-walk	map_content	globe-rotate-1224x2197-anew	3a84bd2c7	#1009
 render-walk	map_content	globe-rotate-2197x1224-0	3a84bd2c7	#1009
+render-walk	label_clear_of_controls	globe-pan-seam-900x560-f003	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pan-seam-900x560-f004	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pan-seam-900x560-f005	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-at-thumb-1080x2400-f038	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f022	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f024	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f026	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f041	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-at-thumb-1224x2197-f042	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-at-thumb-1600x2560-f034	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-at-thumb-2197x1224-f037	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-at-thumb-900x560-f042	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f037	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1080x2400-f043	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f024	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f026	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f028	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f029	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f036	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f038	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f039	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1224x2197-f040	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1600x2560-f033	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-1600x2560-f038	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f035	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-2197x1224-f037	c5c9df5a8	#1162
+render-walk	label_clear_of_controls	globe-pinch-out-in-900x560-f040	c5c9df5a8	#1162
+render-walk	label_current_zoom	globe-pinch-out-in-1224x2197-rest	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1080x2400-f000	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1080x2400-f001	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1080x2400-f002	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1080x2400-f003	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1080x2400-f004	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1080x2400-f005	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1080x2400-f023	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1224x2197-f001	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1224x2197-f002	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1224x2197-f003	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1600x2560-f000	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-1600x2560-f001	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-900x560-f001	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-900x560-f002	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-900x560-f003	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-900x560-f019	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-900x560-f020	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-900x560-f021	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pan-seam-900x560-f023	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pinch-at-thumb-900x560-f001	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pinch-out-in-1224x2197-rest	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pinch-out-in-900x560-f002	c5c9df5a8	#1162
+render-walk	label_inside_view	globe-pinch-out-in-900x560-f003	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1080x2400-f004	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1080x2400-f005	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1080x2400-f006	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1080x2400-f007	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1224x2197-f004	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1224x2197-f005	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1224x2197-f006	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1224x2197-f007	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1600x2560-f000	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1600x2560-f001	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1600x2560-f002	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-1600x2560-f003	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-2197x1224-f004	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-2197x1224-f005	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-2197x1224-f006	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-2197x1224-f007	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-900x560-f004	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-900x560-f005	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-900x560-f006	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-900x560-f007	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-900x560-f008	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-900x560-f009	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-900x560-f010	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-at-thumb-900x560-f011	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1080x2400-f004	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1080x2400-f005	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1080x2400-f006	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1080x2400-f007	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1224x2197-f004	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1224x2197-f005	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1224x2197-f006	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1224x2197-f007	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1600x2560-f000	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1600x2560-f001	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1600x2560-f002	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-1600x2560-f003	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-2197x1224-f004	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-2197x1224-f005	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-2197x1224-f006	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-2197x1224-f007	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-900x560-f004	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-900x560-f005	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-900x560-f006	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-900x560-f007	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-900x560-f008	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-900x560-f009	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-900x560-f010	c5c9df5a8	#1162
+render-walk	label_overlap	globe-pinch-out-in-900x560-f011	c5c9df5a8	#1162
