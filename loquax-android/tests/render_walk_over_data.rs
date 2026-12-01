@@ -51,31 +51,11 @@ use std::path::PathBuf;
 use leviculum_map::blend::{world_floor_milli, Blend};
 use leviculum_map::elevation::{PackIndex, PackKind};
 use leviculum_map::mercator::{project, LatLon, World};
-use leviculum_map::region::Region;
 use loquax_android::render_walk::CONTENT_MIN_PCT;
-use loquax_android::walk_scenes::{Motion, Scene, Size, DESERT, GROUND, OVER_DATA, REGIONS, SIZES};
-
-/// A piece of data: its name, its box in world units (west, north,
-/// east, south) and the shallowest zoom it is drawn at.
-#[derive(Debug)]
-struct Data {
-    name: String,
-    west: f64,
-    north: f64,
-    east: f64,
-    south: f64,
-    from_zoom: u8,
-}
-
-impl Data {
-    fn meets(&self, west: f64, north: f64, east: f64, south: f64) -> bool {
-        self.west < east && self.east > west && self.north < south && self.south > north
-    }
-
-    fn holds(&self, x: f64, y: f64) -> bool {
-        self.west < x && x < self.east && self.north < y && y < self.south
-    }
-}
+use loquax_android::walk_scenes::{
+    ladder_zooms, region_boxes, rung_left_out, rung_share, union_share, Motion, RegionBox, Scene,
+    Size, CENTRES, GROUND, OVER_DATA, RUNG_MIN_PCT, SIZES,
+};
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../leviculum-map/fixtures")
@@ -83,35 +63,13 @@ fn fixtures() -> PathBuf {
 
 /// Every region the walk's homes hold, each drawn from its shallowest
 /// zoom on (an overzoomed region still draws).
-fn regions() -> Vec<Data> {
-    let mut out = Vec::new();
-    for name in REGIONS.iter().chain(DESERT.iter()) {
-        let file = std::fs::File::open(fixtures().join(name)).expect("the fixture region");
-        let region = Region::open(file).expect("a region");
-        let h = *region.header();
-        let nw = project(LatLon {
-            lat_e7: h.bounds.north,
-            lon_e7: h.bounds.west,
-        });
-        let se = project(LatLon {
-            lat_e7: h.bounds.south,
-            lon_e7: h.bounds.east,
-        });
-        out.push(Data {
-            name: (*name).to_string(),
-            west: f64::from(nw.x),
-            north: f64::from(nw.y),
-            east: f64::from(se.x),
-            south: f64::from(se.y),
-            from_zoom: h.min_zoom,
-        });
-    }
-    out
+fn regions() -> Vec<RegionBox> {
+    region_boxes(&fixtures()).expect("the fixture regions")
 }
 
 /// Every ground pack block the walk's homes hold, from the pack's block
 /// zoom on.
-fn ground_blocks() -> Vec<Data> {
+fn ground_blocks() -> Vec<RegionBox> {
     let mut out = Vec::new();
     for name in GROUND {
         let bytes = std::fs::read(fixtures().join(name)).expect("the fixture ground pack");
@@ -119,7 +77,7 @@ fn ground_blocks() -> Vec<Data> {
         let bz = index.block_zoom();
         let side = f64::from(1u32 << (32 - u32::from(bz)));
         for (x, y) in index.tiles(bz) {
-            out.push(Data {
+            out.push(RegionBox {
                 name: format!("{name} {x}/{y}"),
                 west: f64::from(x) * side,
                 north: f64::from(y) * side,
@@ -266,14 +224,14 @@ fn steps(scene: &Scene, size: Size) -> Vec<Step> {
 fn under<'a>(
     step: &Step,
     size: Size,
-    regions: &'a [Data],
-    ground: &'a [Data],
-) -> (Vec<&'a Data>, Vec<&'a Data>, f64) {
+    regions: &'a [RegionBox],
+    ground: &'a [RegionBox],
+) -> (Vec<&'a RegionBox>, Vec<&'a RegionBox>, f64) {
     let u = unit(step.zoom_milli);
     let (hw, hh) = (f64::from(size.w) / 2.0 * u, f64::from(size.h) / 2.0 * u);
     let (west, east) = (step.x - hw, step.x + hw);
     let (north, south) = (step.y - hh, step.y + hh);
-    let drawn: Vec<&Data> = regions
+    let drawn: Vec<&RegionBox> = regions
         .iter()
         .filter(|d| step.data_zoom >= d.from_zoom && d.meets(west, north, east, south))
         .collect();
@@ -289,30 +247,6 @@ fn under<'a>(
         .collect();
     let share = union_share(&drawn, west, north, east, south);
     (drawn, grounds, share)
-}
-
-/// The share of the box `west`..`east`, `north`..`south` that the union
-/// of `boxes` covers, exact: the boxes' edges cut the screen into cells,
-/// each wholly in a box or out of all.
-fn union_share(boxes: &[&Data], west: f64, north: f64, east: f64, south: f64) -> f64 {
-    let mut xs = vec![west, east];
-    let mut ys = vec![north, south];
-    for d in boxes {
-        xs.extend([d.west.clamp(west, east), d.east.clamp(west, east)]);
-        ys.extend([d.north.clamp(north, south), d.south.clamp(north, south)]);
-    }
-    xs.sort_by(f64::total_cmp);
-    ys.sort_by(f64::total_cmp);
-    let mut area = 0.0;
-    for x in xs.windows(2) {
-        for y in ys.windows(2) {
-            let (mx, my) = ((x[0] + x[1]) / 2.0, (y[0] + y[1]) / 2.0);
-            if boxes.iter().any(|d| d.holds(mx, my)) {
-                area += (x[1] - x[0]) * (y[1] - y[0]);
-            }
-        }
-    }
-    area / ((east - west) * (south - north))
 }
 
 /// A step is judged when a fixture region can be drawn at its data zoom,
@@ -519,5 +453,114 @@ fn thumb_focus_lies_in_the_merzouga_box() {
                 size.name
             );
         }
+    }
+}
+
+/// The ladder rungs the walk leaves out (LV-1009, order 2241): at a whole
+/// zoom from the shallowest any fixture region is drawn at, the boxes of
+/// the regions that meet the screen cover under [`RUNG_MIN_PCT`] of it, so
+/// the region holds tiles in view while its drawing cannot reach
+/// `map_content`'s share and the rung tests nothing. `size centre zoom`.
+/// A rung leaves this list only with this list, so none vanishes unseen.
+const LEFT_OUT: &[&str] = &[
+    "1224x2197 morocco 10",
+    "1224x2197 berlin 10",
+    "1224x2197 berlin 11",
+    "1224x2197 berlin 12",
+    "1224x2197 florence 10",
+    "1224x2197 florence 11",
+    "1224x2197 florence 12",
+    "1224x2197 florence 13",
+    "1224x2197 florence 14",
+    "1080x2400 berlin 10",
+    "1080x2400 berlin 11",
+    "1080x2400 berlin 12",
+    "1080x2400 florence 10",
+    "1080x2400 florence 11",
+    "1080x2400 florence 12",
+    "1080x2400 florence 13",
+    "1080x2400 florence 14",
+    "1600x2560 berlin 10",
+    "1600x2560 berlin 11",
+    "1600x2560 berlin 12",
+    "1600x2560 florence 10",
+    "1600x2560 florence 11",
+    "1600x2560 florence 12",
+    "1600x2560 florence 13",
+    "1600x2560 florence 14",
+    "1600x2560 erg-chebbi 10",
+    "900x560 berlin 10",
+    "900x560 florence 10",
+    "900x560 florence 11",
+    "900x560 florence 12",
+    "900x560 florence 13",
+    "2197x1224 berlin 10",
+    "2197x1224 berlin 11",
+    "2197x1224 berlin 12",
+    "2197x1224 florence 10",
+    "2197x1224 florence 11",
+    "2197x1224 florence 12",
+    "2197x1224 florence 13",
+    "2197x1224 florence 14",
+];
+
+/// The walk's ladders on every screen, every rung `ladder_zooms` gives
+/// from the screen's world floor to z20, judged by `rung_left_out` from
+/// the fixtures' boxes alone: the rungs it leaves out are exactly
+/// [`LEFT_OUT`], each with a box in view under [`RUNG_MIN_PCT`]; a rung
+/// with no box in view stays, as does one whose boxes cover more.
+#[test]
+fn the_ladders_leave_out_exactly_the_pinned_rungs() {
+    let boxes = regions();
+    let mut left = Vec::new();
+    let mut stays_bare = 0;
+    for size in SIZES {
+        let zooms = ladder_zooms(world_floor_milli(size.w, size.h), 20_000, false);
+        for centre in CENTRES {
+            for &zoom in &zooms {
+                let share = rung_share(size, centre, zoom, &boxes);
+                match rung_left_out(size, centre, zoom, &boxes) {
+                    Some(pct) => {
+                        assert!(pct < RUNG_MIN_PCT, "{pct} over the floor");
+                        assert_eq!(share, Some(pct), "the share it leaves out by");
+                        left.push(format!("{} {} {}", size.name, centre.name, zoom / 1000));
+                    }
+                    None => {
+                        if share.is_none() {
+                            stays_bare += 1;
+                        }
+                        // The rungs below the regions' floor, and the
+                        // ones whose boxes cover enough, stay.
+                        if let Some(pct) = share {
+                            assert!(
+                                pct >= RUNG_MIN_PCT || zoom < 10_000,
+                                "{} {} {zoom}: {pct}% stays",
+                                size.name,
+                                centre.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for line in &left {
+        println!("LEFT_OUT {line}");
+    }
+    assert!(stays_bare > 0, "a rung with no region in view stays");
+    assert_eq!(left, LEFT_OUT, "the left-out rungs moved: pin them anew");
+}
+
+/// The quick walk's ladders leave out only rungs the full walk leaves
+/// out: its zooms are a subset of the full ladder's.
+#[test]
+fn the_quick_ladder_is_a_subset_of_the_full_one() {
+    for size in SIZES {
+        let floor = world_floor_milli(size.w, size.h);
+        let full = ladder_zooms(floor, 20_000, false);
+        let quick = ladder_zooms(floor, 20_000, true);
+        assert_eq!(quick.first(), Some(&floor));
+        assert!(quick.iter().all(|z| full.contains(z)), "{}", size.name);
+        assert!(quick.contains(&10_000) && !quick.contains(&11_000));
     }
 }

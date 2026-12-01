@@ -54,7 +54,8 @@ use loquax_android::render_walk::{
 };
 use loquax_android::schema::{MapRequest, MapShown};
 use loquax_android::walk_scenes::{
-    Centre, Motion, Scene, Size, DESERT, GROUND, OVER_DATA, REGIONS, SIZES,
+    ladder_zooms, region_boxes, rung_left_out, Centre, Motion, Scene, Size, CENTRES, DESERT,
+    GROUND, OVER_DATA, REGIONS, SIZES,
 };
 
 /// The blend the facade drew the view through: what the walk's gesture
@@ -122,65 +123,6 @@ fn live() -> usize {
 fn reset_peak() {
     PEAK.store(live(), Ordering::Relaxed);
 }
-
-const CENTRES: [Centre; 10] = [
-    Centre {
-        name: "germany",
-        lat: 51.0,
-        lon: 10.0,
-    },
-    Centre {
-        name: "morocco",
-        lat: 31.0,
-        lon: -5.0,
-    },
-    Centre {
-        name: "north-pole",
-        lat: 85.0,
-        lon: 0.0,
-    },
-    Centre {
-        name: "south-pole",
-        lat: -85.0,
-        lon: 0.0,
-    },
-    Centre {
-        name: "antimeridian",
-        lat: -17.0,
-        lon: 179.99,
-    },
-    // Where the walk's maps directory holds regions: street level drawn
-    // from data, not the radar.
-    Centre {
-        name: "berlin",
-        lat: 52.52,
-        lon: 13.405,
-    },
-    Centre {
-        name: "florence",
-        lat: 43.7752,
-        lon: 11.266,
-    },
-    // The desert relief (1741, its audit 1851): regions and height packs
-    // over Erg Chebbi and Erg Chegaga, each centre the packs' z10 tile.
-    Centre {
-        name: "erg-chebbi",
-        lat: 31.2034,
-        lon: -4.0430,
-    },
-    Centre {
-        name: "erg-chegaga",
-        lat: 29.9930,
-        lon: -6.1523,
-    },
-    // The Bani escarpment (1868, the audit of 1863): the middle of the
-    // `bani-z11.lmh` block, its region `morocco/bani.lmr` over it.
-    Centre {
-        name: "bani",
-        lat: 29.7643,
-        lon: -6.7676,
-    },
-];
 
 /// The height packs a local range server holds beside its catalogue, one
 /// block each under the desert regions: what the loader fetches into every
@@ -755,19 +697,20 @@ impl Walk {
             ),
             false => (2 * MILLI, 16 * MILLI),
         };
-        let mut zooms = vec![floor];
-        let mut z = floor.div_ceil(MILLI) * MILLI;
-        if z == floor {
-            z += MILLI;
-        }
-        while z <= top {
-            zooms.push(z);
-            z += MILLI;
-        }
-        if quick {
-            zooms.retain(|&z| z == floor || [4, 6, 8, 10, 12, 14, 16].contains(&(z / MILLI)));
-        }
-        for zoom in zooms {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../leviculum-map/fixtures");
+        let boxes = region_boxes(&fixtures).unwrap_or_else(|e| die(&e));
+        for zoom in ladder_zooms(floor, top, quick) {
+            // A rung whose region is a speck on the screen tests nothing
+            // (order 2241); the test pins the list this prints.
+            if let Some(pct) = rung_left_out(size, centre, zoom, &boxes) {
+                println!(
+                    "RUNG_LEFT_OUT place={} size={} zoom={:.3} share={pct:.3}%",
+                    centre.name,
+                    size.name,
+                    f64::from(zoom) / f64::from(MILLI)
+                );
+                continue;
+            }
             let ask = MapRequest {
                 x: Some(at.x),
                 y: Some(at.y),

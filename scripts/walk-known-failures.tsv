@@ -1066,17 +1066,9 @@ render-walk-quick	label_overlap	globe-drag-pole-around-1224x2197-f003	e28415b89	
 render-walk-quick	label_overlap	globe-drag-pole-around-1224x2197-f004	e28415b89	order 2064
 render-walk-quick	label_overlap	globe-drag-pole-around-1224x2197-f005	e28415b89	order 2064
 render-walk-quick	label_overlap	globe-drag-pole-around-1224x2197-f047	e28415b89	order 2064
-render-walk-quick	map_content	globe-ladder-1224x2197-berlin-z10000	4c4004785	#1009
-render-walk-quick	map_content	globe-ladder-900x560-berlin-z10000	4c4004785	#1009
 render-walk-quick	map_content	globe-rotate-1224x2197-1	4c4004785	#1009
 render-walk-quick	map_content	globe-rotate-1224x2197-anew	4c4004785	#1009
 render-walk	map_content	globe-ladder-1080x2400-antimeridian-z16000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1080x2400-berlin-z10000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1080x2400-berlin-z11000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1080x2400-florence-z11000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1080x2400-florence-z12000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1080x2400-florence-z13000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1080x2400-florence-z14000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1080x2400-germany-z09000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1080x2400-morocco-z11000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1080x2400-south-pole-z08000	3a84bd2c7	#1009
@@ -1086,12 +1078,6 @@ render-walk	map_content	globe-ladder-1080x2400-south-pole-z11000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1080x2400-south-pole-z12000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1224x2197-antimeridian-z07000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1224x2197-antimeridian-z16000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1224x2197-berlin-z10000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1224x2197-berlin-z11000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1224x2197-florence-z11000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1224x2197-florence-z12000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1224x2197-florence-z13000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1224x2197-florence-z14000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1224x2197-germany-z09000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1224x2197-morocco-z11000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1224x2197-south-pole-z08000	3a84bd2c7	#1009
@@ -1100,12 +1086,6 @@ render-walk	map_content	globe-ladder-1224x2197-south-pole-z10000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1224x2197-south-pole-z11000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1600x2560-antimeridian-z07000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1600x2560-antimeridian-z16000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1600x2560-berlin-z10000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1600x2560-berlin-z11000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1600x2560-florence-z11000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1600x2560-florence-z12000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1600x2560-florence-z13000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-1600x2560-florence-z14000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1600x2560-germany-z10000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1600x2560-morocco-z11000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1600x2560-south-pole-z08000	3a84bd2c7	#1009
@@ -1114,21 +1094,12 @@ render-walk	map_content	globe-ladder-1600x2560-south-pole-z10000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1600x2560-south-pole-z11000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-1600x2560-south-pole-z12000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-2197x1224-antimeridian-z16000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-2197x1224-berlin-z11000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-2197x1224-berlin-z20000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-2197x1224-florence-z11000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-2197x1224-florence-z12000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-2197x1224-florence-z13000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-2197x1224-florence-z14000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-2197x1224-germany-z10000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-2197x1224-morocco-z11000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-2197x1224-south-pole-z08000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-2197x1224-south-pole-z09000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-2197x1224-south-pole-z11000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-900x560-berlin-z10000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-900x560-florence-z10000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-900x560-florence-z11000	3a84bd2c7	#1009
-render-walk	map_content	globe-ladder-900x560-florence-z12000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-900x560-florence-z20000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-900x560-morocco-z10000	3a84bd2c7	#1009
 render-walk	map_content	globe-ladder-900x560-morocco-z11000	3a84bd2c7	#1009

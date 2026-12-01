@@ -325,7 +325,7 @@ skip  loquax-android   render_walk                # the render walk's rules on a
 skip  loquax-android   render_walk_blank          # the map_content rule on four full-size walk frames kept as PNG fixtures (LV-1009); subject is the code
 skip  loquax-android   render_walk_map_area       # the map_content rule on synthetic globe-disk, name-box and one-colour frames and the walk's empty scenes (audit of 2207); subject is the code
 skip  loquax-android   render_walk_no_region_data # the map_content rule over a temporary store of fixture regions and the world outline (LV-1009); subject is the code
-skip  loquax-android   render_walk_over_data      # the walk's moving scenes stay over the fixture regions' boxes at each step's drawn zoom, judged from the scene table without drawing (LV-1009); subject is the code
+skip  loquax-android   render_walk_over_data      # the walk's moving scenes stay over the fixture regions' boxes at each step's drawn zoom, and the ladders leave out exactly the pinned rungs whose region is a speck, judged from the scene table without drawing (LV-1009); subject is the code
 skip  loquax-android   rooms                      # the Rooms tab's verbs and answer through the facade in Java's bytes, and its golden (1384); subject is the code
 skip  loquax-android   profile                    # the profile's words through the facade in Java's bytes, and its golden (1443); subject is the code
 skip  loquax-android   rooms_hub                  # the phone's session, its mailbox, a transport and a fake hub over loopback TCP (1384); subject is the hub link

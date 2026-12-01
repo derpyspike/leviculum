@@ -2,6 +2,11 @@
 //! `examples/render_walk.rs` draws through, held here so a test can judge
 //! the table without drawing it (`tests/render_walk_over_data.rs`).
 
+use std::path::Path;
+
+use leviculum_map::mercator::{project, LatLon};
+use leviculum_map::region::Region;
+
 /// A screen the walk draws for: Lew's phone, a tall phone, a tablet, the
 /// window, and Lew's phone turned.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +58,66 @@ pub struct Centre {
     pub lat: f64,
     pub lon: f64,
 }
+
+/// The places the walk's ladders look at, the full walk all of them.
+pub const CENTRES: [Centre; 10] = [
+    Centre {
+        name: "germany",
+        lat: 51.0,
+        lon: 10.0,
+    },
+    Centre {
+        name: "morocco",
+        lat: 31.0,
+        lon: -5.0,
+    },
+    Centre {
+        name: "north-pole",
+        lat: 85.0,
+        lon: 0.0,
+    },
+    Centre {
+        name: "south-pole",
+        lat: -85.0,
+        lon: 0.0,
+    },
+    Centre {
+        name: "antimeridian",
+        lat: -17.0,
+        lon: 179.99,
+    },
+    // Where the walk's maps directory holds regions: street level drawn
+    // from data, not the radar.
+    Centre {
+        name: "berlin",
+        lat: 52.52,
+        lon: 13.405,
+    },
+    Centre {
+        name: "florence",
+        lat: 43.7752,
+        lon: 11.266,
+    },
+    // The desert relief (1741, its audit 1851): regions and height packs
+    // over Erg Chebbi and Erg Chegaga, each centre the packs' z10 tile.
+    Centre {
+        name: "erg-chebbi",
+        lat: 31.2034,
+        lon: -4.0430,
+    },
+    Centre {
+        name: "erg-chegaga",
+        lat: 29.9930,
+        lon: -6.1523,
+    },
+    // The Bani escarpment (1868, the audit of 1863): the middle of the
+    // `bani-z11.lmh` block, its region `morocco/bani.lmr` over it.
+    Centre {
+        name: "bani",
+        lat: 29.7643,
+        lon: -6.7676,
+    },
+];
 
 /// The regions every walk home holds (`leviculum-map/fixtures`).
 pub const REGIONS: [&str; 4] = [
@@ -187,3 +252,147 @@ pub const OVER_DATA: [Scene; 4] = [
         motion: Motion::PinchOutIn { thumb: true },
     },
 ];
+
+/// A fixture region's box in world units and the shallowest zoom it is
+/// drawn at.
+#[derive(Clone, Debug)]
+pub struct RegionBox {
+    pub name: String,
+    pub west: f64,
+    pub north: f64,
+    pub east: f64,
+    pub south: f64,
+    pub from_zoom: u8,
+}
+
+impl RegionBox {
+    /// Whether the box overlaps the rectangle `west`..`east`, `north`..`south`.
+    pub fn meets(&self, west: f64, north: f64, east: f64, south: f64) -> bool {
+        self.west < east && self.east > west && self.north < south && self.south > north
+    }
+
+    /// Whether the box holds the world point (`x`, `y`) inside its edges.
+    pub fn holds(&self, x: f64, y: f64) -> bool {
+        self.west < x && x < self.east && self.north < y && y < self.south
+    }
+}
+
+/// The boxes of every region a walk home holds ([`REGIONS`], [`DESERT`]),
+/// read from the fixtures directory `fixtures`.
+pub fn region_boxes(fixtures: &Path) -> Result<Vec<RegionBox>, String> {
+    let mut out = Vec::new();
+    for name in REGIONS.iter().chain(DESERT.iter()) {
+        let path = fixtures.join(name);
+        let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let region = Region::open(file).map_err(|e| format!("{}: {e:?}", path.display()))?;
+        let h = *region.header();
+        let nw = project(LatLon {
+            lat_e7: h.bounds.north,
+            lon_e7: h.bounds.west,
+        });
+        let se = project(LatLon {
+            lat_e7: h.bounds.south,
+            lon_e7: h.bounds.east,
+        });
+        out.push(RegionBox {
+            name: (*name).to_string(),
+            west: f64::from(nw.x),
+            north: f64::from(nw.y),
+            east: f64::from(se.x),
+            south: f64::from(se.y),
+            from_zoom: h.min_zoom,
+        });
+    }
+    Ok(out)
+}
+
+/// The share of the box `west`..`east`, `north`..`south` that the union
+/// of `boxes` covers, exact: the boxes' edges cut the screen into cells,
+/// each wholly in a box or out of all.
+pub fn union_share(boxes: &[&RegionBox], west: f64, north: f64, east: f64, south: f64) -> f64 {
+    let mut xs = vec![west, east];
+    let mut ys = vec![north, south];
+    for d in boxes {
+        xs.extend([d.west.clamp(west, east), d.east.clamp(west, east)]);
+        ys.extend([d.north.clamp(north, south), d.south.clamp(north, south)]);
+    }
+    xs.sort_by(f64::total_cmp);
+    ys.sort_by(f64::total_cmp);
+    let mut area = 0.0;
+    for x in xs.windows(2) {
+        for y in ys.windows(2) {
+            let (mx, my) = ((x[0] + x[1]) / 2.0, (y[0] + y[1]) / 2.0);
+            if boxes.iter().any(|d| d.holds(mx, my)) {
+                area += (x[1] - x[0]) * (y[1] - y[0]);
+            }
+        }
+    }
+    area / ((east - west) * (south - north))
+}
+
+/// Per cent of the screen the region boxes in view must cover for a
+/// ladder rung to be walked (order 2241): twice `map_content`'s share, so
+/// a region that holds tiles in view can draw enough to be judged.
+pub const RUNG_MIN_PCT: f64 = 2.0;
+
+/// The zooms of a ladder from the world at its smallest, `floor`, to
+/// `top`: the floor and every whole zoom above it; the quick walk keeps
+/// the floor and z4, z6 and so on to z16.
+pub fn ladder_zooms(floor: u32, top: u32, quick: bool) -> Vec<u32> {
+    let mut zooms = vec![floor];
+    let mut z = floor.div_ceil(1000) * 1000;
+    if z == floor {
+        z += 1000;
+    }
+    while z <= top {
+        zooms.push(z);
+        z += 1000;
+    }
+    if quick {
+        zooms.retain(|&z| z == floor || [4, 6, 8, 10, 12, 14, 16].contains(&(z / 1000)));
+    }
+    zooms
+}
+
+/// The per cent of `size`'s screen (the view, not the frame's margins)
+/// at `centre` and `zoom_milli` that the boxes meeting it cover, or `None`
+/// when none meets it. A region whose box meets the screen holds tiles in
+/// view at its own zooms, as `render_walk::Ground` counts them, drawn at
+/// the rung's zoom or not.
+pub fn rung_share(size: Size, centre: Centre, zoom_milli: u32, boxes: &[RegionBox]) -> Option<f64> {
+    let at = project(LatLon::from_degrees(centre.lat, centre.lon));
+    let unit = (24.0 - f64::from(zoom_milli) / 1000.0).exp2();
+    let (hw, hh) = (
+        f64::from(size.w) / 2.0 * unit,
+        f64::from(size.h) / 2.0 * unit,
+    );
+    let (west, east) = (f64::from(at.x) - hw, f64::from(at.x) + hw);
+    let (north, south) = (f64::from(at.y) - hh, f64::from(at.y) + hh);
+    let seen: Vec<&RegionBox> = boxes
+        .iter()
+        .filter(|d| d.meets(west, north, east, south))
+        .collect();
+    match seen.is_empty() {
+        true => None,
+        false => Some(union_share(&seen, west, north, east, south) * 100.0),
+    }
+}
+
+/// The share by which the walk leaves the ladder rung at `zoom_milli` out
+/// (LV-1009, order 2241), or `None` when it walks it: a rung from the
+/// shallowest zoom any of `boxes` is drawn at whose boxes in view
+/// ([`rung_share`]) cover under [`RUNG_MIN_PCT`] of the screen tests
+/// nothing, its region a speck `map_content` cannot see. A rung with no
+/// box in view is the no-region-data case and is walked.
+pub fn rung_left_out(
+    size: Size,
+    centre: Centre,
+    zoom_milli: u32,
+    boxes: &[RegionBox],
+) -> Option<f64> {
+    let floor = boxes.iter().map(|d| u32::from(d.from_zoom)).min()?;
+    if zoom_milli < floor * 1000 {
+        return None;
+    }
+    rung_share(size, centre, zoom_milli, boxes).filter(|&pct| pct < RUNG_MIN_PCT)
+}
