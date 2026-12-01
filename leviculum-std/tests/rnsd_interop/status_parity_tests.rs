@@ -490,24 +490,109 @@ async fn run_status(client: StatusClient, daemon: &ParityDaemon, args: &[&str]) 
 /// exactly as it is of `rnsd` (it fails to bind the instance socket and falls
 /// back to LocalClientInterface, Reticulum.py:418-425), so once lnsd reports
 /// its accepted IPC clients (Codeberg #177) the footprint is symmetric.
+///
+/// The footprint has TWO parts, and the wait reads both (LV-1166): the
+/// LocalClientInterface row and the Shared Instance's `clients` count, which
+/// is what both clients render as "Serving : N programs". The reference's
+/// teardown takes the row out first and decrements the count after it
+/// (`RNS/Interfaces/LocalInterface.py:350-355` in RNS 1.3.5, the version the
+/// suite runs), so between the two the list is already empty and the count
+/// still 1; a wait on the row alone let lnstatus render "1 program" there.
+/// lnsd derives the count from the children in the same snapshot
+/// (`rpc/handlers.rs`, `agg.clients`), so on lnsd both parts clear at once.
 async fn wait_observer_gone(daemon: &ParityDaemon) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let stats = daemon.stats().await;
-        let leftovers = ifaces(&stats)
-            .iter()
-            .filter(|i| i["type"] == "LocalClientInterface")
-            .count();
-        if leftovers == 0 {
+        let footprint = observer_footprint(&stats);
+        if footprint.is_gone() {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "{} still lists {leftovers} LocalClientInterface entries 15 s after the client exited",
-            daemon.stack.label()
+            "{} still shows an observer footprint 15 s after the client exited: \
+             {} LocalClientInterface entries, Shared Instance clients={:?}",
+            daemon.stack.label(),
+            footprint.local_clients,
+            footprint.shared_instance_clients,
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// What a shared-instance observer leaves in one `interface_stats` snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObserverFootprint {
+    /// LocalClientInterface rows in the interface list.
+    local_clients: usize,
+    /// `clients` on the Shared Instance row (LocalServerInterface); None when
+    /// the snapshot has no such row or the field is not a number.
+    shared_instance_clients: Option<i64>,
+}
+
+impl ObserverFootprint {
+    /// Gone means no LocalClientInterface row AND the Shared Instance back at
+    /// zero clients, its value without observers: no other local client ever
+    /// attaches to a parity daemon (lnstatus talks RPC only, the injectors
+    /// use the TCP server). A snapshot without a Shared Instance row is not
+    /// gone, every parity daemon runs with `share_instance = yes`.
+    fn is_gone(self) -> bool {
+        self.local_clients == 0 && self.shared_instance_clients == Some(0)
+    }
+}
+
+fn observer_footprint(stats: &Value) -> ObserverFootprint {
+    let list = ifaces(stats);
+    ObserverFootprint {
+        local_clients: list
+            .iter()
+            .filter(|i| i["type"] == "LocalClientInterface")
+            .count(),
+        shared_instance_clients: list
+            .iter()
+            .find(|i| i["type"] == "LocalServerInterface")
+            .and_then(|i| i.get("clients"))
+            .and_then(Value::as_i64),
+    }
+}
+
+/// The reference's teardown window, recorded (LV-1166): the observer's row is
+/// already out of the list, the Shared Instance still counts it. Not gone;
+/// once the count falls to 0 it is.
+#[test]
+fn observer_footprint_waits_for_the_shared_instance_count() {
+    let snapshot = |clients: i64| {
+        serde_json::json!({
+            "interfaces": [
+                {"type": "LocalServerInterface",
+                 "name": "Shared Instance[rns/parity_rnsd_1_0]",
+                 "clients": clients},
+                {"type": "TCPServerInterface",
+                 "name": "TCPServerInterface[Parity TCP Server 0/127.0.0.1:1]",
+                 "clients": 1},
+                {"type": "TCPClientInterface",
+                 "name": "TCPInterface[Client on Parity TCP Server 0/127.0.0.1:2]",
+                 "clients": null},
+            ]
+        })
+    };
+    let window = snapshot(1);
+    assert!(
+        !observer_footprint(&window).is_gone(),
+        "empty list with clients=1 is the teardown window, not gone: {:?}",
+        observer_footprint(&window)
+    );
+    assert!(observer_footprint(&snapshot(0)).is_gone());
+
+    let mut with_row = snapshot(1);
+    with_row["interfaces"]
+        .as_array_mut()
+        .expect("interfaces list")
+        .push(serde_json::json!({"type": "LocalClientInterface", "clients": null}));
+    assert!(!observer_footprint(&with_row).is_gone());
+
+    let no_shared = serde_json::json!({"interfaces": []});
+    assert!(!observer_footprint(&no_shared).is_gone());
 }
 
 // =========================================================================
