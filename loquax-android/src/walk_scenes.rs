@@ -123,21 +123,30 @@ const BANI_WEST: Centre = Centre {
     lon: -6.9393,
 };
 
-/// Erg Chebbi, the middle of `morocco/merzouga.lmr` (zooms 10 to 14) and
-/// inside the `ground-chebbi-z9.lmg` block: data from z9 to z14 under
-/// the middle, and under the thumb's focus a third in from the top left
-/// on every screen, so a pinch has data under it wherever a fixture can
-/// hold any (order 2238: over Germany none did).
+/// Erg Chebbi, the middle of `morocco/merzouga.lmr` (zooms 10 to 14):
+/// at z12 the ground under the middle and under the thumb's focus, a
+/// third in from the top left, lies in that region's box on every
+/// screen, and a pinch keeps it under its focus (order 2238: over
+/// Germany no region was under the pinch).
 const ERG_CHEBBI: Centre = Centre {
     name: "erg-chebbi",
     lat: 31.2034,
     lon: -4.0430,
 };
 
-/// The gestures whose frames must stay over the homes' data while they
-/// move (LV-1009, order 2238): every step has a region or ground pack
-/// under part of the screen, so a blank moving frame is the renderer's
-/// fault and never the scene's.
+/// The gestures whose frames must stay over the homes' regions while
+/// they move (LV-1009, orders 2238 and 2240). What
+/// `tests/render_walk_over_data.rs` checks, from this table and the
+/// fixtures' boxes without drawing: at every frame whose data zoom
+/// reaches z10, the shallowest any fixture region is drawn at, the
+/// boxes of the regions drawn there cover at least `map_content`'s share
+/// of the screen. A ground pack counts for nothing on its own, as the
+/// renderer lays ground only inside a region's pass. Not checked: the
+/// pinches' frames below z10, where no region is drawn anywhere and the
+/// world's outline is the frame, and on the tablet the two at about
+/// z9.5 where Merzouga's box covers less than that share. A blank
+/// moving frame among the checked ones is the renderer's fault, not the
+/// scene's; among the others the scene does not decide it.
 pub const OVER_DATA: [Scene; 4] = [
     // Over the Bani escarpment's relief (1868): its region on disk, its
     // pack brought by the loader; across the seams at z12, 40 px a
