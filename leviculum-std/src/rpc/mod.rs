@@ -438,8 +438,62 @@ pub(crate) async fn rpc_client_call_at(
     // The connect either succeeds quickly or fails fast (ECONNREFUSED /
     // connection refused if nothing is listening) on the loopback transports we
     // use, so it stays outside the request/response timeout below.
-    let mut stream = endpoint.connect()?;
+    rpc_exchange(endpoint.connect()?, authkey, request).await
+}
 
+/// Whether a shared instance serves the RPC channel at `endpoint`, asked by
+/// the query a client tool would make anyway: a `link_count` under `authkey`,
+/// read-only on both stacks. No connect means no instance; a connect followed
+/// by an answer, by an authentication refusal (a key this caller could not
+/// know, say before a first start wrote the identity), or by any other end of
+/// the exchange means one is there. Not a bare connect-and-hang-up: Python's
+/// `rpc_loop` logs that as an error. And not the data channel, where a
+/// connect is a program attaching that the daemon counts (LV-1166).
+///
+/// Blocking. The exchange runs on a runtime of its own in a thread of its
+/// own, so a caller inside a tokio runtime (a tool's async `main`) can call
+/// it as well as a plain one.
+pub(crate) fn instance_answers_rpc(endpoint: &IpcEndpoint, authkey: &[u8]) -> bool {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return false;
+                };
+                runtime.block_on(async {
+                    let Ok(stream) = endpoint.connect() else {
+                        return false;
+                    };
+                    let request = pickle::pickle_dict(vec![(
+                        pickle::pickle_str_key("get"),
+                        pickle::pickle_str("link_count"),
+                    )]);
+                    let outcome = rpc_exchange(stream, authkey, &request).await;
+                    tracing::debug!(
+                        "instance probe on {endpoint}: {}",
+                        match &outcome {
+                            Ok(_) => "answered".to_string(),
+                            Err(e) => e.to_string(),
+                        }
+                    );
+                    true
+                })
+            })
+            .join()
+            .unwrap_or(false)
+    })
+}
+
+/// The handshake, request and response of one RPC call on a connected
+/// stream, bounded by [`RPC_CLIENT_TIMEOUT`].
+async fn rpc_exchange(
+    mut stream: IpcStream,
+    authkey: &[u8],
+    request: &serde_pickle::value::Value,
+) -> Result<serde_pickle::value::Value, RpcError> {
     // Upstream Python-RNS migrated the shared-instance RPC payload from pickle to
     // msgpack (reference/Reticulum a2ef9782): the client now sends `mp.packb(req)`
     // and reads `mp.unpackb(resp)`. We match that on the wire. The framing

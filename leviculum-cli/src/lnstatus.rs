@@ -333,13 +333,16 @@ async fn tokio_main() {
     // 4). Held to the end of `main`: a daemon it started goes with us, so a
     // one-shot status shows a fresh daemon and `-m` keeps it while it
     // watches. A started lnsd wrote its first-start file and its identity,
-    // so the config is read again before the authkey is derived. ---
-    let _instance = match leviculum_std::instance::for_tool(
-        &config_dir,
-        &instance_name,
-        args.no_start,
-        leviculum_std::instance::Report::from_verbose(args.verbose > 0),
-    ) {
+    // so the config is read again before the authkey is derived. The find
+    // asks the RPC channel, not the data channel: a connect there is a
+    // program the daemon counts, and rnsd lowers that count only after the
+    // status was read, so lnstatus showed itself as a served program
+    // (LV-1166). ---
+    let mut find = leviculum_std::instance::Request::new(&config_dir, &instance_name);
+    find.no_start = args.no_start;
+    find.report = leviculum_std::instance::Report::from_verbose(args.verbose > 0);
+    find.probe = leviculum_std::instance::Probe::Rpc;
+    let _instance = match leviculum_std::instance::for_request(&find) {
         Ok(instance) => instance,
         Err(e) => {
             eprintln!("No shared RNS instance available to get status from");

@@ -73,7 +73,13 @@ pub struct StatusOptions {
     ///
     /// `lnstatus` reaches the daemon over the RPC socket alone
     /// (`lnstatus.rs`, `rpc_query`) and never attaches, so it has no footprint
-    /// and the discount is 0. Measured 2026-09-18 against one daemon with one
+    /// and the discount is 0. That holds for the instance search before the
+    /// query too: it asks the RPC channel
+    /// ([`Probe::Rpc`](leviculum_std::instance::Probe::Rpc)), never the data
+    /// channel, whose bare connect rnsd counts as a program and still counted
+    /// when the stats were read 6 ms later (LV-1166;
+    /// `tests/lnstatus_data_channel.rs` holds that no connect reaches it).
+    /// Measured 2026-09-18 against one daemon with one
     /// attached program: rnstatus printed `Serving   : 1 program`, lnstatus
     /// `Serving   : 0 programs` — the same daemon state, one program short.
     ///

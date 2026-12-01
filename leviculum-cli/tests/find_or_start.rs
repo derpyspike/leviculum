@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use leviculum_std::instance::{find_or_start, Instance, Report, Request, DAEMON_LOG};
+use leviculum_std::instance::{find_or_start, Instance, Probe, Report, Request, DAEMON_LOG};
 use leviculum_std::interfaces::SharedInstanceTransport;
 
 fn lnsd() -> PathBuf {
@@ -128,3 +128,80 @@ fn two_callers_at_once_start_one_daemon() {
 // A fresh directory (no file, instance `default`) is the cells' case,
 // `zero_config_tool_starts_the_daemon` in periculum: binding `rns/default`
 // here would collide with the host's own daemon and with other lanes.
+
+/// The RPC probe (LV-1166), as lnstatus asks: a request keyed for it.
+fn rpc_request(dir: &Path, name: &str) -> Request {
+    let mut r = request(dir, name);
+    r.probe = Probe::Rpc;
+    r
+}
+
+#[test]
+fn the_rpc_probe_finds_a_running_daemon_with_its_key() {
+    let name = format!("fosrpc{}", std::process::id());
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_config(dir.path(), &name);
+    let first = find_or_start(&request(dir.path(), &name)).expect("first");
+    assert!(first.started());
+
+    let mut ask = rpc_request(dir.path(), &name);
+    ask.no_start = true;
+    let second = find_or_start(&ask).expect("the RPC probe must find the daemon");
+    assert_eq!(second.line(), "INSTANCE found=yes via=unix pid=none");
+}
+
+/// A directory without the daemon's identity asks with a key the daemon
+/// refuses; the refusal is the daemon answering, so it is found, not started.
+#[test]
+fn the_rpc_probe_takes_an_authentication_refusal_as_an_instance() {
+    let name = format!("fosrpckey{}", std::process::id());
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_config(dir.path(), &name);
+    let first = find_or_start(&request(dir.path(), &name)).expect("first");
+    assert!(first.started());
+
+    let stranger = tempfile::tempdir().expect("temp dir");
+    write_config(stranger.path(), &name);
+    let mut ask = rpc_request(stranger.path(), &name);
+    ask.no_start = true;
+    let second = find_or_start(&ask).expect("a refused key still finds the daemon");
+    assert_eq!(second.line(), "INSTANCE found=yes via=unix pid=none");
+}
+
+/// A first start: no identity before the daemon writes one, so the probe
+/// asks with no key until it can read one, and the start is seen.
+#[test]
+fn the_rpc_probe_sees_a_first_start() {
+    let name = format!("fosrpcstart{}", std::process::id());
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_config(dir.path(), &name);
+    let instance = find_or_start(&rpc_request(dir.path(), &name)).expect("find_or_start");
+    assert!(
+        instance.started(),
+        "expected a start, got {}",
+        instance.line()
+    );
+    assert!(answers(&name), "the started lnsd answers");
+}
+
+/// Nothing on the RPC channel is no instance, whatever the data channel says:
+/// the probe never dials it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_rpc_probe_ignores_a_data_channel_alone() {
+    use std::os::linux::net::SocketAddrExt;
+    let name = format!("fosrpcdata{}", std::process::id());
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_config(dir.path(), &name);
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(format!("rns/{name}"))
+        .expect("abstract name");
+    let _data = std::os::unix::net::UnixListener::bind_addr(&addr).expect("bind data");
+    assert!(answers(&name), "control: the data probe sees the listener");
+
+    let mut ask = rpc_request(dir.path(), &name);
+    ask.no_start = true;
+    match find_or_start(&ask) {
+        Err(leviculum_std::instance::InstanceError::NotFound { .. }) => {}
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+}

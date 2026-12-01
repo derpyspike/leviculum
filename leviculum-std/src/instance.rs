@@ -22,6 +22,16 @@
 //!    tool dies. Its stdout and stderr go to [`DAEMON_LOG`] in the config
 //!    directory, never to the tool's terminal. The tool waits until the
 //!    channel accepts, at most [`START_BOUND`].
+//!
+//!    **Which channel is asked** is the caller's [`Probe`]. A tool that
+//!    attaches anyway asks the data channel. A tool that only speaks RPC
+//!    (lnstatus) asks the RPC channel `rns/<instance>/rpc` (on TCP, the
+//!    control port) by the query it would make anyway: a connect on the data
+//!    channel is a program attaching, which Python `rnsd` counts and lowers
+//!    only after its interface row is gone, so a status tool that dialled it
+//!    could render a program that was itself (LV-1166). Both daemons bind the
+//!    RPC channel after the data channel, so an answer on it also means the
+//!    data channel is up.
 //! 3. **Report.** One line, `INSTANCE found=yes via=unix|tcp pid=none` or
 //!    `INSTANCE started=yes via=unix|tcp pid=<pid>`, logged as the catalogued
 //!    `INSTANCE` event and, as the caller's [`Report`] asks, on stderr.
@@ -119,6 +129,23 @@ impl Report {
     }
 }
 
+/// How the find asks whether a shared instance is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Probe {
+    /// Connect to the data channel `rns/<instance>` and hang up: for a tool
+    /// that attaches as a program anyway.
+    #[default]
+    Data,
+    /// A read-only RPC query on `rns/<instance>/rpc`, keyed with the key the
+    /// config directory gives (its `rpc_key`, else the hash of its transport
+    /// identity), read again at every attempt: on a first start the identity
+    /// exists only once the started lnsd wrote it. Before that the query goes
+    /// with an empty key, and the daemon's authentication refusal is answer
+    /// enough that it is there. For a tool that speaks RPC only and must not
+    /// show up as a program of the daemon it reports on (LV-1166).
+    Rpc,
+}
+
 /// What a tool asks for.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -142,6 +169,9 @@ pub struct Request {
     /// word the `INSTANCE` event carries as `source=` (loquax: `flag`,
     /// `home`, `default-dir`, `none`). `None` logs no such key.
     pub source: Option<&'static str>,
+    /// Which channel the find asks: [`Probe::Data`] unless the tool speaks
+    /// RPC only.
+    pub probe: Probe,
 }
 
 impl Request {
@@ -156,6 +186,7 @@ impl Request {
             report: Report::Started,
             start_bound: START_BOUND,
             source: None,
+            probe: Probe::Data,
         }
     }
 }
@@ -421,31 +452,55 @@ fn describe(candidates: &[(Via, SharedInstanceTransport)], instance_name: &str) 
         .join(", ")
 }
 
-/// Ask each candidate once.
+/// Ask each candidate once, on the channel `how` names; `config_dir` gives
+/// the key of an RPC probe.
 fn probe(
     candidates: &[(Via, SharedInstanceTransport)],
     instance_name: &str,
+    how: Probe,
+    config_dir: Option<&Path>,
 ) -> Option<(Via, SharedInstanceTransport)> {
-    candidates
-        .iter()
-        .find(|(_, t)| t.answers(instance_name))
-        .copied()
+    match how {
+        Probe::Data => candidates
+            .iter()
+            .find(|(_, t)| t.answers(instance_name))
+            .copied(),
+        Probe::Rpc => {
+            let authkey = config_dir
+                .and_then(|dir| crate::daemon_rpc::resolve_authkey(dir, load(dir).as_ref()).ok())
+                .map(|(key, _)| key)
+                .unwrap_or_default();
+            let rpc_name = format!("rns/{instance_name}/rpc");
+            candidates
+                .iter()
+                .find(|(_, t)| crate::rpc::instance_answers_rpc(&t.endpoint(&rpc_name), &authkey))
+                .copied()
+        }
+    }
 }
 
 /// Whether a shared instance named `instance_name` answers where `config`
 /// puts it (the find of [`find_or_start`] without the start), and on which
 /// channel. Waits at most [`FIND_BOUND`].
 pub fn find(config: Option<&Config>, instance_name: &str) -> Option<Via> {
-    find_transport(&candidates(config, instance_name), instance_name).map(|(via, _)| via)
+    find_transport(
+        &candidates(config, instance_name),
+        instance_name,
+        Probe::Data,
+        None,
+    )
+    .map(|(via, _)| via)
 }
 
 fn find_transport(
     candidates: &[(Via, SharedInstanceTransport)],
     instance_name: &str,
+    how: Probe,
+    config_dir: Option<&Path>,
 ) -> Option<(Via, SharedInstanceTransport)> {
     let deadline = Instant::now() + FIND_BOUND;
     loop {
-        if let Some(hit) = probe(candidates, instance_name) {
+        if let Some(hit) = probe(candidates, instance_name, how, config_dir) {
             return Some(hit);
         }
         if Instant::now() >= deadline {
@@ -536,7 +591,12 @@ pub fn find_or_start(request: &Request) -> Result<Instance, InstanceError> {
         // What the started lnsd serves is what the config it wrote or read
         // says, so the candidates are read again.
         let now_wanted = candidates(load(&request.config_dir).as_ref(), &request.instance_name);
-        if let Some((via, transport)) = probe(&now_wanted, &request.instance_name) {
+        if let Some((via, transport)) = probe(
+            &now_wanted,
+            &request.instance_name,
+            request.probe,
+            Some(&request.config_dir),
+        ) {
             let exited = daemon
                 .child
                 .as_mut()
@@ -608,7 +668,12 @@ pub fn for_request(request: &Request) -> Result<Option<Instance>, InstanceError>
 
 /// The find step: on a hit, point the dial there and report it.
 fn found(wanted: &[(Via, SharedInstanceTransport)], request: &Request) -> Option<Instance> {
-    let (via, transport) = find_transport(wanted, &request.instance_name)?;
+    let (via, transport) = find_transport(
+        wanted,
+        &request.instance_name,
+        request.probe,
+        Some(&request.config_dir),
+    )?;
     set_shared_instance_transport(transport);
     let instance = Instance::Found { via };
     instance.log(request.report, request.source);
