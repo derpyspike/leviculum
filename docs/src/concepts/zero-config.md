@@ -596,7 +596,19 @@ The function is `find_or_start` (`leviculum-std/src/instance.rs`), and
   be the same instance; a config that says `shared_instance_type = tcp` is
   asked on TCP only. Each channel is asked until `FIND_BOUND` (150 ms) has
   passed: a loopback connect is refused at once, so the bound covers only
-  a daemon caught binding.
+  a daemon caught binding. lnstatus is the exception (LV-1166): it asks
+  the RPC channel `@rns/<instance>/rpc`, on TCP the
+  `instance_control_port` (default 37429), because a connect on the data
+  channel is a program the daemon counts and lnstatus would render itself.
+  One RPC probe is a whole exchange and may take up to `RPC_CLIENT_TIMEOUT`
+  (5 s) against a daemon that accepts and does not answer. While the data
+  channel is bound and the RPC channel is not (rnsd binds RPC only after
+  its interfaces are up, and a daemon whose RPC bind failed stays so),
+  the RPC find misses; before it would start lnsd it asks the data channel
+  once, and a holder there ends the call with an error naming both
+  channels (`InstanceError::RpcSilent`): no second lnsd beside it, and no
+  status rendered after that connect. With `--no-start` the data channel
+  is not asked.
 - **The start**, when nothing answers: `lnsd -c <config_dir>`, with
   `--instance-name <instance>` when the tool asks for a name the config
   does not give (without it the daemon would answer under the config's name

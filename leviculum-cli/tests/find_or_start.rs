@@ -205,3 +205,70 @@ fn the_rpc_probe_ignores_a_data_channel_alone() {
         other => panic!("expected NotFound, got {other:?}"),
     }
 }
+
+/// A daemon that holds the data channel but whose RPC channel does not
+/// accept yet (rnsd binds RPC only after it brought up every interface,
+/// `reference/Reticulum/RNS/Reticulum.py:696` against `:359`): the RPC probe
+/// finds nothing, and a start would put a second lnsd beside it. The data
+/// channel is asked before a start, and a holder there ends the find with
+/// an error that says so; nothing is started.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_rpc_probe_starts_nothing_while_the_data_channel_is_held() {
+    use std::os::linux::net::SocketAddrExt;
+    let name = format!("fosrpcheld{}", std::process::id());
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_config(dir.path(), &name);
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(format!("rns/{name}"))
+        .expect("abstract name");
+    let _data = std::os::unix::net::UnixListener::bind_addr(&addr).expect("bind data");
+
+    let mut ask = rpc_request(dir.path(), &name);
+    ask.start_bound = Duration::from_secs(3);
+    let result = find_or_start(&ask);
+    assert!(
+        !dir.path().join(DAEMON_LOG).exists(),
+        "a second lnsd was started beside a daemon that holds the name: {result:?}"
+    );
+    let message = match result {
+        Err(e) => e.to_string(),
+        Ok(i) => panic!("expected an error, got {}", i.line()),
+    };
+    println!("{message}");
+    assert!(
+        message.contains(&format!("@rns/{name}/rpc")) && message.contains("does not answer"),
+        "the error must say an instance holds the name but its RPC channel does not answer: \
+         {message}"
+    );
+}
+
+/// With `--no-start` nothing would be started, so the data channel is never
+/// asked: a recorder there sees no connect.
+#[cfg(target_os = "linux")]
+#[test]
+fn with_no_start_the_rpc_probe_opens_no_data_connection() {
+    use std::os::linux::net::SocketAddrExt;
+    let name = format!("fosrpcnostart{}", std::process::id());
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_config(dir.path(), &name);
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(format!("rns/{name}"))
+        .expect("abstract name");
+    let data = std::os::unix::net::UnixListener::bind_addr(&addr).expect("bind data");
+    data.set_nonblocking(true).expect("nonblocking");
+    let seen = |l: &std::os::unix::net::UnixListener| {
+        let mut n = 0;
+        while l.accept().is_ok() {
+            n += 1;
+        }
+        n
+    };
+    // Positive control: the recorder counts a connect.
+    std::os::unix::net::UnixStream::connect_addr(&addr).expect("control connect");
+    assert_eq!(seen(&data), 1, "the recorder must see a connect");
+
+    let mut ask = rpc_request(dir.path(), &name);
+    ask.no_start = true;
+    let result = find_or_start(&ask);
+    assert!(result.is_err(), "nothing answers RPC: {result:?}");
+    assert_eq!(seen(&data), 0, "--no-start dialled the data channel");
+}
