@@ -1,5 +1,6 @@
-//! `lnstatus` asks for a shared instance on the RPC channel, never on the
-//! data channel (LV-1166).
+//! `lnstatus` in its local modes asks for a shared instance on the RPC
+//! channel, never on the data channel (LV-1166); `-R`, which attaches to the
+//! data channel anyway, asks there and needs no RPC channel.
 //!
 //! A connect on the data channel `rns/<instance>` is a program attaching:
 //! Python `rnsd` counts it in the Shared Instance's `clients`, and its
@@ -76,10 +77,13 @@ fn lnstatus_opens_no_connection_on_the_data_channel() {
 
 /// The answering path: the RPC channel accepts, the directory has a
 /// transport identity to key the query with, and the data channel is held
-/// too. `lnstatus` must reach the RPC channel at least twice (the probe and
-/// the query) and the data channel never, so nothing it renders can count
-/// itself. The RPC recorder closes each connection, so the query fails; the
-/// test counts connects, not output.
+/// too. `lnstatus` must reach the RPC channel at least three times (the
+/// probe, the query, and the failure hint's key check) and the data channel
+/// never, so nothing it renders can count itself. The query and the hint
+/// alone make two, so only a third proves the find itself asked RPC. The RPC
+/// recorder closes each connection, so the query fails; each client connect
+/// waits for that close, so every connect is counted before `lnstatus`
+/// exits. The hint under the failed query names the RPC socket it dialled.
 #[test]
 fn lnstatus_with_an_answering_rpc_channel_opens_no_data_connection() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,12 +126,88 @@ fn lnstatus_with_an_answering_rpc_channel_opens_no_data_connection() {
 
     let rpc_connects = rpc_seen.load(Ordering::SeqCst);
     assert!(
-        rpc_connects >= 2,
-        "the probe and the query must both reach the RPC channel, saw {rpc_connects}"
+        rpc_connects >= 3,
+        "the probe, the query and the hint must each reach the RPC channel, \
+         saw {rpc_connects}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("socket @rns/{name}/rpc")),
+        "the hint must name the RPC socket the query dialled: {err}"
     );
     assert_eq!(
         connects_seen(&data),
         0,
         "lnstatus connected to the data channel rns/{name} on the answering path"
     );
+}
+
+/// `-R` attaches to the data channel as a program and queries a remote node
+/// over a link; it needs no RPC channel. With the data channel held and
+/// nothing on `rns/<name>/rpc` (an rnsd still bringing up its interfaces, or
+/// a daemon whose RPC bind failed), the find must take the data channel,
+/// start nothing, and reach `-R`'s own checks: here the missing management
+/// identity, exit 20. Run once with and once without `--no-start`.
+#[test]
+fn remote_mode_finds_the_instance_on_the_data_channel() {
+    let name = format!("lnstremote{}", std::process::id());
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_config(dir.path(), &name);
+    let addr = SocketAddr::from_abstract_name(format!("rns/{name}")).expect("data name");
+    let _data = UnixListener::bind_addr(&addr).expect("bind the data channel");
+
+    for no_start in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lnstatus"));
+        cmd.env("LEVICULUM_LNSD", "/nonexistent/lnsd-must-not-run")
+            .arg("--config")
+            .arg(dir.path())
+            .arg("--instance-name")
+            .arg(&name)
+            .arg("-R")
+            .arg("00112233445566778899aabbccddeeff");
+        if no_start {
+            cmd.arg("--no-start");
+        }
+        let out = cmd.output().expect("run lnstatus");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(20),
+            "-R with --no-start={no_start} must reach its identity check; stderr: {err}"
+        );
+        assert!(
+            !dir.path().join("lnsd.log").exists(),
+            "a start was tried with --no-start={no_start}"
+        );
+    }
+}
+
+/// A local status with the data channel held and the RPC channel silent:
+/// nothing is started, nothing rendered, and the hint under the error names
+/// the channel that failed, the RPC socket, not the data socket.
+#[test]
+fn a_silent_rpc_channel_is_named_in_the_hint() {
+    let name = format!("lnstsilent{}", std::process::id());
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_config(dir.path(), &name);
+    let addr = SocketAddr::from_abstract_name(format!("rns/{name}")).expect("data name");
+    let data = UnixListener::bind_addr(&addr).expect("bind the data channel");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_lnstatus"))
+        .env("LEVICULUM_LNSD", "/nonexistent/lnsd-must-not-run")
+        .arg("--config")
+        .arg(dir.path())
+        .arg("--instance-name")
+        .arg(&name)
+        .output()
+        .expect("run lnstatus");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {err}");
+    assert!(out.stdout.is_empty(), "a status was rendered");
+    assert!(
+        err.contains(&format!("socket @rns/{name}/rpc")),
+        "the hint must name the RPC socket that did not answer: {err}"
+    );
+    assert_eq!(connects_seen(&data), 1, "the data channel is asked once");
+    assert!(!dir.path().join("lnsd.log").exists(), "a start was tried");
 }

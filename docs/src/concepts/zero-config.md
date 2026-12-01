@@ -596,7 +596,8 @@ The function is `find_or_start` (`leviculum-std/src/instance.rs`), and
   be the same instance; a config that says `shared_instance_type = tcp` is
   asked on TCP only. Each channel is asked until `FIND_BOUND` (150 ms) has
   passed: a loopback connect is refused at once, so the bound covers only
-  a daemon caught binding. lnstatus is the exception (LV-1166): it asks
+  a daemon caught binding. lnstatus in its local modes is the exception (LV-1166; `lnstatus -R`
+  attaches to the data channel anyway and is asked there): it asks
   the RPC channel `@rns/<instance>/rpc`, on TCP the
   `instance_control_port` (default 37429), because a connect on the data
   channel is a program the daemon counts and lnstatus would render itself.

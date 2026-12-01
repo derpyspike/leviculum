@@ -15,7 +15,8 @@
 //!    37428 whatever the stack. Each channel is asked until [`FIND_BOUND`]
 //!    has passed; a loopback connect succeeds or is refused at once, so the
 //!    bound only covers a daemon that is binding at that moment. That holds
-//!    for the data channel. An RPC find (lnstatus, [`Probe::Rpc`]) asks
+//!    for the data channel. An RPC find (lnstatus in its local modes,
+//!    [`Probe::Rpc`]) asks
 //!    `@rns/<instance>/rpc` instead, on TCP the `instance_control_port`
 //!    (default 37429), and one such probe is a whole RPC exchange: against
 //!    a daemon that accepts and then does not answer it may take up to the
@@ -31,7 +32,8 @@
 //!
 //!    **Which channel is asked** is the caller's [`Probe`]. A tool that
 //!    attaches anyway asks the data channel. A tool that only speaks RPC
-//!    (lnstatus) asks the RPC channel `rns/<instance>/rpc` (on TCP, the
+//!    (lnstatus in its local modes; `lnstatus -R` attaches and asks the data
+//!    channel) asks the RPC channel `rns/<instance>/rpc` (on TCP, the
 //!    control port) by the query it would make anyway: a connect on the data
 //!    channel is a program attaching, which Python `rnsd` counts and lowers
 //!    only after its interface row is gone, so a status tool that dialled it

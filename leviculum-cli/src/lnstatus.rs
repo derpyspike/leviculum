@@ -337,17 +337,26 @@ async fn tokio_main() {
     // asks the RPC channel, not the data channel: a connect there is a
     // program the daemon counts, and rnsd lowers that count only after the
     // status was read, so lnstatus showed itself as a served program
-    // (LV-1166). ---
+    // (LV-1166). The remote mode is the exception: `-R` (with its `-i`,
+    // `-w`, `-m`) attaches to the data channel as a program anyway and
+    // renders another node, so it asks the data channel and needs no RPC
+    // channel. `-d`/`-D` win over `-R` below, so they keep the RPC probe. ---
+    let probe = find_probe(&args);
     let mut find = leviculum_std::instance::Request::new(&config_dir, &instance_name);
     find.no_start = args.no_start;
     find.report = leviculum_std::instance::Report::from_verbose(args.verbose > 0);
-    find.probe = leviculum_std::instance::Probe::Rpc;
+    find.probe = probe;
     let _instance = match leviculum_std::instance::for_request(&find) {
         Ok(instance) => instance,
         Err(e) => {
             eprintln!("No shared RNS instance available to get status from");
             eprintln!("({e})");
-            eprintln!("{}", choice.hint_for(&instance_name));
+            // The hint names the channel the find asked.
+            let hint = match probe {
+                leviculum_std::instance::Probe::Data => choice.hint_for(&instance_name),
+                leviculum_std::instance::Probe::Rpc => rpc_hint(&choice, &instance_name),
+            };
+            eprintln!("{hint}");
             std::process::exit(1);
         }
     };
@@ -380,7 +389,7 @@ async fn tokio_main() {
         Err(msg) => {
             eprintln!("No shared RNS instance available to get status from");
             eprintln!("(cannot derive RPC authkey: {msg})");
-            eprintln!("{}", choice.hint_for(instance_name));
+            eprintln!("{}", rpc_hint(&choice, instance_name));
             std::process::exit(1);
         }
     };
@@ -425,8 +434,30 @@ async fn tokio_main() {
 async fn failure_hint(choice: &ConfigDirChoice, instance_name: &str, authkey: &[u8]) -> String {
     match leviculum_std::rpc_authenticates(instance_name, authkey).await {
         Ok(false) => daemon_rpc::auth_failure_hint(choice, instance_name).await,
-        _ => choice.hint_for(instance_name),
+        _ => rpc_hint(choice, instance_name),
     }
+}
+
+/// The channel the shared-instance find asks: the data channel for the
+/// remote mode (`-R` without `-d`/`-D`), which attaches there anyway, the
+/// RPC channel for every local mode, whose connect on the data channel the
+/// daemon would count as a program lnstatus then renders (LV-1166).
+fn find_probe(args: &Args) -> leviculum_std::instance::Probe {
+    if args.remote.is_some() && !args.discovered && !args.discovered_details {
+        leviculum_std::instance::Probe::Data
+    } else {
+        leviculum_std::instance::Probe::Rpc
+    }
+}
+
+/// [`ConfigDirChoice::hint`] naming the RPC socket an RPC path dialled,
+/// `@rns/<instance>/rpc` (on TCP the control port), not the data socket
+/// [`ConfigDirChoice::hint_for`] names.
+fn rpc_hint(choice: &ConfigDirChoice, instance_name: &str) -> String {
+    choice.hint(
+        &leviculum_std::interfaces::shared_instance_transport()
+            .describe(&format!("rns/{instance_name}/rpc")),
+    )
 }
 
 /// `-d/--discovered` (list) and `-D` (details + config entries): read the
@@ -444,7 +475,7 @@ async fn run_discovered(
         Err(msg) => {
             eprintln!("No shared RNS instance available to get status from");
             eprintln!("(cannot derive RPC authkey: {msg})");
-            eprintln!("{}", choice.hint_for(instance_name));
+            eprintln!("{}", rpc_hint(choice, instance_name));
             std::process::exit(1);
         }
     };
@@ -494,7 +525,7 @@ async fn run_identities(
         Err(msg) => {
             eprintln!("No shared RNS instance available to get status from");
             eprintln!("(cannot derive RPC authkey: {msg})");
-            eprintln!("{}", choice.hint_for(instance_name));
+            eprintln!("{}", rpc_hint(choice, instance_name));
             std::process::exit(1);
         }
     };
