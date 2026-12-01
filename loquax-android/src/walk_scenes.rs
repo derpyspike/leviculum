@@ -330,10 +330,48 @@ pub fn union_share(boxes: &[&RegionBox], west: f64, north: f64, east: f64, south
     area / ((east - west) * (south - north))
 }
 
-/// Per cent of the screen the region boxes in view must cover for a
-/// ladder rung to be walked (order 2241): twice `map_content`'s share, so
-/// a region that holds tiles in view can draw enough to be judged.
+/// Per cent of the screen the region boxes in view cover at most on a
+/// rung in [`LEFT_OUT`] (order 2241): twice `map_content`'s share. It no
+/// longer decides which rungs are walked, the pinned list does (order
+/// 2253); it is the check on that list, and a listed rung whose boxes grow
+/// past it has fixture now and comes off the list.
 pub const RUNG_MIN_PCT: f64 = 2.0;
+
+/// The ladder rungs the walk leaves out, `size place zoom`: exactly the 27
+/// that failed `map_content` before order 2249 for want of fixture, their
+/// region a speck on the screen (LV-1009). A rung whose region boxes cover
+/// under [`RUNG_MIN_PCT`] but that drew enough content anyway (the
+/// florence z10 rungs up to 17.8 per cent, order 2253) is not listed and
+/// is walked.
+pub const LEFT_OUT: [&str; 27] = [
+    "1224x2197 berlin 10",
+    "1224x2197 berlin 11",
+    "1224x2197 florence 11",
+    "1224x2197 florence 12",
+    "1224x2197 florence 13",
+    "1224x2197 florence 14",
+    "1080x2400 berlin 10",
+    "1080x2400 berlin 11",
+    "1080x2400 florence 11",
+    "1080x2400 florence 12",
+    "1080x2400 florence 13",
+    "1080x2400 florence 14",
+    "1600x2560 berlin 10",
+    "1600x2560 berlin 11",
+    "1600x2560 florence 11",
+    "1600x2560 florence 12",
+    "1600x2560 florence 13",
+    "1600x2560 florence 14",
+    "900x560 berlin 10",
+    "900x560 florence 10",
+    "900x560 florence 11",
+    "900x560 florence 12",
+    "2197x1224 berlin 11",
+    "2197x1224 florence 11",
+    "2197x1224 florence 12",
+    "2197x1224 florence 13",
+    "2197x1224 florence 14",
+];
 
 /// The zooms of a ladder from the world at its smallest, `floor`, to
 /// `top`: the floor and every whole zoom above it; the quick walk keeps
@@ -379,20 +417,22 @@ pub fn rung_share(size: Size, centre: Centre, zoom_milli: u32, boxes: &[RegionBo
 }
 
 /// The share by which the walk leaves the ladder rung at `zoom_milli` out
-/// (LV-1009, order 2241), or `None` when it walks it: a rung from the
-/// shallowest zoom any of `boxes` is drawn at whose boxes in view
-/// ([`rung_share`]) cover under [`RUNG_MIN_PCT`] of the screen tests
-/// nothing, its region a speck `map_content` cannot see. A rung with no
-/// box in view is the no-region-data case and is walked.
+/// (LV-1009, orders 2241 and 2253), or `None` when it walks it: a whole
+/// zoom rung named in [`LEFT_OUT`] is left out, any other is walked. The
+/// share is what its boxes in view ([`rung_share`]) cover, 0 when none
+/// meets the screen.
 pub fn rung_left_out(
     size: Size,
     centre: Centre,
     zoom_milli: u32,
     boxes: &[RegionBox],
 ) -> Option<f64> {
-    let floor = boxes.iter().map(|d| u32::from(d.from_zoom)).min()?;
-    if zoom_milli < floor * 1000 {
+    if !zoom_milli.is_multiple_of(1000) {
         return None;
     }
-    rung_share(size, centre, zoom_milli, boxes).filter(|&pct| pct < RUNG_MIN_PCT)
+    let rung = format!("{} {} {}", size.name, centre.name, zoom_milli / 1000);
+    if !LEFT_OUT.contains(&rung.as_str()) {
+        return None;
+    }
+    Some(rung_share(size, centre, zoom_milli, boxes).unwrap_or(0.0))
 }

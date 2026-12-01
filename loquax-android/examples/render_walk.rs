@@ -700,8 +700,9 @@ impl Walk {
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../leviculum-map/fixtures");
         let boxes = region_boxes(&fixtures).unwrap_or_else(|e| die(&e));
         for zoom in ladder_zooms(floor, top, quick) {
-            // A rung whose region is a speck on the screen tests nothing
-            // (order 2241); the test pins the list this prints.
+            // A rung in the pinned list failed `map_content` for want of
+            // fixture, its region a speck on the screen (orders 2241 and
+            // 2253); the test checks the list this prints.
             if let Some(pct) = rung_left_out(size, centre, zoom, &boxes) {
                 println!(
                     "RUNG_LEFT_OUT place={} size={} zoom={:.3} share={pct:.3}%",

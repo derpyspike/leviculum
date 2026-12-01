@@ -54,7 +54,14 @@ renderer.
   the globe is the only world view since 1809 (until then it was built
   twice, for Equal Earth and with the `loquax/globe-world` switch).
 - **The zoom ladder** covers every integer zoom from the world at its
-  smallest to the deepest zoom the regions hold.
+  smallest to the deepest zoom the regions hold, except the 27 rungs
+  pinned in `LEFT_OUT` (`loquax-android/src/walk_scenes.rs`): the ones
+  that failed `map_content` for want of fixture, the region in view a
+  speck under two per cent of the screen. The walk prints one
+  `RUNG_LEFT_OUT` line for each. The list decides, not the share: a rung
+  whose region is as small but that draws content anyway (the Florence
+  z10 rungs) is walked, and a listed rung whose region grows past two
+  per cent fails `render_walk_over_data` and comes off the list (LV-1009).
   - Centres: Germany (51 N 10 E), Morocco (31 N 5 W), both poles (85°),
     the antimeridian (17 S 179.99 E), and Berlin and Florence, where the
     fixture regions give street level from data, and Erg Chebbi and Erg

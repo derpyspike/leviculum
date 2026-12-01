@@ -54,7 +54,7 @@ use leviculum_map::mercator::{project, LatLon, World};
 use loquax_android::render_walk::CONTENT_MIN_PCT;
 use loquax_android::walk_scenes::{
     ladder_zooms, region_boxes, rung_left_out, rung_share, union_share, Motion, RegionBox, Scene,
-    Size, CENTRES, GROUND, OVER_DATA, RUNG_MIN_PCT, SIZES,
+    Size, CENTRES, GROUND, LEFT_OUT, OVER_DATA, RUNG_MIN_PCT, SIZES,
 };
 
 fn fixtures() -> PathBuf {
@@ -456,90 +456,29 @@ fn thumb_focus_lies_in_the_merzouga_box() {
     }
 }
 
-/// The ladder rungs the walk leaves out (LV-1009, order 2241): at a whole
-/// zoom from the shallowest any fixture region is drawn at, the boxes of
-/// the regions that meet the screen cover under [`RUNG_MIN_PCT`] of it, so
-/// the region holds tiles in view while its drawing cannot reach
-/// `map_content`'s share and the rung tests nothing. `size centre zoom`.
-/// A rung leaves this list only with this list, so none vanishes unseen.
-const LEFT_OUT: &[&str] = &[
-    "1224x2197 morocco 10",
-    "1224x2197 berlin 10",
-    "1224x2197 berlin 11",
-    "1224x2197 berlin 12",
-    "1224x2197 florence 10",
-    "1224x2197 florence 11",
-    "1224x2197 florence 12",
-    "1224x2197 florence 13",
-    "1224x2197 florence 14",
-    "1080x2400 berlin 10",
-    "1080x2400 berlin 11",
-    "1080x2400 berlin 12",
-    "1080x2400 florence 10",
-    "1080x2400 florence 11",
-    "1080x2400 florence 12",
-    "1080x2400 florence 13",
-    "1080x2400 florence 14",
-    "1600x2560 berlin 10",
-    "1600x2560 berlin 11",
-    "1600x2560 berlin 12",
-    "1600x2560 florence 10",
-    "1600x2560 florence 11",
-    "1600x2560 florence 12",
-    "1600x2560 florence 13",
-    "1600x2560 florence 14",
-    "1600x2560 erg-chebbi 10",
-    "900x560 berlin 10",
-    "900x560 florence 10",
-    "900x560 florence 11",
-    "900x560 florence 12",
-    "900x560 florence 13",
-    "2197x1224 berlin 10",
-    "2197x1224 berlin 11",
-    "2197x1224 berlin 12",
-    "2197x1224 florence 10",
-    "2197x1224 florence 11",
-    "2197x1224 florence 12",
-    "2197x1224 florence 13",
-    "2197x1224 florence 14",
-];
-
 /// The walk's ladders on every screen, every rung `ladder_zooms` gives
-/// from the screen's world floor to z20, judged by `rung_left_out` from
-/// the fixtures' boxes alone: the rungs it leaves out are exactly
-/// [`LEFT_OUT`], each with a box in view under [`RUNG_MIN_PCT`]; a rung
-/// with no box in view stays, as does one whose boxes cover more.
+/// from the screen's world floor to z20: `rung_left_out` leaves out
+/// exactly the rungs of [`LEFT_OUT`] (LV-1009, order 2253), each found on
+/// a ladder once, and each with a region box in view that covers under
+/// [`RUNG_MIN_PCT`]: a listed rung whose boxes grow past it has fixture
+/// now and comes off the list.
 #[test]
 fn the_ladders_leave_out_exactly_the_pinned_rungs() {
     let boxes = regions();
     let mut left = Vec::new();
-    let mut stays_bare = 0;
     for size in SIZES {
         let zooms = ladder_zooms(world_floor_milli(size.w, size.h), 20_000, false);
         for centre in CENTRES {
             for &zoom in &zooms {
-                let share = rung_share(size, centre, zoom, &boxes);
-                match rung_left_out(size, centre, zoom, &boxes) {
-                    Some(pct) => {
-                        assert!(pct < RUNG_MIN_PCT, "{pct} over the floor");
-                        assert_eq!(share, Some(pct), "the share it leaves out by");
-                        left.push(format!("{} {} {}", size.name, centre.name, zoom / 1000));
-                    }
-                    None => {
-                        if share.is_none() {
-                            stays_bare += 1;
-                        }
-                        // The rungs below the regions' floor, and the
-                        // ones whose boxes cover enough, stay.
-                        if let Some(pct) = share {
-                            assert!(
-                                pct >= RUNG_MIN_PCT || zoom < 10_000,
-                                "{} {} {zoom}: {pct}% stays",
-                                size.name,
-                                centre.name
-                            );
-                        }
-                    }
+                if let Some(pct) = rung_left_out(size, centre, zoom, &boxes) {
+                    let rung = format!("{} {} {}", size.name, centre.name, zoom / 1000);
+                    let share = rung_share(size, centre, zoom, &boxes);
+                    assert_eq!(share, Some(pct), "{rung}: the share it leaves out by");
+                    assert!(
+                        pct < RUNG_MIN_PCT,
+                        "{rung}: {pct}% of region in view, take it off LEFT_OUT"
+                    );
+                    left.push(rung);
                 }
             }
         }
@@ -547,8 +486,7 @@ fn the_ladders_leave_out_exactly_the_pinned_rungs() {
     for line in &left {
         println!("LEFT_OUT {line}");
     }
-    assert!(stays_bare > 0, "a rung with no region in view stays");
-    assert_eq!(left, LEFT_OUT, "the left-out rungs moved: pin them anew");
+    assert_eq!(left, LEFT_OUT, "the left-out rungs are the pinned list");
 }
 
 /// The quick walk's ladders leave out only rungs the full walk leaves
@@ -562,5 +500,44 @@ fn the_quick_ladder_is_a_subset_of_the_full_one() {
         assert_eq!(quick.first(), Some(&floor));
         assert!(quick.iter().all(|z| full.contains(z)), "{}", size.name);
         assert!(quick.contains(&10_000) && !quick.contains(&11_000));
+    }
+}
+
+/// The twelve rungs order 2249 left out that passed `map_content` before
+/// it (LV-1009, order 2253): other things than the region's box give them
+/// content (the florence z10 rungs up to 17.8 per cent), so the walk
+/// walks them although their region boxes cover under [`RUNG_MIN_PCT`].
+#[test]
+fn the_twelve_rungs_that_passed_are_walked() {
+    let boxes = regions();
+    let twelve = [
+        ("1224x2197", "morocco", 10),
+        ("1224x2197", "berlin", 12),
+        ("1224x2197", "florence", 10),
+        ("1080x2400", "berlin", 12),
+        ("1080x2400", "florence", 10),
+        ("1600x2560", "berlin", 12),
+        ("1600x2560", "florence", 10),
+        ("1600x2560", "erg-chebbi", 10),
+        ("900x560", "florence", 13),
+        ("2197x1224", "berlin", 10),
+        ("2197x1224", "berlin", 12),
+        ("2197x1224", "florence", 10),
+    ];
+    for (size, place, zoom) in twelve {
+        let size = SIZES
+            .into_iter()
+            .find(|s| s.name == size)
+            .expect("a walk size");
+        let centre = CENTRES
+            .into_iter()
+            .find(|c| c.name == place)
+            .expect("a walk centre");
+        assert_eq!(
+            rung_left_out(size, centre, zoom * 1000, &boxes),
+            None,
+            "{} {place} {zoom} is walked",
+            size.name
+        );
     }
 }
