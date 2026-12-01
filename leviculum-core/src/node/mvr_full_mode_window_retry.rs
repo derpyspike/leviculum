@@ -257,11 +257,15 @@ fn a_full_mode_window_is_not_retried() {
     );
 
     // Positive control for the counter: the withheld retry ticks are
-    // counted and named, not silently skipped. Six 5-second ticks fall
-    // inside the 30-second window (t=0,5,10,15,20,25).
+    // counted and named, not silently skipped. Five retry points fall
+    // inside the 30-second window (t=5,10,15,20,25). Until #479 it was
+    // six: the window opened while no window had been pending, so the
+    // stale global retry clock let the tick at t=0, right after the
+    // open, count as a retry too; a window now retries first one
+    // cadence after its own opening.
     assert_eq!(
         board.transport().stats().path_request_retry_withholds(),
-        6,
+        5,
         "each withheld retry tick moves the counter"
     );
 }
@@ -327,10 +331,13 @@ fn a_discovering_window_keeps_its_retry_cadence() {
             .count();
     }
 
+    // Until #479 the count was 4: the tick at t=0, right after the open,
+    // re-originated the window again because the global retry clock was
+    // stale. A window now retries first one cadence after its opening.
     assert_eq!(
-        onto_lora, 4,
+        onto_lora, 3,
         "a discovering window keeps its retry cadence: the open plus the \
-         retry ticks at t=0, t=5 and t=10 inside an 11-second drive"
+         retries at t=5 and t=10 inside an 11-second drive"
     );
     assert_eq!(
         board.transport().stats().path_request_retry_withholds(),

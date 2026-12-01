@@ -3678,9 +3678,9 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Pending I/O actions for the driver (sans-I/O buffer)
     pending_actions: Vec<Action>,
 
-    /// Timestamp of the last discovery path request retry cycle.
-    /// Used to throttle retries to one cycle per DISCOVERY_RETRY_INTERVAL_MS.
-    /// Reset to 0 on construction; not a persistent field.
+    /// When `retry_pending_discoveries` last looked at the windows: each
+    /// window's retry points (one cadence after its own opening, #479)
+    /// after this instant are owed. Reset to 0; not a persistent field.
     last_discovery_retry_ms: u64,
 
     /// Interfaces for test use only (not used in production sans-I/O path)
@@ -5575,8 +5575,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
 
         // Discovery path request retry deadline
-        if !self.storage.discovery_path_request_dest_hashes().is_empty() {
-            update(self.last_discovery_retry_ms + DISCOVERY_RETRY_INTERVAL_MS);
+        if let Some(deadline) = self.next_discovery_retry_deadline(now) {
+            update(deadline);
         }
 
         // Packet cache rotation and reverse table cleanup are background.        // use a fixed interval rather than scanning every entry
@@ -14512,19 +14512,23 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
     /// Re-send path requests for pending discovery entries.
     ///
-    /// Called from `NodeCore::handle_timeout()` on every tick. Throttled to
-    /// one cycle per `DISCOVERY_RETRY_INTERVAL_MS`. Each retry uses a fresh
-    /// random tag so receivers don't dedup it as a duplicate path request.
+    /// Called from `NodeCore::handle_timeout()` on every tick. Each window
+    /// is retried on its own grid: one `DISCOVERY_RETRY_INTERVAL_MS` after
+    /// it opened, then every interval (#479). The opening is read back from
+    /// the window's expiry, so the entry needs no field of its own. Until
+    /// #479 one global clock throttled all windows, and it went stale
+    /// whenever nothing had been pending for an interval: a new window was
+    /// then re-originated a millisecond after it opened, when no loss can
+    /// have happened, and every such copy drew an answer on the air. Each
+    /// retry uses a fresh random tag so receivers don't dedup it as a
+    /// duplicate path request.
     ///
     /// With a 30s discovery timeout and 5s retry interval, each destination
-    /// gets up to 6 attempts (original + 5 retries). At 40% per-packet LoRa
-    /// loss, P(all 6 fail) = 0.4^6 = 0.4%.
+    /// gets up to 6 attempts (original + 5 retries, at 5, 10, 15, 20 and
+    /// 25 s; the 30 s point is the expiry). At 40% per-packet LoRa loss,
+    /// P(all 6 fail) = 0.4^6 = 0.4%.
     pub fn retry_pending_discoveries<R: rand_core::CryptoRngCore>(&mut self, rng: &mut R) {
         let now = self.clock.now_ms();
-        if now < self.last_discovery_retry_ms + DISCOVERY_RETRY_INTERVAL_MS {
-            return;
-        }
-
         // Prune re-origination markers whose discovery entry is gone
         // (answered or expired), so the set stays bounded by the live
         // discovery table.
@@ -14539,12 +14543,27 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         discovery_request_peers.retain(|d, _| storage.get_discovery_path_request(d).is_some());
         discovery_extra_requesters.retain(|(d, _)| storage.get_discovery_path_request(d).is_some());
 
-        let dest_hashes = self.storage.discovery_path_request_dest_hashes();
-        if dest_hashes.is_empty() {
-            return;
-        }
+        let since = core::mem::replace(&mut self.last_discovery_retry_ms, now);
+        // The windows with a retry point in (since, now]. A tick that came
+        // late still retries a window once, not once per missed point.
+        let due: Vec<[u8; TRUNCATED_HASHBYTES]> = self
+            .storage
+            .discovery_path_request_dest_hashes()
+            .into_iter()
+            .filter(|d| {
+                self.storage
+                    .get_discovery_path_request(d)
+                    .and_then(|(_, timeout_ms)| {
+                        Self::latest_discovery_retry_point(
+                            Self::discovery_window_opened_ms(timeout_ms),
+                            now,
+                        )
+                    })
+                    .is_some_and(|point| point > since)
+            })
+            .collect();
 
-        for dest_hash in dest_hashes {
+        for dest_hash in due {
             // A peer-link re-origination fires ONCE (Codeberg #365): the
             // all-interfaces retry broadcast would reach media without
             // live peers and break the once-per-interval bound. Its
@@ -14659,8 +14678,47 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 );
             }
         }
+    }
 
-        self.last_discovery_retry_ms = now;
+    /// The earliest retry point any pending discovery window is owed or
+    /// will be owed (#479): a point no tick has served yet, else the next
+    /// one.
+    fn next_discovery_retry_deadline(&self, now: u64) -> Option<u64> {
+        self.storage
+            .discovery_path_request_dest_hashes()
+            .iter()
+            .filter_map(|d| self.storage.get_discovery_path_request(d))
+            .map(|(_, timeout_ms)| {
+                let opened = Self::discovery_window_opened_ms(timeout_ms);
+                match Self::latest_discovery_retry_point(opened, now) {
+                    Some(point) if point > self.last_discovery_retry_ms => point,
+                    _ => Self::next_discovery_retry_point(opened, now),
+                }
+            })
+            .min()
+    }
+
+    /// When a discovery window opened, read back from its expiry: every
+    /// window is written with `opened + DISCOVERY_TIMEOUT_MS`, and a
+    /// hand-on to a later requester keeps the expiry (#479).
+    fn discovery_window_opened_ms(timeout_ms: u64) -> u64 {
+        timeout_ms.saturating_sub(DISCOVERY_TIMEOUT_MS)
+    }
+
+    /// The latest retry point of a window opened at `opened` that is not
+    /// after `now`: one `DISCOVERY_RETRY_INTERVAL_MS` after the opening,
+    /// then every interval. `None` before the first one (#479).
+    fn latest_discovery_retry_point(opened: u64, now: u64) -> Option<u64> {
+        let age = now.checked_sub(opened)?;
+        let cycles = age / DISCOVERY_RETRY_INTERVAL_MS;
+        (cycles > 0).then(|| opened + cycles * DISCOVERY_RETRY_INTERVAL_MS)
+    }
+
+    /// The first retry point of a window opened at `opened` that is after
+    /// `now` (#479).
+    fn next_discovery_retry_point(opened: u64, now: u64) -> u64 {
+        let cycles = now.saturating_sub(opened) / DISCOVERY_RETRY_INTERVAL_MS;
+        opened.saturating_add((cycles + 1).saturating_mul(DISCOVERY_RETRY_INTERVAL_MS))
     }
 
     /// Remember an interface that asked for `dest_hash` while a discovery for
@@ -35557,6 +35615,126 @@ mod tests {
                 raw1.len(),
                 raw2.len(),
                 "Retry packets should have the same structure"
+            );
+        }
+
+        /// The destination a retried path request in `actions` asks for.
+        fn retried_dests(actions: &[Action]) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Broadcast { data, .. } => Packet::unpack(data).ok(),
+                    _ => None,
+                })
+                .filter_map(|p| {
+                    let body = p.data.as_slice();
+                    let mut d = [0u8; TRUNCATED_HASHBYTES];
+                    d.copy_from_slice(body.get(..TRUNCATED_HASHBYTES)?);
+                    Some(d)
+                })
+                .collect()
+        }
+
+        /// #479 a: a window's first retry is due one cadence after THAT
+        /// window opened, not at the next tick of a global clock that went
+        /// stale while nothing was pending. Two windows opened 3 s apart
+        /// each retry first one cadence after their own opening, the later
+        /// retries keep the cadence, and a stream of new windows opened
+        /// every second does not push an older window's retry past its due
+        /// time by more than one tick.
+        #[test]
+        fn test_discovery_first_retry_is_one_cadence_after_its_own_opening() {
+            const TICK_MS: u64 = 100;
+            let mut transport = make_transport();
+            let t0 = transport.clock.now_ms();
+            let a = [0xA1; TRUNCATED_HASHBYTES];
+            let b = [0xB2; TRUNCATED_HASHBYTES];
+            let mut retries_a = Vec::new();
+            let mut retries_b = Vec::new();
+            let mut stream = 0u8;
+            let mut t = t0;
+            while t < t0 + 14_000 {
+                transport.clock.set(t);
+                if t == t0 {
+                    transport.storage.set_discovery_path_request(
+                        a,
+                        IFACE_A,
+                        t + DISCOVERY_TIMEOUT_MS,
+                    );
+                }
+                if t == t0 + 3_000 {
+                    transport.storage.set_discovery_path_request(
+                        b,
+                        IFACE_A,
+                        t + DISCOVERY_TIMEOUT_MS,
+                    );
+                }
+                // A new window every second, offset half a second from A.
+                if (t - t0) % 1_000 == 500 {
+                    stream += 1;
+                    transport.storage.set_discovery_path_request(
+                        [stream; TRUNCATED_HASHBYTES],
+                        IFACE_A,
+                        t + DISCOVERY_TIMEOUT_MS,
+                    );
+                }
+                transport.retry_pending_discoveries(&mut OsRng);
+                for d in retried_dests(&transport.drain_actions()) {
+                    if d == a {
+                        retries_a.push(t - t0);
+                    } else if d == b {
+                        retries_b.push(t - t0);
+                    }
+                }
+                t += TICK_MS;
+            }
+
+            let within_a_tick = |seen: &[u64], due: &[u64]| {
+                seen.len() == due.len()
+                    && seen
+                        .iter()
+                        .zip(due)
+                        .all(|(s, d)| *s >= *d && *s <= *d + TICK_MS)
+            };
+            assert!(
+                within_a_tick(&retries_a, &[5_000, 10_000]),
+                "window A (opened at 0) retries at 5 s and 10 s, got {retries_a:?}"
+            );
+            assert!(
+                within_a_tick(&retries_b, &[8_000, 13_000]),
+                "window B (opened at 3 s) retries at 8 s and 13 s, got {retries_b:?}"
+            );
+        }
+
+        /// #479 a: the wake-up deadline names a window's own retry point,
+        /// an owed point stays due until a tick serves it, and the next one
+        /// follows one cadence later.
+        #[test]
+        fn test_discovery_retry_deadline_follows_the_window() {
+            let mut transport = make_transport();
+            let t0 = transport.clock.now_ms();
+            let dest_hash = [0xD4; TRUNCATED_HASHBYTES];
+            transport.storage.set_discovery_path_request(
+                dest_hash,
+                IFACE_A,
+                t0 + DISCOVERY_TIMEOUT_MS,
+            );
+            assert_eq!(
+                transport.next_deadline(),
+                Some(t0 + DISCOVERY_RETRY_INTERVAL_MS)
+            );
+
+            // Past the point, before a tick served it: still owed.
+            transport.clock.set(t0 + DISCOVERY_RETRY_INTERVAL_MS + 300);
+            assert_eq!(
+                transport.next_deadline(),
+                Some(t0 + DISCOVERY_RETRY_INTERVAL_MS)
+            );
+
+            transport.retry_pending_discoveries(&mut OsRng);
+            assert_eq!(
+                transport.next_deadline(),
+                Some(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS)
             );
         }
     }

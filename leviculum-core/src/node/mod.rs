@@ -13708,3 +13708,6 @@ impl<R: CryptoRngCore, S: Storage> NodeCore<R, crate::test_utils::MockClock, S> 
         actions
     }
 }
+
+#[cfg(test)]
+mod mvr_discovery_one_request_one_answer;
