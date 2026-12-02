@@ -253,7 +253,7 @@ recipes below keeps you safe. The release profile is size-optimized
 is kept in the `.elf` (`strip = "none"`, `debug = true`) for HardFault
 post-mortem analysis, but the UF2 only carries loadable sections, so the
 debug info does not bloat what lands on the device.
-(`leviculum-nrf/Cargo.toml:474-484`)
+(`leviculum-nrf/Cargo.toml:483-493`)
 
 ### The build/flash workflow
 
@@ -397,7 +397,7 @@ LEVICULUM_USB_PID=0002 LEVICULUM_BOARD_NAME=RAK4631 \
 ```
 
 (`Justfile#flash-rak4631-pocket`; `rak-baseboard` aggregate
-`leviculum-nrf/Cargo.toml:457`)
+`leviculum-nrf/Cargo.toml:466`)
 
 ### `just dfu-rak4631 PORT` — DFU entry for stock Meshtastic
 

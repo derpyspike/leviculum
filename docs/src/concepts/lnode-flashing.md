@@ -86,7 +86,7 @@ Not checked here: board revision (the serial DFU init packet states
 `leviculum-nrf/src/boards/rak4631.rs:209`. Two CDC ports: interface 00
 is the debug log, interface 02 the Reticulum transport. Both IDs are
 squatted pid.codes test IDs, flagged as a TODO at
-`leviculum-nrf/src/usb.rs:128`. Heltec stock firmware uses `239a:8071`.
+`leviculum-nrf/src/usb.rs:132`. Heltec stock firmware uses `239a:8071`.
 Meshtastic on the SenseCAP Solar Node uses `2886:0059`, and calls itself
 "XIAO-BOOT" while doing so. Nothing stops an application from naming
 itself after a bootloader, which is the sharpest available argument for

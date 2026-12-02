@@ -158,7 +158,8 @@ pub static LOG_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// firmware entry point calls `embassy_nrf::init` — which starts RTC1 —
 /// at the start of `main`, before any log call (`bin/solarnode.rs:67`;
 /// on the shared loop `node_loop::enter`, `src/node_loop.rs:187`). The panic handler
-/// (`lib.rs:715`) and the `HardFault` exception (`lib.rs:955`) never log:
+/// (`leviculum-nrf/src/lib.rs#panic_handler::panic`) and the `HardFault`
+/// exception (`leviculum-nrf/src/lib.rs#HardFault`) never log:
 /// both write their evidence to `.uninit` RAM and `sys_reset`, and it is
 /// the NEXT boot that logs it — with its own running clock. There is
 /// therefore no reachable call site where the driver is un-started and no
