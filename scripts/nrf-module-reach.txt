@@ -56,8 +56,10 @@ src/sx1262.rs (1713): chtm log lora
 src/telemetry.rs (2158): ble flash log lora media name pn position radio_store
 src/time_floor.rs (74): boot_count flash radio_store record_store
 src/transport_stats.rs (169): log lora
-src/usb.rs (1586): banner ble boards chtm heap_census log lora media mgmt name pn position postmortem_query radio_store record_store remote_dfu reset_stack_watermark telemetry
+src/usb.rs (1605): banner ble boards chtm heap_census log lora media mgmt name pn position postmortem_query radio_store record_store remote_dfu reset_stack_watermark telemetry
 src/vext.rs (87): boards log
+firmware/src/ballast/tests.rs (236):
+firmware/src/ballast.rs (227): heap log
 firmware/src/battery.rs (468): board_state fakes log seams
 firmware/src/ble_link.rs (65): log
 firmware/src/board_state.rs (138): display
@@ -70,12 +72,12 @@ firmware/src/display.rs (421): board_state button fakes log seams thread_watch
 firmware/src/entropy.rs (148): iface_bytes seams
 firmware/src/fakes.rs (472): feedback seams
 firmware/src/feedback.rs (460): board_state button entropy fakes log seams
-firmware/src/heap.rs (434): log postmortem thread_watch
+firmware/src/heap.rs (442): ballast log postmortem thread_watch
 firmware/src/identity.rs (119): log_critical
 firmware/src/iface_bytes.rs (196):
 firmware/src/interface.rs (77): iface_bytes log
-firmware/src/lib.rs (82):
-firmware/src/log.rs (473): ble_link
+firmware/src/lib.rs (86):
+firmware/src/log.rs (474): ble_link
 firmware/src/media.rs (56): log
 firmware/src/postmortem.rs (501): boot_trace heap log thread_watch
 firmware/src/record_store.rs (665): fakes log seams
