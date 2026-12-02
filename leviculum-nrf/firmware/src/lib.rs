@@ -54,6 +54,10 @@ extern crate alloc;
 
 #[cfg(feature = "battery")]
 pub mod battery;
+// The heap ballast of a test board (LV-1006): only in an image built
+// with `test-hooks`, and in this crate's host tests.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod ballast;
 pub mod ble_link;
 #[cfg(any(feature = "display", feature = "gnss", feature = "battery"))]
 pub mod board_state;

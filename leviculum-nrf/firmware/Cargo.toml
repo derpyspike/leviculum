@@ -85,6 +85,10 @@ leviculum-battery-scale = { path = "../battery-scale", optional = true }
 gnss = ["dep:leviculum-gnss-time", "dep:leviculum-gnss-presence"]
 battery = ["dep:leviculum-battery-scale"]
 display = ["dep:leviculum-screen", "dep:embedded-graphics", "dep:heapless"]
+# The test board's hooks (LV-1006): the heap ballast (`ballast`), which a
+# rig cell drives over the control envelope. `leviculum-nrf`'s feature of
+# the same name forwards here; no release image turns it on.
+test-hooks = []
 
 # The executor is declared for what moves in later (the node loop spawns
 # tasks); nothing that has moved names it yet.

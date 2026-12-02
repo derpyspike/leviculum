@@ -333,6 +333,15 @@ ble-churn-penalty-off = ["leviculum-ble-link/churn-penalty-off"]
 # once the series answers must not leave a field in it.
 subslot-offset = []
 
+# The test board's hooks (LV-1006, decided by the reviewer after order
+# 2288): the heap ballast a rig cell drives over the control envelope
+# (`TYPE_HEAP_BALLAST`, `leviculum_firmware::ballast`), so a cell can put a
+# board at the heap floor a busy field board reached. OFF by default and in
+# every release image, which then carries none of its code and refuses the
+# frame as an unknown type; `just lnflash-bundle test-hooks` builds the
+# image that has it.
+test-hooks = ["leviculum-firmware/test-hooks"]
+
 # BSP selection — exactly one must be enabled. Mutex enforced via
 # `compile_error!` in `lib.rs`. Both go through `softdevice` below and
 # therefore share one critical-section impl, the SoftDevice-aware one

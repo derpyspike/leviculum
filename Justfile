@@ -94,6 +94,13 @@ lint-nrf:
     cd leviculum-nrf && cargo clippy --features bsp-t114,subslot-offset -- -D warnings
     cd leviculum-nrf && cargo clippy --features bsp-solarnode,subslot-offset -- -D warnings
     cd leviculum-nrf && cargo clippy --features bsp-t1000e,subslot-offset -- -D warnings
+    # The test board's hooks (LV-1006, `test-hooks`: the heap ballast) ride
+    # a bundle the same way (`just lnflash-bundle test-hooks`), so they too
+    # build on every BSP.
+    cd leviculum-nrf && cargo clippy --features bsp-rak4631,rak-baseboard,test-hooks -- -D warnings
+    cd leviculum-nrf && cargo clippy --features bsp-t114,test-hooks -- -D warnings
+    cd leviculum-nrf && cargo clippy --features bsp-solarnode,test-hooks -- -D warnings
+    cd leviculum-nrf && cargo clippy --features bsp-t1000e,test-hooks -- -D warnings
     # Every other member of the leviculum-nrf workspace is a pure,
     # host-testable crate: clippy + tests run on the host triple, because the
     # workspace's own `.cargo/config.toml` defaults `build.target` to

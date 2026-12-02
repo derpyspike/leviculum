@@ -95,7 +95,7 @@ fn saturate(n: usize) -> u32 {
 /// allocations at 64-byte resolution (the census's
 /// `largest_free_block`, done on the inner heap so the probes are not
 /// counted and work from inside the allocator).
-fn largest_servable(heap: &Heap) -> usize {
+pub(crate) fn largest_servable(heap: &Heap) -> usize {
     let mut lo = 0usize;
     let mut hi = heap.free();
     while hi.saturating_sub(lo) > 64 {
@@ -290,6 +290,14 @@ pub fn write_alloc_postmortem(w: &mut dyn core::fmt::Write, now_ms: u64) -> core
 pub unsafe fn init(start: usize, size: usize) {
     // SAFETY: forwarded from this function's contract.
     unsafe { HEAP.inner.init(start, size) }
+}
+
+/// The board's pool itself, for the test board's heap ballast
+/// ([`crate::ballast`]), which holds its blocks outside the per-phase
+/// counters.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn board_heap() -> &'static Heap {
+    &HEAP.inner
 }
 
 /// Return (used, free) heap bytes at this instant.

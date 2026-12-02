@@ -88,6 +88,10 @@ pub const ACCEPTED_CONTROL_TYPES: &[u8] = &[
     envelope::TYPE_CHANNEL_STATS_QUERY,
     envelope::TYPE_PN_LIST,
     envelope::TYPE_POSITION_SHARE,
+    // The test board's heap ballast (LV-1006): advertised, so a cell can
+    // tell a `test-hooks` image from a release one by its report.
+    #[cfg(feature = "test-hooks")]
+    envelope::TYPE_HEAP_BALLAST,
 ];
 
 /// nRF52840 FICR base address
@@ -861,6 +865,21 @@ async fn retic_serial_task(
                     };
                     for r in results {
                         if let DeframeResult::Frame(ref data) = r {
+                            // The test board's heap ballast (LV-1006) is
+                            // answered before the shared classifier, which
+                            // a release image keeps free of it.
+                            #[cfg(feature = "test-hooks")]
+                            if let Ok(frame) = envelope::decode_frame(data) {
+                                if frame.frame_type == envelope::TYPE_HEAP_BALLAST {
+                                    let answer = leviculum_firmware::ballast::answer(frame.payload);
+                                    if !write_framed(&mut tx, &control, &answer, &mut frame_buf)
+                                        .await
+                                    {
+                                        log_write_failed("heap-ballast answer");
+                                    }
+                                    continue;
+                                }
+                            }
                             match envelope::classify_control_frame(data, ACCEPTED_CONTROL_TYPES) {
                                 ControlAction::NotControl => {
                                     log_u32("SER: frame complete", data.len() as u32);
