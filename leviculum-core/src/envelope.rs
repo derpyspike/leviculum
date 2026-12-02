@@ -484,6 +484,19 @@ pub const TYPE_BENCH_ARRIVE: u8 = 0x1C;
 /// refused [`REFUSE_MALFORMED`]. Only the M9's bench image accepts it.
 pub const TYPE_BENCH_FORGET: u8 = 0x1D;
 
+/// Host -> board (LV-1006): hold this many bytes of the board's heap as
+/// ballast until the next such frame or a reboot, so a rig cell can put a
+/// board at the heap floor a busy field board reached. The payload is the
+/// byte count, four bytes big-endian; 0 releases what is held, a new count
+/// replaces it. The board says `HEAP_BALLAST held=<n> free=<f>
+/// largest=<l>` on its debug log and acks; a count that would leave less
+/// than its own safety floor is refused [`REFUSE_VALUE`] and holds
+/// nothing. Any other payload length is [`REFUSE_MALFORMED`]. Only an
+/// nRF image built with `leviculum-nrf`'s `test-hooks` feature accepts it
+/// (its capability report names it); every release image refuses it as an
+/// unknown type.
+pub const TYPE_HEAP_BALLAST: u8 = 0x1E;
+
 // ---------------------------------------------------------------------------
 // Frame types: board -> host responses
 // ---------------------------------------------------------------------------
@@ -981,6 +994,19 @@ impl KeyInject {
     pub fn valid(&self) -> bool {
         self.code != 0 && self.hold_ms.is_none_or(|ms| ms <= KEY_INJECT_HOLD_MAX_MS)
     }
+}
+
+/// Encode a complete [`TYPE_HEAP_BALLAST`] frame (LV-1006): hold `bytes`,
+/// 0 to release.
+pub fn encode_heap_ballast(bytes: u32) -> Vec<u8> {
+    encode_frame(TYPE_HEAP_BALLAST, &bytes.to_be_bytes())
+}
+
+/// Decode a [`TYPE_HEAP_BALLAST`] payload: the byte count, `None`
+/// (malformed) for any length but four bytes.
+pub fn decode_heap_ballast_payload(payload: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = payload.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
 }
 
 /// Decode a [`TYPE_BENCH_OWE`] payload (order 1540): the flags, 0 for
@@ -4949,6 +4975,36 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// LV-1006: the heap ballast of a test board's image. Four bytes,
+    /// big-endian, the bytes to hold (0 releases); any other length is
+    /// malformed. A release image does not accept the type, so the shared
+    /// classifier refuses it by name.
+    #[test]
+    fn heap_ballast_round_trips_and_a_release_image_refuses_it() {
+        assert_eq!(
+            encode_heap_ballast(0x0001_2345),
+            [0xA4, 0xA5, TYPE_HEAP_BALLAST, 0, 4, 0x00, 0x01, 0x23, 0x45]
+        );
+        for bytes in [0u32, 1, 20_000, u32::MAX] {
+            let encoded = encode_heap_ballast(bytes);
+            let frame = decode_frame(&encoded).unwrap();
+            assert_eq!(frame.frame_type, TYPE_HEAP_BALLAST);
+            assert_eq!(decode_heap_ballast_payload(frame.payload), Some(bytes));
+        }
+        assert_eq!(decode_heap_ballast_payload(&[]), None);
+        assert_eq!(decode_heap_ballast_payload(&[1, 2, 3]), None);
+        assert_eq!(decode_heap_ballast_payload(&[1, 2, 3, 4, 5]), None);
+        assert!(!CAPABILITY_FACT_RANGE.contains(&TYPE_HEAP_BALLAST));
+        assert!(!ACCEPTED.contains(&TYPE_HEAP_BALLAST));
+        assert_eq!(
+            classify_control_frame(&encode_heap_ballast(1024), ACCEPTED),
+            ControlAction::Refuse {
+                refused_type: TYPE_HEAP_BALLAST,
+                reason: REFUSE_UNKNOWN_TYPE,
+            }
+        );
     }
 
     #[test]
