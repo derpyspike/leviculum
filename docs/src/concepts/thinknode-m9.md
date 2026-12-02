@@ -697,7 +697,7 @@ Nothing in this section is built yet, except where a dated note says otherwise.
      The one ESP32-S3 on the bench, the Heltec V4, is a `firmware = "rnode"`
      device (`periculum/rig.toml.example:112-115`).
    - The recipes exist: `check-lr11xx-esp32s3` (`Justfile:161`) and
-     `build-esp32` (`Justfile:172`). Neither runs in a gate. The Xtensa
+     `build-esp32` (`Justfile:179`). Neither runs in a gate. The Xtensa
      compiler is optional per host, and `.woodpecker/nightly.yml` has no
      step for either.
    - The host toolchain pin stays at 1.97.1 until esp-rs ships a

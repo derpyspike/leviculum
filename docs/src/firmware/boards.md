@@ -529,7 +529,7 @@ board. Exactly one BSP feature must be enabled per build; a
 > `leviculum-nrf/src/bin/t114.rs:100`,
 > `leviculum-nrf/src/bin/rak4631.rs:129`). The Cargo `softdevice`
 > feature, and therefore the BLE stack, is pulled in by *both* BSP
-> features (`leviculum-nrf/Cargo.toml:384`,
+> features (`leviculum-nrf/Cargo.toml:393`,
 > `leviculum-nrf/Cargo.toml:212`).
 
 The baseboard peripherals are each gated behind their own Cargo feature
