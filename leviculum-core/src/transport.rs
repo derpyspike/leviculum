@@ -2803,6 +2803,35 @@ pub struct DiscoveryRequesterCull {
     pub batched: usize,
 }
 
+/// The live retry state of one discovery window (LV-1200, audit 2309),
+/// kept in [`Transport`] beside the window's storage entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DiscoveryRetryRecord {
+    /// When a retry of this window was last sent.
+    last_sent_ms: Option<u64>,
+    /// Whether the last tick that owed this window a point came late for it.
+    late: bool,
+}
+
+/// What one tick does with one discovery window: see
+/// [`Transport::discovery_retry_verdict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiscoveryRetryVerdict {
+    /// The retry point the tick owes the window.
+    point: u64,
+    /// Whether the tick is late for that point.
+    late: bool,
+    /// Whether the tick sends the retry.
+    send: bool,
+}
+
+/// The retry records of the live discovery windows, one per destination
+/// ([`Transport`]'s `discovery_retry_records`). A flat list searched in
+/// order rather than a map: it holds a handful of windows, and over the
+/// base of audit 2309 a `BTreeMap` of its own cost the boards 6.0 to
+/// 6.5 KiB of flash, this list 0.7 to 1.3 KiB (`just nrf-flash-budget`).
+type DiscoveryRetryRecords = Vec<([u8; TRUNCATED_HASHBYTES], DiscoveryRetryRecord)>;
+
 /// What a transport node did with ONE packet a neighbour addressed to it for
 /// relay.
 ///
@@ -3403,6 +3432,19 @@ pub struct Transport<C: Clock, S: Storage> {
     /// broadcast medium.
     discovery_request_peers: BTreeMap<[u8; TRUNCATED_HASHBYTES], [u8; TRUNCATED_HASHBYTES]>,
 
+    /// Per discovery window: when a retry was last sent and whether the
+    /// window's last owed tick came late (LV-1200, audit 2309). Kept here
+    /// beside [`Self::discovery_request_peers`] and not in the `Storage`
+    /// entry for the same reason: it describes the live retry cadence and
+    /// is never persisted. Bounded by the discovery table, pruned against
+    /// it on every retry cycle, dropped when a window opens or is
+    /// forgotten. Boxed and allocated with the first record, for the
+    /// reason [`Self::loop_refusals`] is: the list inline would cost
+    /// every board 12 B of the node box (`NODE_BOX_BYTES`), more than its
+    /// slack; the box pointer fits the struct's padding, and the node box
+    /// stays 31 752 B.
+    discovery_retry_records: Option<Box<DiscoveryRetryRecords>>,
+
     /// Interfaces that asked for a destination while a discovery for it
     /// was already pending, beside the one the storage entry names
     /// (Codeberg #433).
@@ -3726,6 +3768,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             link_sparing_ifaces: 0,
             peer_link_reoriginations: BTreeSet::new(),
             discovery_request_peers: BTreeMap::new(),
+            discovery_retry_records: None,
             discovery_extra_requesters: BTreeSet::new(),
             ingress_peer: None,
             loop_refusals: None,
@@ -5792,6 +5835,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             + self.interface_peer_counts.heap_bytes()
             + hc::btree_set_bytes(&self.peer_link_reoriginations)
             + hc::btree_map_bytes(&self.discovery_request_peers)
+            + self.discovery_retry_records.as_ref().map_or(0, |r| {
+                core::mem::size_of::<DiscoveryRetryRecords>() + hc::vec_bytes(r)
+            })
             + hc::btree_set_bytes(&self.discovery_extra_requesters)
             + self.loop_refusals.as_ref().map_or(0, |r| {
                 core::mem::size_of::<LoopRefusals>() + hc::vec_bytes(&r.0)
@@ -6609,7 +6655,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// recall source is the cached announce for the destination
     /// (`get_announce_cache`, keyed by destination hash, holding the raw announce
     /// whose payload starts with the 64-byte public key), the same source the
-    /// link-request path uses at transport.rs:4658. A destination with no cached
+    /// link-request path uses at transport.rs:4701. A destination with no cached
     /// announce cannot be associated with an identity, so it is left untouched,
     /// exactly as Python keeps a path whose `Identity.recall` returns `None`.
     ///
@@ -12871,7 +12917,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // Emit the STORED path-table count, matching Python
                 // Transport.py:2956 (`packet.hops = path_table[dst][IDX_PT_HOPS]`).
                 // The cached raw's hop byte is the PRE-increment wire value
-                // (`stored - 1`): the receipt increment (`transport.rs:2972`) only
+                // (`stored - 1`): the receipt increment (`leviculum-core/src/transport.rs#Transport::incoming_hop_count`) only
                 // touches the in-memory packet, never the raw buffer stashed by
                 // `set_announce_cache`. Using it here would put `stored - 1` on the
                 // wire and every peer that learns via this response would be one hop
@@ -13112,6 +13158,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             interface_index,
                             now + DISCOVERY_TIMEOUT_MS,
                         );
+                        self.forget_discovery_retry_record(&requested_hash);
                         // The link the request came in on, so the
                         // retries exclude what the first pass
                         // excluded (Codeberg #422).
@@ -13383,6 +13430,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             from_interface,
             now + DISCOVERY_TIMEOUT_MS,
         );
+        self.forget_discovery_retry_record(requested_hash);
         self.peer_link_reoriginations.insert(*requested_hash);
 
         // Our own tag, deterministic from clock + dest (the same scheme
@@ -14523,10 +14571,22 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// retry uses a fresh random tag so receivers don't dedup it as a
     /// duplicate path request.
     ///
-    /// With a 30s discovery timeout and 5s retry interval, each destination
-    /// gets up to 6 attempts (original + 5 retries, at 5, 10, 15, 20 and
-    /// 25 s; the 30 s point is the expiry). At 40% per-packet LoRa loss,
-    /// P(all 6 fail) = 0.4^6 = 0.4%.
+    /// With a 30s discovery timeout and 5s retry interval, a destination
+    /// whose ticks come on time gets 6 attempts (original + 5 retries, at
+    /// 5, 10, 15, 20 and 25 s; the 30 s point is the expiry). At 40%
+    /// per-packet LoRa loss, P(all 6 fail) = 0.4^6 = 0.4%.
+    ///
+    /// A late tick can cost one of them (LV-1200, audit 2309): a tick
+    /// between half a cadence and one cadence after a missed point that is
+    /// not the last one skips that point, betting that the next tick comes
+    /// on time, and when it does the window ends with 5 attempts, the
+    /// original and 4 retries. The bet is not repeated while the ticks stay
+    /// late: a window whose last owed tick was late serves its next missed
+    /// point at once, so a driver late by the same 2.5 to 5 s on every
+    /// point also gets 5 attempts, the original and 4 retries, and
+    /// P(all 5 fail) = 0.4^5 = 1%. Two retries of one window are never
+    /// closer than half a cadence; an on-time point that comes sooner after
+    /// a late retry is not sent, and the point after it is.
     pub fn retry_pending_discoveries<R: rand_core::CryptoRngCore>(&mut self, rng: &mut R) {
         let now = self.clock.now_ms();
         // Prune re-origination markers whose discovery entry is gone
@@ -14535,32 +14595,56 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         let Self {
             peer_link_reoriginations,
             discovery_request_peers,
+            discovery_retry_records,
             discovery_extra_requesters,
             storage,
             ..
         } = self;
         peer_link_reoriginations.retain(|d| storage.get_discovery_path_request(d).is_some());
         discovery_request_peers.retain(|d, _| storage.get_discovery_path_request(d).is_some());
+        if let Some(records) = discovery_retry_records {
+            records.retain(|(d, _)| storage.get_discovery_path_request(d).is_some());
+            if records.is_empty() {
+                *discovery_retry_records = None;
+            }
+        }
         discovery_extra_requesters.retain(|(d, _)| storage.get_discovery_path_request(d).is_some());
 
         let since = core::mem::replace(&mut self.last_discovery_retry_ms, now);
-        // The windows with a retry point in (since, now] that this tick
-        // serves. A tick that came late still retries a window once, not
-        // once per missed point, and not at all when the window's next
-        // point is less than half a cadence away (LV-1200).
-        let due: Vec<[u8; TRUNCATED_HASHBYTES]> = self
+        // The windows with a retry point in (since, now], and what this
+        // tick does with each. A tick that came late still retries a window
+        // once, not once per missed point; whether it retries at all is
+        // `discovery_retry_verdict`'s rule (LV-1200).
+        let owed: Vec<([u8; TRUNCATED_HASHBYTES], DiscoveryRetryVerdict)> = self
             .storage
             .discovery_path_request_dest_hashes()
             .into_iter()
-            .filter(|d| {
-                self.storage
-                    .get_discovery_path_request(d)
-                    .and_then(|(_, timeout_ms)| {
-                        Self::owed_discovery_retry_point(timeout_ms, now, since)
-                    })
-                    .is_some()
+            .filter_map(|d| {
+                let (_, timeout_ms) = self.storage.get_discovery_path_request(&d)?;
+                let record = self.discovery_retry_record(&d);
+                Self::discovery_retry_verdict(timeout_ms, now, since, record).map(|v| (d, v))
             })
             .collect();
+
+        let mut due = Vec::with_capacity(owed.len());
+        for (dest_hash, verdict) in owed {
+            let records = self
+                .discovery_retry_records
+                .get_or_insert_with(Default::default);
+            match records.iter_mut().find(|(d, _)| *d == dest_hash) {
+                Some((_, record)) => record.late = verdict.late,
+                None => records.push((
+                    dest_hash,
+                    DiscoveryRetryRecord {
+                        last_sent_ms: None,
+                        late: verdict.late,
+                    },
+                )),
+            }
+            if verdict.send {
+                due.push(dest_hash);
+            }
+        }
 
         for dest_hash in due {
             // A peer-link re-origination fires ONCE (Codeberg #365): the
@@ -14669,6 +14753,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     &buf[..len],
                     None,
                 );
+                if let Some((_, record)) = self
+                    .discovery_retry_records
+                    .as_mut()
+                    .and_then(|records| records.iter_mut().find(|(d, _)| *d == dest_hash))
+                {
+                    record.last_sent_ms = Some(now);
+                }
                 // Outgoing path-request frequency for the discovery retry
                 // (Codeberg #67 Stage 2a).
                 self.record_outgoing_path_request_broadcast(
@@ -14686,34 +14777,91 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.storage
             .discovery_path_request_dest_hashes()
             .iter()
-            .filter_map(|d| self.storage.get_discovery_path_request(d))
-            .map(|(_, timeout_ms)| {
-                Self::owed_discovery_retry_point(timeout_ms, now, self.last_discovery_retry_ms)
-                    .unwrap_or_else(|| {
-                        Self::next_discovery_retry_point(
-                            Self::discovery_window_opened_ms(timeout_ms),
-                            now,
-                        )
-                    })
+            .filter_map(|d| {
+                let (_, timeout_ms) = self.storage.get_discovery_path_request(d)?;
+                let record = self.discovery_retry_record(d);
+                Some((timeout_ms, record))
+            })
+            .map(|(timeout_ms, record)| {
+                match Self::discovery_retry_verdict(
+                    timeout_ms,
+                    now,
+                    self.last_discovery_retry_ms,
+                    record,
+                ) {
+                    Some(verdict) if verdict.send => verdict.point,
+                    _ => Self::next_discovery_retry_point(
+                        Self::discovery_window_opened_ms(timeout_ms),
+                        now,
+                    ),
+                }
             })
             .min()
     }
 
-    /// The retry point a tick at `now` serves for the window expiring at
-    /// `timeout_ms`, when the last tick ran at `since`: the latest point in
-    /// (since, now], unless the window's next point is less than half a
-    /// cadence after `now`. A late tick that served the missed point there
-    /// would send a second copy of the path request a moment before the
-    /// next point sends a third, and each draws an answer on the air
-    /// (LV-1200, audit 2245). The next point then serves the window. A
-    /// next point at or past the expiry is never served, so a missed last
-    /// point is served however late.
-    fn owed_discovery_retry_point(timeout_ms: u64, now: u64, since: u64) -> Option<u64> {
+    /// What a tick at `now` does with the window expiring at `timeout_ms`,
+    /// when the last tick ran at `since` and the window's retry record is
+    /// `record`. `None` when no retry point lies in (since, now]; otherwise
+    /// the latest such point, whether this tick is late for it, and
+    /// whether it sends.
+    ///
+    /// A tick is late when the window's next point is less than half a
+    /// cadence after `now`; a next point at or past the expiry is never
+    /// served, so a missed last point is never late and is served however
+    /// late the tick comes. A late tick that served the missed point would
+    /// send a copy of the path request a moment before the next point sends
+    /// another, and each draws an answer on the air (LV-1200, audit 2245).
+    /// So the first late tick of a window skips its point, betting that the
+    /// next tick comes on time: a tick between half a cadence and one
+    /// cadence after a missed point that is not the last one drops that
+    /// retry, and the window has one attempt fewer. Once the window has
+    /// seen a late tick the bet is off and a missed point is served at once
+    /// (audit 2309): a driver late by the same 2.5 to 5 s on every point
+    /// keeps four of the five retries instead of losing all but the last.
+    /// Whatever the ticks, a retry is not sent less than half a cadence
+    /// after the window's last one.
+    fn discovery_retry_verdict(
+        timeout_ms: u64,
+        now: u64,
+        since: u64,
+        record: Option<DiscoveryRetryRecord>,
+    ) -> Option<DiscoveryRetryVerdict> {
         let opened = Self::discovery_window_opened_ms(timeout_ms);
         let point = Self::latest_discovery_retry_point(opened, now).filter(|p| *p > since)?;
         let next = Self::next_discovery_retry_point(opened, now);
-        let next_too_close = next < timeout_ms && next - now < DISCOVERY_RETRY_INTERVAL_MS / 2;
-        (!next_too_close).then_some(point)
+        let late = next < timeout_ms && next - now < DISCOVERY_RETRY_INTERVAL_MS / 2;
+        let record = record.unwrap_or_default();
+        let bet_on_the_next_tick = late && !record.late;
+        let too_soon_after_the_last = record
+            .last_sent_ms
+            .is_some_and(|sent| now.saturating_sub(sent) < DISCOVERY_RETRY_INTERVAL_MS / 2);
+        Some(DiscoveryRetryVerdict {
+            point,
+            late,
+            send: !bet_on_the_next_tick && !too_soon_after_the_last,
+        })
+    }
+
+    /// The retry record of the window for `dest_hash`, if it has one.
+    fn discovery_retry_record(
+        &self,
+        dest_hash: &[u8; TRUNCATED_HASHBYTES],
+    ) -> Option<DiscoveryRetryRecord> {
+        self.discovery_retry_records
+            .as_ref()
+            .and_then(|records| records.iter().find(|(d, _)| d == dest_hash))
+            .map(|(_, record)| *record)
+    }
+
+    /// Drop the retry record of the window for `dest_hash`, and the box
+    /// with the last one.
+    fn forget_discovery_retry_record(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) {
+        if let Some(records) = self.discovery_retry_records.as_mut() {
+            records.retain(|(d, _)| d != dest_hash);
+            if records.is_empty() {
+                self.discovery_retry_records = None;
+            }
+        }
     }
 
     /// When a discovery window opened, read back from its expiry: every
@@ -14859,11 +15007,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     }
 
     /// Drop every live-discovery side record for `dest_hash`, in one place so
-    /// no caller can forget one of the three.
+    /// no caller can forget one of them.
     fn forget_discovery_requesters(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) {
         self.storage.remove_discovery_path_request(dest_hash);
         self.peer_link_reoriginations.remove(dest_hash);
         self.discovery_request_peers.remove(dest_hash);
+        self.forget_discovery_retry_record(dest_hash);
         self.discovery_extra_requesters
             .retain(|(d, _)| d != dest_hash);
     }
@@ -35853,6 +36002,170 @@ mod tests {
             assert_eq!(
                 transport.next_deadline(),
                 Some(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS)
+            );
+        }
+
+        /// LV-1200 (audit 2309): a missed point whose next point is exactly
+        /// half a cadence away is served; only a next point closer than
+        /// that suppresses it.
+        #[test]
+        fn test_discovery_missed_point_exactly_half_a_cadence_before_the_next_is_served() {
+            assert_eq!(DISCOVERY_RETRY_INTERVAL_MS, 5_000);
+            let mut transport = make_transport();
+            let retries = retries_at_ticks(&mut transport, &[0, 4_900, 7_500, 10_000]);
+            assert_eq!(retries, [7_500, 10_000]);
+        }
+
+        /// LV-1200 (audit 2309): the half-cadence boundary over the whole
+        /// window: the tick at 7 500 serves the missed 5 s point and every
+        /// later point is served on time, five retries in all.
+        #[test]
+        fn test_discovery_half_cadence_boundary_keeps_every_retry() {
+            assert_eq!(DISCOVERY_RETRY_INTERVAL_MS, 5_000);
+            let mut transport = make_transport();
+            let retries = retries_at_ticks(
+                &mut transport,
+                &[0, 4_900, 7_500, 10_000, 15_000, 20_000, 25_000],
+            );
+            assert_eq!(retries, [7_500, 10_000, 15_000, 20_000, 25_000]);
+        }
+
+        /// LV-1200 (audit 2309): the cost of one late tick. A tick between
+        /// half a cadence and one cadence after a missed point that is not
+        /// the last one skips it, betting that the next tick comes on time;
+        /// when it does, the window ends one retry short.
+        #[test]
+        fn test_discovery_one_late_tick_costs_one_retry() {
+            assert_eq!(DISCOVERY_RETRY_INTERVAL_MS, 5_000);
+            let mut transport = make_transport();
+            let retries = retries_at_ticks(
+                &mut transport,
+                &[0, 4_900, 7_600, 10_000, 15_000, 20_000, 25_000],
+            );
+            assert_eq!(retries, [10_000, 15_000, 20_000, 25_000]);
+        }
+
+        /// LV-1200 (audit 2309, second auditor): a driver that is late by
+        /// the same 2.6 s on every point. The first late tick skips its
+        /// point; once the window has seen a late tick, it stops betting on
+        /// the next one and serves at once, so the window keeps four of its
+        /// five retries, still at least half a cadence apart.
+        #[test]
+        fn test_discovery_constant_lateness_keeps_retries() {
+            let mut transport = make_transport();
+            let ticks = [0, 7_600, 12_600, 17_600, 22_600, 27_600];
+            let retries = retries_at_ticks(&mut transport, &ticks);
+            assert!(
+                retries.len() >= 4,
+                "a constant 2.6 s lateness keeps at least four retries, ticks {ticks:?}, got {retries:?}"
+            );
+            assert!(
+                retries
+                    .windows(2)
+                    .all(|w| w[1] - w[0] >= DISCOVERY_RETRY_INTERVAL_MS / 2),
+                "two retries of one window are at least half a cadence apart, got {retries:?}"
+            );
+        }
+
+        /// LV-1200 (audit 2309): a late serve followed by an on-time tick
+        /// less than half a cadence later does not send a second copy; the
+        /// window's next point is served again.
+        #[test]
+        fn test_discovery_on_time_point_right_after_a_late_serve_is_not_sent() {
+            let mut transport = make_transport();
+            let retries = retries_at_ticks(&mut transport, &[0, 7_600, 12_600, 15_000, 20_000]);
+            assert_eq!(retries, [12_600, 20_000]);
+        }
+
+        /// LV-1200 (audit 2309): once a window has seen a late tick, a
+        /// missed point is reported as owed by the wake-up deadline even
+        /// when its next point is near, because the next tick serves it.
+        #[test]
+        fn test_discovery_retry_deadline_names_a_missed_point_after_a_late_tick() {
+            let mut transport = make_transport();
+            let t0 = transport.clock.now_ms();
+            let retries = retries_at_ticks(&mut transport, &[0, 7_600]);
+            assert!(
+                retries.is_empty(),
+                "the first late tick skips, got {retries:?}"
+            );
+            transport.clock.set(t0 + 12_600);
+            assert_eq!(
+                transport.next_deadline(),
+                Some(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS)
+            );
+        }
+
+        /// LV-1200 (audit 2309): an on-time tick ends the window's lateness,
+        /// so a later late tick bets on the next tick again. Lateness that
+        /// comes and goes costs one retry per late spell.
+        #[test]
+        fn test_discovery_on_time_tick_renews_the_bet() {
+            let mut transport = make_transport();
+            let retries =
+                retries_at_ticks(&mut transport, &[0, 7_600, 10_000, 17_600, 20_000, 25_000]);
+            assert_eq!(retries, [10_000, 20_000, 25_000]);
+        }
+
+        /// LV-1200 (audit 2309): an on-time point the half-cadence spacing
+        /// withholds is not sent by a later tick before the next point; the
+        /// next point is served.
+        #[test]
+        fn test_discovery_point_withheld_by_the_spacing_is_not_served_later() {
+            let mut transport = make_transport();
+            let retries = retries_at_ticks(
+                &mut transport,
+                &[0, 7_600, 14_900, 15_000, 17_450, 20_000, 25_000],
+            );
+            assert_eq!(retries, [14_900, 20_000, 25_000]);
+        }
+
+        /// LV-1200 (audit 2309): the retry records live in a box allocated
+        /// with the first one, and the box goes with the last record, both
+        /// when the retry tick prunes an expired window and when a window
+        /// is forgotten.
+        #[test]
+        fn test_discovery_retry_record_box_goes_with_the_last_window() {
+            let mut transport = make_transport();
+            let t0 = transport.clock.now_ms();
+            assert!(transport.discovery_retry_records.is_none());
+            let retries = retries_at_ticks(&mut transport, &[0, 5_000]);
+            assert_eq!(retries, [5_000]);
+            let dest_hash = [0xE7; TRUNCATED_HASHBYTES];
+            assert_eq!(
+                transport.discovery_retry_record(&dest_hash),
+                Some(DiscoveryRetryRecord {
+                    last_sent_ms: Some(t0 + 5_000),
+                    late: false,
+                })
+            );
+            transport.forget_discovery_requesters(&dest_hash);
+            assert!(transport.discovery_retry_records.is_none());
+
+            let retries = retries_at_ticks(&mut transport, &[0, 5_000]);
+            assert_eq!(retries, [5_000]);
+            assert!(transport.discovery_retry_records.is_some());
+            transport.clock.advance(DISCOVERY_TIMEOUT_MS);
+            transport
+                .storage
+                .expire_discovery_path_requests(transport.clock.now_ms());
+            transport.retry_pending_discoveries(&mut OsRng);
+            assert!(transport.discovery_retry_records.is_none());
+        }
+
+        /// LV-1200 (audit 2309): a point the half-cadence spacing will not
+        /// let a tick send is not reported as owed; the deadline names the
+        /// next point instead.
+        #[test]
+        fn test_discovery_retry_deadline_skips_a_point_the_spacing_withholds() {
+            let mut transport = make_transport();
+            let t0 = transport.clock.now_ms();
+            let retries = retries_at_ticks(&mut transport, &[0, 7_600, 12_600]);
+            assert_eq!(retries, [12_600]);
+            transport.clock.set(t0 + 15_000);
+            assert_eq!(
+                transport.next_deadline(),
+                Some(t0 + 4 * DISCOVERY_RETRY_INTERVAL_MS)
             );
         }
     }

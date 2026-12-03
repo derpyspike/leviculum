@@ -299,7 +299,7 @@ moment arm 5 is plumbed. Two predicates in the tree then misfire if
 they stay keyed on the value:
 
 - **Unbounded first adoption.** `learn_emission_timebase`
-  (`leviculum-core/src/transport.rs:6152`) selected the unbounded
+  (`leviculum-core/src/transport.rs:6165`) selected the unbounded
   branch by `current < EMISSION_PLAUSIBLE_MIN_SECS` until #247. A
   birth-anchored cold node clears that test, so its first credible
   announce would have fallen into the *bounded* branch and the node
@@ -437,7 +437,7 @@ also carries anchors *back*: see
 ### Arm 4: Network-learned
 
 The sourceless fallback: `learn_emission_timebase`
-(`transport.rs:6152`) adopts the highest emission timestamp seen in
+(`transport.rs:6165`) adopts the highest emission timestamp seen in
 any signature-valid announce as the calendar anchor, then advances it
 with the monotonic clock (`leviculum-core/src/transport.rs#Transport::learn_emission_timebase`). This includes the
 node's *own* pre-restart announce echoing back from a neighbour —
@@ -654,7 +654,7 @@ silently drop its high bits on the wire and sort *below* every stored
 path entry — the node instantly loses path replacement everywhere.
 `EMISSION_TIMESTAMP_MAX_SECS`
 (`leviculum-core/src/constants.rs#EMISSION_TIMESTAMP_MAX_SECS`) caps it, enforced at the
-point of resolution (`transport.rs:5317`) and again at the wire
+point of resolution (`transport.rs:5360`) and again at the wire
 producer (`announce.rs:167`), so truncation is unrepresentable
 regardless of which source produced the value. Incident: Codeberg
 #160. Pinned at `test_emission_secs_saturates_at_wire_field_max`
@@ -686,7 +686,7 @@ dragging the anchor down.
 
 While the calendar is still on its birth anchor — rank 5 — adoption
 is deliberately unbounded (`learn_emission_timebase`,
-`leviculum-core/src/transport.rs:6152`): a node starting at the
+`leviculum-core/src/transport.rs:6165`): a node starting at the
 build floor must climb to real unix time in one step.
 First-plausible-wins is correct *here*, and only here: a birth
 anchor has nothing worth defending, and instant recovery beats
@@ -747,7 +747,7 @@ into the path table:
   Under the anchor model an "implausible own clock" collapses to "no
   anchor better than the build floor" — and that state emits too,
   per the stamping rule. The once-per-process operator warning in
-  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs:5971`) remains
+  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs#Transport::announce_emission_secs`) remains
   the only reaction to an implausible value — never an altered
   emission. Pinned at
   `test_own_wall_clock_is_not_plausibility_bounded_on_emission`
@@ -856,7 +856,7 @@ arms-1–2 evidence. No operator action at any step — switch on and it
 works, with the residuals stated.
 
 **Implementation status.** Arm 4's single-announce learning
-(`learn_emission_timebase`, `transport.rs:6152`) implements the
+(`learn_emission_timebase`, `transport.rs:6165`) implements the
 rank-5 re-anchor today. The median re-anchor, the collection of
 LXMF-stamp evidence, the high-water persistence, and the RTC
 write-back are spec, tracked as implementation issues per platform.
@@ -906,7 +906,7 @@ the platform clock, which answers for itself — and
 the number the predicates use. The rest — which neighbour, when, and
 the cohort behind a median re-anchor — is still only the
 once-per-process implausible-own-clock warning
-(`announce_emission_secs`, `leviculum-core/src/transport.rs:5971`);
+(`announce_emission_secs`, `leviculum-core/src/transport.rs#Transport::announce_emission_secs`);
 exposing the origin (status RPC, control-channel query) is part of
 implementing this concept on each platform.
 
