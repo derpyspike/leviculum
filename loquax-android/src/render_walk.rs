@@ -1511,6 +1511,34 @@ mod tests {
         assert!(v.note.contains("rgb(9, 9, 9)"), "{v:?}");
     }
 
+    /// A gesture frame: the walk judges each frame of a gesture through
+    /// [`frame_rules`] with `settled: false`
+    /// (`examples/render_walk.rs`, `Walk::judge(.., false, ..)` in the
+    /// gesture loop). `map_content` acts on it as on a settled frame
+    /// (LV-1009, E12).
+    #[test]
+    fn a_blank_gesture_frame_fails_map_content() {
+        let (s, map, names) = clean();
+        let gesture = |screen: &Screen| {
+            frame_rules(&FrameFacts {
+                shown: &s,
+                screen,
+                view: (300, 400),
+                density: 1.0,
+                names: &names,
+                settled: false,
+                space: [1, 2, 3],
+                scene: None,
+                ground: None,
+            })
+        };
+        let blank = gesture(&filled(300, 400, [9, 9, 9, 255]));
+        let v = verdict(&blank, MAP_CONTENT);
+        assert!(!v.pass && v.value == 0.0, "{v:?}");
+        let v = verdict(&gesture(&map), MAP_CONTENT);
+        assert!(v.pass && v.value > 0.0, "{v:?}");
+    }
+
     #[test]
     fn a_name_alone_is_not_map_content() {
         // One name's ink on a blank screen: the name is set aside, the
