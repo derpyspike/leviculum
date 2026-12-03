@@ -14544,8 +14544,10 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         discovery_extra_requesters.retain(|(d, _)| storage.get_discovery_path_request(d).is_some());
 
         let since = core::mem::replace(&mut self.last_discovery_retry_ms, now);
-        // The windows with a retry point in (since, now]. A tick that came
-        // late still retries a window once, not once per missed point.
+        // The windows with a retry point in (since, now] that this tick
+        // serves. A tick that came late still retries a window once, not
+        // once per missed point, and not at all when the window's next
+        // point is less than half a cadence away (LV-1200).
         let due: Vec<[u8; TRUNCATED_HASHBYTES]> = self
             .storage
             .discovery_path_request_dest_hashes()
@@ -14554,12 +14556,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 self.storage
                     .get_discovery_path_request(d)
                     .and_then(|(_, timeout_ms)| {
-                        Self::latest_discovery_retry_point(
-                            Self::discovery_window_opened_ms(timeout_ms),
-                            now,
-                        )
+                        Self::owed_discovery_retry_point(timeout_ms, now, since)
                     })
-                    .is_some_and(|point| point > since)
+                    .is_some()
             })
             .collect();
 
@@ -14689,13 +14688,32 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             .iter()
             .filter_map(|d| self.storage.get_discovery_path_request(d))
             .map(|(_, timeout_ms)| {
-                let opened = Self::discovery_window_opened_ms(timeout_ms);
-                match Self::latest_discovery_retry_point(opened, now) {
-                    Some(point) if point > self.last_discovery_retry_ms => point,
-                    _ => Self::next_discovery_retry_point(opened, now),
-                }
+                Self::owed_discovery_retry_point(timeout_ms, now, self.last_discovery_retry_ms)
+                    .unwrap_or_else(|| {
+                        Self::next_discovery_retry_point(
+                            Self::discovery_window_opened_ms(timeout_ms),
+                            now,
+                        )
+                    })
             })
             .min()
+    }
+
+    /// The retry point a tick at `now` serves for the window expiring at
+    /// `timeout_ms`, when the last tick ran at `since`: the latest point in
+    /// (since, now], unless the window's next point is less than half a
+    /// cadence after `now`. A late tick that served the missed point there
+    /// would send a second copy of the path request a moment before the
+    /// next point sends a third, and each draws an answer on the air
+    /// (LV-1200, audit 2245). The next point then serves the window. A
+    /// next point at or past the expiry is never served, so a missed last
+    /// point is served however late.
+    fn owed_discovery_retry_point(timeout_ms: u64, now: u64, since: u64) -> Option<u64> {
+        let opened = Self::discovery_window_opened_ms(timeout_ms);
+        let point = Self::latest_discovery_retry_point(opened, now).filter(|p| *p > since)?;
+        let next = Self::next_discovery_retry_point(opened, now);
+        let next_too_close = next < timeout_ms && next - now < DISCOVERY_RETRY_INTERVAL_MS / 2;
+        (!next_too_close).then_some(point)
     }
 
     /// When a discovery window opened, read back from its expiry: every
@@ -35732,6 +35750,106 @@ mod tests {
             );
 
             transport.retry_pending_discoveries(&mut OsRng);
+            assert_eq!(
+                transport.next_deadline(),
+                Some(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS)
+            );
+        }
+
+        /// Drive one window opened at `t0` through ticks at the given
+        /// offsets and return the offsets at which it was retried.
+        fn retries_at_ticks(
+            transport: &mut Transport<MockClock, MemoryStorage>,
+            ticks: &[u64],
+        ) -> Vec<u64> {
+            let t0 = transport.clock.now_ms();
+            let dest_hash = [0xE7; TRUNCATED_HASHBYTES];
+            transport.storage.set_discovery_path_request(
+                dest_hash,
+                IFACE_A,
+                t0 + DISCOVERY_TIMEOUT_MS,
+            );
+            let mut retries = Vec::new();
+            for &tick in ticks {
+                transport.clock.set(t0 + tick);
+                transport.retry_pending_discoveries(&mut OsRng);
+                if retried_dests(&transport.drain_actions()).contains(&dest_hash) {
+                    retries.push(tick);
+                }
+            }
+            retries
+        }
+
+        /// LV-1200 (audit 2245 finding 1): a tick that comes late, just
+        /// before the window's next retry point, must not serve the missed
+        /// point and then the next one a moment later. Two copies of one
+        /// window's path request 100 ms apart each draw an answer on the
+        /// air. Two retries of one window keep at least half a cadence
+        /// between them.
+        #[test]
+        fn test_discovery_late_tick_keeps_half_a_cadence_between_retries() {
+            let mut transport = make_transport();
+            let retries = retries_at_ticks(&mut transport, &[0, 4_900, 9_900, 10_000]);
+            // The late tick at 9 900 and the on-time one at 10 000 together.
+            let in_late_span = retries
+                .iter()
+                .filter(|t| (9_900..=10_000).contains(*t))
+                .count();
+            assert!(
+                in_late_span <= 1,
+                "at most one retry of the window around the late tick, got {retries:?}"
+            );
+            assert!(
+                retries
+                    .windows(2)
+                    .all(|w| w[1] - w[0] >= DISCOVERY_RETRY_INTERVAL_MS / 2),
+                "two retries of one window are at least half a cadence apart, got {retries:?}"
+            );
+            assert_eq!(retries, [10_000], "the late tick defers to the next point");
+        }
+
+        /// LV-1200: a late tick that leaves at least half a cadence to the
+        /// next point still serves the missed one, and a missed last point
+        /// (whose next point is the expiry, which is never retried) is
+        /// served however late, so a late tick never costs an attempt it
+        /// does not have to.
+        #[test]
+        fn test_discovery_late_tick_serves_a_missed_point_far_from_the_next() {
+            let mut transport = make_transport();
+            let retries = retries_at_ticks(
+                &mut transport,
+                &[0, 4_900, 7_400, 10_000, 15_000, 20_000, 24_900, 29_900],
+            );
+            assert_eq!(retries, [7_400, 10_000, 15_000, 20_000, 29_900]);
+        }
+
+        /// LV-1200: on a regular tick the window keeps its full attempt
+        /// count over its 30 s: five retries, at 5, 10, 15, 20 and 25 s
+        /// (the doc comment of `retry_pending_discoveries`).
+        #[test]
+        fn test_discovery_window_retries_five_times_on_regular_ticks() {
+            let mut transport = make_transport();
+            let ticks: Vec<u64> = (0..=DISCOVERY_TIMEOUT_MS / 100).map(|i| i * 100).collect();
+            let retries = retries_at_ticks(&mut transport, &ticks);
+            assert_eq!(retries, [5_000, 10_000, 15_000, 20_000, 25_000]);
+        }
+
+        /// LV-1200: a missed point the next tick would skip is not reported
+        /// as owed; the deadline names the next point instead.
+        #[test]
+        fn test_discovery_retry_deadline_skips_a_point_too_close_to_the_next() {
+            let mut transport = make_transport();
+            let t0 = transport.clock.now_ms();
+            let dest_hash = [0xD5; TRUNCATED_HASHBYTES];
+            transport.storage.set_discovery_path_request(
+                dest_hash,
+                IFACE_A,
+                t0 + DISCOVERY_TIMEOUT_MS,
+            );
+            transport.retry_pending_discoveries(&mut OsRng);
+            transport
+                .clock
+                .set(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS - 100);
             assert_eq!(
                 transport.next_deadline(),
                 Some(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS)
