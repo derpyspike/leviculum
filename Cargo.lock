@@ -4095,7 +4095,7 @@ dependencies = [
 
 [[package]]
 name = "loquax-android"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "embedded-graphics",
  "hex",
