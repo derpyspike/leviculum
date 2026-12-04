@@ -236,6 +236,20 @@ class DryRun(unittest.TestCase):
         record.update(changed=False, head_code=7)
         self.assertEqual(step.target_code(record), 7)
 
+    def test_a_tag_without_a_version_code_moves_the_code(self):
+        # The tag cannot show that the code grew, so it grows: one step too
+        # many costs nothing, one too few and Android refuses the update.
+        record = {"unit": "c", "changed": True, "base": None, "head": "0.2.0", "base_code": None, "head_code": 23}
+        self.assertEqual(step.target_code(record), 24)
+        record.update(head_code=None)
+        self.assertEqual(step.target_code(record), 1)
+        record.update(changed=False, head_code=23)
+        self.assertEqual(step.target_code(record), 23)
+        # bump-touched answers from the same rule.
+        self.assertEqual(step.bt.next_android_code(True, 23, None), 24)
+        self.assertEqual(step.bt.next_android_code(True, 9, 7), 9)
+        self.assertEqual(step.bt.next_android_code(True, 7, 7), 8)
+
     def test_a_version_that_is_not_plain_is_refused(self):
         with self.assertRaises(step.Failure):
             step.run(self.root, "0.3.0-rc.1", "v0.2.0", Path(self.tmp.name) / "bad", [], out=sys.stderr)

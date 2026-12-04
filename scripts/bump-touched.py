@@ -249,6 +249,21 @@ def next_version(version):
     raise Failure(f"cannot spell the next version after {version!r}")
 
 
+def next_android_code(changed, head_code, base_code):
+    """The version-code `loquax-android` leaves with, for a landing and for
+    the version step alike.
+
+    Unchanged since the base, the code stays. Changed, it stays only when
+    it already grew past the base's; otherwise it becomes one above the
+    larger of the two. A base without the field (before 1226 the Makefile
+    held it) cannot show growth, so the code moves: one step too many costs
+    nothing, one too few and Android refuses the update."""
+    head = head_code or 0
+    if changed and (base_code is None or head <= base_code):
+        return max(head, base_code or 0) + 1
+    return head_code
+
+
 def set_section_version(text, section, new):
     """Replace the first `version = "..."` under `[section]`, keeping every
     other byte of the manifest, its comments included."""
@@ -331,14 +346,9 @@ def bump(root, records, code_unit=ANDROID_CODE_UNIT, out=sys.stdout):
             text = set_section_version(text, record["section"], new)
         line = f"VERSION unit={record['unit']} from={old} to={new}"
         if record["unit"] == code_unit:
-            # The code moves with the version unless it already grew since
-            # the base. A base without the field (before 1226 the Makefile
-            # held it) cannot show growth, so the code moves.
+            # An owed record is a changed one: next_android_code's rule.
             head_code = record["head_code"] or 0
-            base_code = record["base_code"]
-            code = head_code
-            if base_code is None or head_code <= base_code:
-                code = max(head_code, base_code or 0) + 1
+            code = next_android_code(True, head_code, record["base_code"])
             if code != head_code:
                 text = set_android_code(text, code)
             line += f" code_from={head_code} code_to={code}"

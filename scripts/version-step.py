@@ -30,7 +30,8 @@ What moves:
     A Cargo.lock counts only when a registry or git package in it moved. A unit already raised since the tag
     (bump-touched raises at every landing until the slice removes it), or
     new since the tag, keeps its number: a version never goes backwards;
-  * loquax-android's version-code grows by one under the same rule;
+  * loquax-android's version-code follows bump-touched's
+    next_android_code, the rule a landing uses too;
   * every Cargo.lock naming a raised crate follows (bump-touched's
     refresh_locks, offline).
 
@@ -87,11 +88,9 @@ def target(record, version):
 
 
 def target_code(record):
-    """The Android version-code a unit leaves the step with."""
-    head, base = record["head_code"], record["base_code"]
-    if record["changed"] and base is not None and (head or 0) <= base:
-        return base + 1
-    return head
+    """The Android version-code a unit leaves the step with (bump-touched's
+    next_android_code, the one rule for both)."""
+    return bt.next_android_code(record["changed"], record["head_code"], record["base_code"])
 
 
 # Crates with a number of their own that are no artefact and that no
