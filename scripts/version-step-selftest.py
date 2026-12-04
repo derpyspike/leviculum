@@ -11,7 +11,8 @@ Usage: python3 -I scripts/version-step-selftest.py
 """
 
 import importlib.util
-import os
+import io
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -102,12 +103,18 @@ class DryRun(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="version-step-")
         cls.root = fixture(cls.tmp.name)
+        # Two worktrees that are not the step's: a live one and a stale one
+        # whose directory is gone. Both must survive the dry run; `git
+        # worktree prune` would take the stale one with it.
+        sh(cls.root, "git", "worktree", "add", "-q", "--detach", str(Path(cls.tmp.name) / "live"), "HEAD")
+        stale = Path(cls.tmp.name) / "stale"
+        sh(cls.root, "git", "worktree", "add", "-q", "--detach", str(stale), "HEAD")
+        shutil.rmtree(stale)
         cls.before = state(cls.root)
         cls.out = Path(cls.tmp.name) / "out"
-        with open(os.devnull, "w") as sink:
-            cls.summary = step.run(
-                cls.root, "0.3.0", "v0.2.0", cls.out, [("b", "b"), ("c", "c")], code_unit="c", out=sink
-            )
+        sink = io.StringIO()
+        cls.summary = step.run(cls.root, "0.3.0", "v0.2.0", cls.out, [("b", "b"), ("c", "c")], code_unit="c", out=sink)
+        cls.stdout = sink.getvalue()
         cls.after = state(cls.root)
         cls.patch = (cls.out / "version-0.3.0.patch").read_text()
         cls.notes = (cls.out / "notes-0.3.0.md").read_text()
@@ -143,6 +150,36 @@ class DryRun(unittest.TestCase):
     def test_the_dry_run_leaves_the_fixture_untouched(self):
         self.assertEqual(self.after, self.before)
 
+    def test_foreign_worktree_entries_survive(self):
+        listed = self.after[2]
+        self.assertIn(str(Path(self.tmp.name).resolve() / "live"), listed)
+        self.assertIn(str(Path(self.tmp.name).resolve() / "stale"), listed)
+
+    def section(self, name):
+        """The lines of the notes' `### <name> (...)` section."""
+        part = self.notes.split(f"\n### {name} (", 1)[1]
+        return part.split("\n#", 1)[0]
+
+    def test_the_notes_put_each_commit_under_its_own_unit(self):
+        self.assertIn("0.1.0 -> 0.1.1, 1 commits)", self.section("b"))
+        self.assertIn("b: a function", self.section("b"))
+        self.assertNotIn("a: a function", self.section("b"))
+        self.assertIn("0.2.0, kept, 0 commits)", self.section("c"))
+        self.assertNotIn("- ", self.section("c"))
+        self.assertIn("a: a function", self.section(step.WORKSPACE))
+        self.assertNotIn("b: a function", self.section(step.WORKSPACE))
+
+    def test_the_summary_names_raised_and_kept_units(self):
+        self.assertIn("RAISED unit=b from=0.1.0 to=0.1.1", self.stdout)
+        self.assertIn("KEPT unit=c version=0.2.0", self.stdout)
+
+    def test_an_out_inside_the_working_tree_is_refused(self):
+        before = state(self.root)
+        for inside in [self.root / "dry", self.root / "docs" / ".." / "dry2"]:
+            with self.assertRaises(step.Failure):
+                step.run(self.root, "0.3.0", "v0.2.0", inside, [("b", "b")], out=io.StringIO())
+        self.assertEqual(state(self.root), before)
+
     def test_the_notes_list_the_commits(self):
         self.assertEqual(self.summary["commits"], 4)
         for subject in ["b: a function", "a: a function", "docs: outside every unit"]:
@@ -170,7 +207,7 @@ class DryRun(unittest.TestCase):
             step.run(self.root, "0.3.0-rc.1", "v0.2.0", Path(self.tmp.name) / "bad", [], out=sys.stderr)
 
     def test_a_tag_that_is_no_ancestor_is_refused(self):
-        sh(self.root, "git", "tag", "-f", "nowhere", sh(self.root, "git", "commit-tree", "-m", "x", "HEAD^{tree}").strip())
+        sh(self.root, "git", "tag", "-f", "nowhere", sh(self.root, "git", *GIT_ID, "commit-tree", "-m", "x", "HEAD^{tree}").strip())
         try:
             with self.assertRaises(step.Failure):
                 step.run(self.root, "0.3.0", "nowhere", Path(self.tmp.name) / "bad2", [], out=sys.stderr)

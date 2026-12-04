@@ -169,7 +169,12 @@ def run(
         raise Failure(f"{since} is not an ancestor of HEAD")
     since_sha = git(root, "rev-parse", "--short=12", f"{since}^{{commit}}").stdout.strip()
     head_sha = git(root, "rev-parse", "--short=12", "HEAD").stdout.strip()
-    out_dir = Path(out_dir)
+    out_dir = Path(out_dir).resolve()
+    toplevel = Path(git(root, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+    if out_dir.is_relative_to(toplevel):
+        # The patch and the notes would be left in the tree the run claims
+        # to leave as it was.
+        raise Failure(f"--out {out_dir} lies inside the working tree {toplevel}")
     out_dir.mkdir(parents=True, exist_ok=True)
     tree = out_dir / "tree"
     git(root, "worktree", "add", "-q", "--detach", str(tree), "HEAD")
@@ -185,8 +190,9 @@ def run(
         per_unit = {r["unit"]: commits(tree, since, paths[r["unit"]]) for r in records}
         everything = commits(tree, since)
     finally:
+        # Only the worktree this run added, by its path: `git worktree
+        # prune` would also drop other worktrees' stale entries.
         git(root, "worktree", "remove", "--force", str(tree), check=False)
-        git(root, "worktree", "prune", check=False)
     patch_path = out_dir / f"version-{version}.patch"
     notes_path = out_dir / f"notes-{version}.md"
     patch_path.write_text(patch)
