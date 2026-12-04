@@ -9,11 +9,26 @@ a patch and the draft notes into `--out`, removes the worktree and prints a
 summary. It tags nothing, commits nothing, pushes nothing, and the real
 tree, its index and its worktree list are as they were.
 
-A unit is what a user installs or flashes. Every other crate with a
-number of its own is named in the summary: NOT-A-UNIT when its directory
-lies in a unit's build closure (a library inside an artefact, raised with
-it), UNCOVERED when no unit builds it, which the selftest's real-tree case
-refuses.
+A unit is an artefact the version step builds and publishes: a package,
+an APK, a firmware image in the release (decision E39); flashable alone is
+not enough. Every crate in the tree is exactly one of three, read from the
+tree and not from a list in this file:
+
+  * a published unit (bump-touched.py's OWN_UNITS, and the workspace);
+  * a closure member: its directory is in the build closure of a unit
+    (or it carries the workspace's version);
+  * an internal tool, declared by the crate itself in its own manifest:
+
+        [package.metadata.leviculum]
+        internal-tool = true
+
+    for a lab, a fuzz target, a measurement image: built here, never
+    published, its number never raised.
+
+A crate with a number of its own that is none of the three is UNCOVERED,
+and the selftest's real-tree case refuses it. Lying under a unit's
+directory is not being built into it. The summary prints the units one per
+line, and the closure members and internal tools as two sums.
 
 What moves:
 
@@ -27,11 +42,15 @@ What moves:
     the unit's own directory and that of every local crate it builds in
     (normal and build dependencies, not dev ones), from `cargo metadata`:
     a firmware whose leviculum-core moved is a new binary (decision E36).
-    A Cargo.lock counts only when a registry or git package in it moved. A unit already raised since the tag
-    (bump-touched raises at every landing until the slice removes it), or
-    new since the tag, keeps its number: a version never goes backwards;
-  * loquax-android's version-code follows bump-touched's
-    next_android_code, the rule a landing uses too;
+    The closure holds the Cargo.lock of the unit's workspace too (the root
+    lock for the root workspace's units), and a lock counts only when a
+    registry or git package in it moved (bump-touched's first_change). A
+    unit already raised since the tag (bump-touched raises at every landing
+    until the slice removes it), or new since the tag, keeps its number: a
+    version never goes backwards. Each unit's line names its reason;
+  * a unit's numbers move together or not at all (E39): loquax-android's
+    version-code rises by one above the larger of its code and the tag's
+    exactly when its version rises;
   * every Cargo.lock naming a raised crate follows (bump-touched's
     refresh_locks, offline).
 
@@ -88,17 +107,12 @@ def target(record, version):
 
 
 def target_code(record):
-    """The Android version-code a unit leaves the step with (bump-touched's
-    next_android_code, the one rule for both)."""
-    return bt.next_android_code(record["changed"], record["head_code"], record["base_code"])
-
-
-# Crates with a number of their own that are no artefact and that no
-# artefact builds, each with the line that says so. The reviewer decides
-# an entry; the selftest's real-tree case refuses a crate missing here.
-NOT_ARTEFACTS = {
-    "leviculum-heap-lab": "a host lab linked by nothing (leviculum-heap-lab/Cargo.toml#package)",
-}
+    """The Android version-code a unit leaves the step with: it moves with
+    the version and only with it (E39). A landing's guard compares against
+    the last landing instead and keeps bump-touched's next_android_code."""
+    if record["to"] == record["head"]:
+        return record["head_code"]
+    return max(record["head_code"] or 0, record["base_code"] or 0) + 1
 
 
 def _metadata(root, crate_dir, cache):
@@ -156,6 +170,11 @@ def closure(root, paths, cache=None):
                 seen.add(dep["pkg"])
                 todo.append(dep["pkg"])
         dirs |= {_rel(root, packages[i]) for i in seen if packages[i]["source"] is None}
+        # The workspace's lock, as a file: a registry or git package moving
+        # in it is a new binary too.
+        lock = Path(meta["workspace_root"]).resolve().relative_to(root.resolve()) / "Cargo.lock"
+        if (root / lock).exists():
+            dirs.add(lock.as_posix())
     return dirs
 
 
@@ -165,13 +184,10 @@ def unit_closures(root, own_units, extra_paths=bt.EXTRA_PATHS):
     return {name: sorted(closure(root, paths, cache)) for name, _, _, paths in bt.units(root, own_units, extra_paths)}
 
 
-def _inside(path, dirs):
-    return any(path == d or path.startswith(d + "/") for d in dirs)
-
-
 def own_numbered_crates(root, own_units):
-    """[{name, version, dir}] of every tracked crate with a version of its
-    own (not `version.workspace`) that is not a unit's crate."""
+    """[{name, version, dir, internal}] of every tracked crate with a
+    version of its own (not `version.workspace`) that is not a unit's
+    crate; `internal` is its own `internal-tool` declaration."""
     unit_dirs = {crate_dir for _, crate_dir in own_units}
     tracked = git(root, "ls-files", "--", "Cargo.toml", "*/Cargo.toml").stdout.split()
     crates = []
@@ -179,40 +195,41 @@ def own_numbered_crates(root, own_units):
         package = tomllib.loads((Path(root) / manifest).read_text()).get("package", {})
         crate_dir = str(Path(manifest).parent)
         if isinstance(package.get("version"), str) and crate_dir not in unit_dirs:
-            crates.append({"name": package["name"], "version": package["version"], "dir": crate_dir})
+            internal = package.get("metadata", {}).get("leviculum", {}).get("internal-tool") is True
+            crates.append({"name": package["name"], "version": package["version"], "dir": crate_dir, "internal": internal})
     return crates
 
 
-def accounting(root, own_units, closures, exempt=NOT_ARTEFACTS):
-    """Every crate of `own_numbered_crates` with the units whose build
-    closure holds it, or the reason it is no artefact."""
+def accounting(root, own_units, closures):
+    """Every crate of `own_numbered_crates` with its kind: "closure" when a
+    unit builds it in, "internal" when it declares itself an internal tool,
+    None when it is neither."""
     rows = []
     for crate in own_numbered_crates(root, own_units):
-        holders = [name for name, dirs in closures.items() if _inside(crate["dir"], dirs)]
-        # Built in, or only lying under a crate directory that is (a fuzz
-        # crate, a spike): its files count for those units either way.
-        linked = any(crate["dir"] in closures[name] for name in holders)
-        rows.append({**crate, "units": holders, "linked": linked, "exempt": exempt.get(crate["name"])})
+        holders = [name for name, dirs in closures.items() if crate["dir"] in dirs]
+        kind = "closure" if holders else "internal" if crate["internal"] else None
+        rows.append({**crate, "units": holders, "kind": kind})
     return rows
 
 
-def uncovered(root, own_units, extra_paths=bt.EXTRA_PATHS, exempt=NOT_ARTEFACTS):
-    """The crates no version step raises: a number of their own, no unit,
-    in no unit's build closure, and not named in `exempt`."""
+def uncovered(root, own_units, extra_paths=bt.EXTRA_PATHS):
+    """The crates with a number of their own that are no unit, in no unit's
+    build closure, and not declared an internal tool."""
     closures = unit_closures(Path(root), own_units, extra_paths)
-    return [r for r in accounting(root, own_units, closures, exempt) if not r["units"] and not r["exempt"]]
+    return [r for r in accounting(root, own_units, closures) if r["kind"] is None]
 
 
 def specs(paths):
     # A trailing slash, as bump-touched: `loquax` must not take `loquax-android/`.
-    return [p.rstrip("/") + "/" for p in paths]
+    # A closure's lock is left out: every landing rewrites it.
+    return [p.rstrip("/") + "/" for p in paths if Path(p).name != "Cargo.lock"]
 
 
 def commits(root, since, paths=None):
     """[(sha12, subject, [changelog lines])], oldest first."""
     args = ["log", "--reverse", "--format=%h%x00%s%x00%B%x1e", "--abbrev=12", f"{since}..HEAD"]
     if paths is not None:
-        if not paths:
+        if not specs(paths):
             return []
         args += ["--", *specs(paths)]
     result = []
@@ -294,6 +311,10 @@ def run(
         raise Failure(f"--out {out_dir} lies inside the working tree {toplevel}")
     out_dir.mkdir(parents=True, exist_ok=True)
     tree = out_dir / "tree"
+    if not tree.exists():
+        # A run killed before its `finally` left its own entry registered;
+        # only that one goes, by its path (`prune` would take every stale one).
+        git(root, "worktree", "remove", "--force", str(tree), check=False)
     git(root, "worktree", "add", "-q", "--detach", str(tree), "HEAD")
     try:
         closures = unit_closures(tree, own_units, extra_paths)
@@ -317,29 +338,32 @@ def run(
     notes_path.write_text(notes(version, since, since_sha, records, per_unit, everything))
 
     print(f"version-step: dry run, {version} against {since} ({since_sha}), HEAD {head_sha}", file=out)
+    raised = [r for r in records if r["to"] != r["head"]]
+    print(f"UNITS count={len(records)} raised={len(raised)} kept={len(records) - len(raised)}", file=out)
     units = []
     for r in records:
         count = len(per_unit[r["unit"]])
         code = ""
         if r["unit"] == code_unit:
             code = f" code_from={r['head_code']} code_to={r['code_to']}"
-        if r["to"] != r["head"] or r.get("code_to") != r.get("head_code"):
-            print(f"RAISED unit={r['unit']} from={r['head']} to={r['to']}{code} commits={count}", file=out)
+        if r["base"] is None:
+            why = f"new since {since}"
+        elif r["changed"]:
+            why = f"closure changed: {r['first_change']}"
+            if r["to"] == r["head"]:
+                why = f"already raised since {since}'s {r['base']}; {why}"
         else:
-            why = "unchanged since the tag"
-            if r["changed"]:
-                why = "new since the tag" if r["base"] is None else f"already raised since the tag's {r['base']}"
+            why = f"unchanged since {since}"
+        if r["to"] != r["head"]:
+            print(f"RAISED unit={r['unit']} from={r['head']} to={r['to']}{code} commits={count} ({why})", file=out)
+        else:
             print(f"KEPT unit={r['unit']} version={r['head']}{code} commits={count} ({why})", file=out)
         units.append({"unit": r["unit"], "from": r["head"], "to": r["to"], "commits": count})
+    for kind, label in [("closure", "CLOSURE-MEMBERS"), ("internal", "INTERNAL-TOOLS")]:
+        print(f"{label} count={sum(1 for c in crates if c['kind'] == kind)}", file=out)
     for c in crates:
-        if c["units"]:
-            where = "in" if c["linked"] else "under a directory of"
-            why = f"{where} the build closure of {','.join(c['units'])}"
-            print(f"NOT-A-UNIT crate={c['name']} version={c['version']} ({why})", file=out)
-        elif c["exempt"]:
-            print(f"NOT-A-UNIT crate={c['name']} version={c['version']} (no artefact: {c['exempt']})", file=out)
-        else:
-            print(f"UNCOVERED crate={c['name']} version={c['version']} (no unit builds it)", file=out)
+        if c["kind"] is None:
+            print(f"UNCOVERED crate={c['name']} version={c['version']} (no unit builds it, no internal-tool key)", file=out)
     bare = sum(1 for _, _, texts in everything if not texts)
     print(f"commits={len(everything)} without_changelog_line={bare}", file=out)
     print(f"patch: {patch_path}", file=out)

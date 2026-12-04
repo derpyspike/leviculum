@@ -32,7 +32,7 @@ def load(name, file):
 
 step = load("version_step", "version-step.py")
 
-UNITS = [("b", "b"), ("c", "c"), ("f", "f")]
+UNITS = [("b", "b"), ("c", "c"), ("f", "f"), ("n", "n")]
 
 GIT_ID = ["-c", "user.name=fx", "-c", "user.email=fx@example.invalid", "-c", "commit.gpgsign=false"]
 
@@ -55,13 +55,14 @@ def fixture(tmp):
     """Workspace crate `a` at 0.3.0-dev.4, own units `b` (0.1.0), `c`
     (0.2.0, Android code 7) and `f` (0.4.0, path dependencies on `a` and
     `e`); crates with a number of their own that are no unit: `e` (0.6.0,
-    in f's build closure), `b/h` (0.7.0, under b's directory), `g` (0.5.0,
-    in nobody's closure). Tagged `v0.2.0`, then b and a change, c, e, f
-    and g do not."""
+    in f's build closure), `t` (0.8.0, declares itself an internal tool),
+    `b/h` (0.7.0, under b's directory but linked by nothing), `g` (0.5.0,
+    in nobody's closure). Tagged `v0.2.0`, then the own unit `n` (0.9.0)
+    appears, and b and a change; c, e, f and g do not."""
     root = Path(tmp) / "repo"
     write(
         root / "Cargo.toml",
-        '[workspace]\nresolver = "2"\nmembers = ["a", "b", "c", "e", "f", "g", "b/h"]\n\n'
+        '[workspace]\nresolver = "2"\nmembers = ["a", "b", "c", "e", "f", "g", "b/h", "t"]\n\n'
         '[workspace.package]\n# the window\nversion = "0.3.0-dev"\nedition = "2021"\n',
     )
     write(root / "a" / "Cargo.toml", '[package]\nname = "fx-a"\nversion.workspace = true\nedition.workspace = true\n')
@@ -85,12 +86,20 @@ def fixture(tmp):
         '[dev-dependencies]\nfx-g = { path = "../g" }\n',
     )
     write(root / "f" / "src" / "lib.rs", "")
+    write(
+        root / "t" / "Cargo.toml",
+        '[package]\nname = "fx-t"\nversion = "0.8.0"\nedition = "2021"\n\n'
+        "[package.metadata.leviculum]\ninternal-tool = true\n",
+    )
+    write(root / "t" / "src" / "lib.rs", "")
     sh(root, "git", "init", "-q", "-b", "master")
     sh(root, "cargo", "generate-lockfile", "--offline")
     commit(root, "base")
     sh(root, "git", "tag", "v0.2.0")
     text = (root / "Cargo.toml").read_text().replace('"0.3.0-dev"', '"0.3.0-dev.4"')
-    write(root / "Cargo.toml", text)
+    write(root / "Cargo.toml", text.replace('"t"]', '"t", "n"]'))
+    write(root / "n" / "Cargo.toml", '[package]\nname = "fx-n"\nversion = "0.9.0"\nedition = "2021"\n')
+    write(root / "n" / "src" / "lib.rs", "")
     sh(root, "cargo", "generate-lockfile", "--offline")
     commit(root, "versions: workspace 0.3.0-dev.4")
     write(root / "b" / "src" / "lib.rs", "pub fn b() {}\n")
@@ -156,15 +165,50 @@ class DryRun(unittest.TestCase):
         self.assertNotIn("b: a function", self.section("f"))
 
     def test_a_dev_dependency_is_not_in_the_build_closure(self):
-        self.assertEqual(step.closure(self.root, ["f"]), {"a", "e", "f"})
+        self.assertEqual(step.closure(self.root, ["f"]), {"a", "e", "f", "Cargo.lock"})
 
     def test_every_crate_with_a_number_of_its_own_is_accounted_for(self):
-        self.assertIn("NOT-A-UNIT crate=fx-e version=0.6.0 (in the build closure of f)", self.stdout)
-        self.assertIn("NOT-A-UNIT crate=fx-b-h version=0.7.0 (under a directory of the build closure of b)", self.stdout)
+        # Three groups with their sums; single lines only for units (and
+        # for a crate that is none of the three).
+        self.assertIn("CLOSURE-MEMBERS count=1", self.stdout)
+        self.assertIn("INTERNAL-TOOLS count=1", self.stdout)
+        self.assertNotIn("crate=fx-e", self.stdout)
+        self.assertNotIn("crate=fx-t", self.stdout)
         self.assertIn("UNCOVERED crate=fx-g version=0.5.0", self.stdout)
         self.assertNotIn("crate=fx-a ", self.stdout)
-        self.assertEqual([c["name"] for c in step.uncovered(self.root, UNITS, exempt={})], ["fx-g"])
-        self.assertEqual(step.uncovered(self.root, UNITS, exempt={"fx-g": "a lab"}), [])
+        self.assertEqual([c["name"] for c in step.uncovered(self.root, UNITS)], ["fx-b-h", "fx-g"])
+
+    def test_a_crate_under_a_units_directory_that_it_does_not_link_is_uncovered(self):
+        # Lying under b/ is not being built into b.
+        self.assertIn("UNCOVERED crate=fx-b-h version=0.7.0", self.stdout)
+
+    def test_a_crate_declares_itself_an_internal_tool(self):
+        rows = {r["name"]: r["kind"] for r in step.accounting(self.root, UNITS, step.unit_closures(self.root, UNITS))}
+        self.assertEqual(rows["fx-t"], "internal")
+        self.assertEqual(rows["fx-e"], "closure")
+        self.assertIsNone(rows["fx-g"])
+
+    def test_a_unit_new_since_the_tag_is_kept_and_says_so(self):
+        self.assertEqual((self.unit("n")["from"], self.unit("n")["to"]), ("0.9.0", "0.9.0"))
+        self.assertIn("KEPT unit=n version=0.9.0", self.stdout)
+        self.assertIn("(new since v0.2.0)", self.stdout)
+
+    def test_each_raised_unit_names_the_path_that_changed(self):
+        self.assertRegex(self.stdout, r"RAISED unit=b from=0\.1\.0 to=0\.1\.1 .*\(closure changed: b/src/lib\.rs\)")
+        self.assertRegex(self.stdout, r"RAISED unit=f from=0\.4\.0 to=0\.4\.1 .*\(closure changed: a/src/lib\.rs\)")
+        self.assertIn("UNITS count=5 raised=3 kept=2", self.stdout)
+
+    def test_a_stale_entry_at_the_runs_own_path_is_cleared(self):
+        # A run killed before its `finally` leaves `<out>/tree` registered
+        # with no directory; the next run with the same --out must work,
+        # and must not touch the foreign stale entry.
+        again = Path(self.tmp.name) / "again"
+        sh(self.root, "git", "worktree", "add", "-q", "--detach", str(again / "tree"), "HEAD")
+        shutil.rmtree(again / "tree")
+        step.run(self.root, "0.3.0", "v0.2.0", again, UNITS, code_unit="c", out=io.StringIO())
+        listed = sh(self.root, "git", "worktree", "list", "--porcelain")
+        self.assertIn(str(Path(self.tmp.name).resolve() / "stale"), listed)
+        self.assertNotIn(str((again / "tree").resolve()), listed)
 
     def test_the_tree_gets_its_plain_version(self):
         ws = self.unit(step.WORKSPACE)
@@ -228,27 +272,26 @@ class DryRun(unittest.TestCase):
         record = {"unit": "d", "changed": True, "base": None, "head": "0.0.1"}
         self.assertEqual(step.target(record, "0.3.0"), "0.0.1")
 
-    def test_the_android_code_grows_with_a_raised_unit(self):
+    def test_the_android_code_moves_with_the_version_and_only_with_it(self):
+        # A unit's numbers move together or not at all (E39).
         record = {"unit": "c", "changed": True, "base": "0.2.0", "head": "0.2.0", "base_code": 7, "head_code": 7}
-        self.assertEqual(step.target_code(record), 8)
+        record["to"] = step.target(record, "0.3.0")
+        self.assertEqual((record["to"], step.target_code(record)), ("0.2.1", 8))
         record.update(head_code=9)
-        self.assertEqual(step.target_code(record), 9)
-        record.update(changed=False, head_code=7)
-        self.assertEqual(step.target_code(record), 7)
+        self.assertEqual(step.target_code(record), 10)
+        # Already raised since the tag: the version is kept, so is the code.
+        record = {"unit": "c", "changed": True, "base": "0.2.0", "head": "0.2.3", "base_code": 7, "head_code": 7}
+        record["to"] = step.target(record, "0.3.0")
+        self.assertEqual((record["to"], step.target_code(record)), ("0.2.3", 7))
+        record = {"unit": "c", "changed": False, "base": "0.2.0", "head": "0.2.0", "base_code": 7, "head_code": 7}
+        record["to"] = step.target(record, "0.3.0")
+        self.assertEqual((record["to"], step.target_code(record)), ("0.2.0", 7))
 
-    def test_a_tag_without_a_version_code_moves_the_code(self):
-        # The tag cannot show that the code grew, so it grows: one step too
-        # many costs nothing, one too few and Android refuses the update.
-        record = {"unit": "c", "changed": True, "base": None, "head": "0.2.0", "base_code": None, "head_code": 23}
-        self.assertEqual(step.target_code(record), 24)
-        record.update(head_code=None)
-        self.assertEqual(step.target_code(record), 1)
-        record.update(changed=False, head_code=23)
-        self.assertEqual(step.target_code(record), 23)
-        # bump-touched answers from the same rule.
-        self.assertEqual(step.bt.next_android_code(True, 23, None), 24)
-        self.assertEqual(step.bt.next_android_code(True, 9, 7), 9)
-        self.assertEqual(step.bt.next_android_code(True, 7, 7), 8)
+    def test_a_unit_new_since_the_tag_keeps_its_code(self):
+        # loquax-android did not exist at v0.9.0: neither number moves.
+        record = {"unit": "c", "changed": True, "base": None, "head": "0.1.22", "base_code": None, "head_code": 23}
+        record["to"] = step.target(record, "0.10.0")
+        self.assertEqual((record["to"], step.target_code(record)), ("0.1.22", 23))
 
     def test_a_version_that_is_not_plain_is_refused(self):
         with self.assertRaises(step.Failure):
@@ -272,6 +315,38 @@ class DryRun(unittest.TestCase):
             self.assertIn("# the window\n", (tree / "Cargo.toml").read_text())
         finally:
             sh(self.root, "git", "worktree", "remove", "--force", str(tree))
+
+
+class RootLock(unittest.TestCase):
+    """A registry or git package moving in the root Cargo.lock is a change
+    of every root-workspace unit; a path crate's version moving there (what
+    every landing's bump does) is not."""
+
+    REG = (
+        '\n[[package]]\nname = "fx-reg"\nversion = "{}"\n'
+        'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+    )
+
+    def test_a_registry_move_in_the_root_lock_raises_a_root_unit(self):
+        with tempfile.TemporaryDirectory(prefix="version-step-lock-") as tmp:
+            root = fixture(tmp)
+            # The closures first: cargo would drop the made-up package.
+            closures = step.unit_closures(root, UNITS)
+            self.assertIn("Cargo.lock", closures["b"])
+            lock = root / "Cargo.lock"
+            write(lock, lock.read_text() + self.REG.format("1.0.0"))
+            commit(root, "lock: a registry package")
+            sh(root, "git", "tag", "lockbase")
+            write(lock, lock.read_text().replace('"1.0.0"', '"1.0.1"'))
+            commit(root, "lock: the registry package moves")
+            records = {r["unit"]: r for r in step.bt.survey(root, "lockbase", UNITS, "c", paths_of=closures)}
+            self.assertTrue(records["b"]["changed"])
+            self.assertEqual(step.target(records["b"], "0.3.0"), "0.1.1")
+            self.assertTrue(step.bt.changed(root, "lockbase", closures["f"]))
+            sh(root, "git", "tag", "lockbase2")
+            write(lock, lock.read_text().replace('"0.3.0-dev.4"', '"0.3.0-dev.5"'))
+            commit(root, "lock: a path crate's version moves")
+            self.assertFalse(step.bt.changed(root, "lockbase2", closures["b"]))
 
 
 class RealTree(unittest.TestCase):

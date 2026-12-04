@@ -12,6 +12,11 @@ publish = false
 # `.cargo/config.toml` sets the target and the linker script.
 [workspace]
 
+# Built here, never published: a bare measurement image for the map filler, flashed by hand. The version step never raises it
+# (scripts/version-step.py, the three kinds of crate).
+[package.metadata.leviculum]
+internal-tool = true
+
 [dependencies]
 leviculum-mapfill = { path = ".." }
 embedded-graphics = "0.8"

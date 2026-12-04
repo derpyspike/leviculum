@@ -6,4 +6,9 @@ authors = ["Lew Palm"]
 license = "AGPL-3.0-or-later"
 description = "PCF8563 real-time clock register codec: BCD time registers, voltage-low and century bits, unix seconds for 2000-2199. Host-testable"
 
+# Built here, never published: a codec no firmware links yet; once one does, it is a closure member and this key goes. The version step never raises it
+# (scripts/version-step.py, the three kinds of crate).
+[package.metadata.leviculum]
+internal-tool = true
+
 [dependencies]

@@ -12,6 +12,11 @@ description = "The embedded heaps on the host: run the M9's real workload under 
 # A measurement harness, not a library anything ships.
 publish = false
 
+# Built here, never published: a host lab for the boards' allocator choices. The version step never raises it
+# (scripts/version-step.py, the three kinds of crate).
+[package.metadata.leviculum]
+internal-tool = true
+
 [dependencies]
 # The two allocators the firmware has linked (leviculum-esp/src/lib.rs):
 # llff (embedded-alloc's, linked_list_allocator inside) before 1569, rlsf

@@ -7,6 +7,11 @@ license = "AGPL-3.0-or-later"
 publish = false
 description = "Spike (#384): the same acceptance suite run over both candidate stores on one simulated nRF52840 flash"
 
+# Built here, never published: the spike that compared the two candidate stores. The version step never raises it
+# (scripts/version-step.py, the three kinds of crate).
+[package.metadata.leviculum]
+internal-tool = true
+
 [dependencies]
 # The candidate we wrote, and the simulated part both candidates run on.
 # `sim` explicitly: the feature exists so a downstream test can have the
