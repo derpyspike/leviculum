@@ -172,26 +172,33 @@ def sourced_packages(text):
     return {(p["name"], p["version"], p["source"]) for p in packages if "source" in p}
 
 
-def changed(root, base, paths):
-    """Whether any file under `paths` changed since `base`.
+def first_change(root, base, paths):
+    """The first file under `paths` that changed since `base`, or None.
 
-    A Cargo.lock counts only when a registry or git package in it moved.
-    The bump itself rewrites the version of every path crate a lock names
-    (the firmware's lock names leviculum-core), and counting that would
-    make a core change move the firmware's version too, then the next
-    landing's lock refresh move it again."""
+    A path is a directory, or a Cargo.lock named as a file (the version
+    step puts a unit's workspace lock into its closure). A Cargo.lock
+    counts only when a registry or git package in it moved. The bump itself
+    rewrites the version of every path crate a lock names (the firmware's
+    lock names leviculum-core), and counting that would make a core change
+    move the firmware's version too, then the next landing's lock refresh
+    move it again."""
     if not paths:
-        return False
+        return None
     # A trailing slash: `loquax` must not take `loquax-android/` with it.
-    specs = [p.rstrip("/") + "/" for p in paths]
+    specs = [p if Path(p).name == "Cargo.lock" else p.rstrip("/") + "/" for p in paths]
     proc = git(root, "diff", "--name-only", f"{base}..HEAD", "--", *specs)
     for name in proc.stdout.split():
         if Path(name).name != "Cargo.lock":
-            return True
+            return name
         head = (root / name).read_text() if (root / name).exists() else None
         if sourced_packages(show(root, base, name)) != sourced_packages(head):
-            return True
-    return False
+            return name
+    return None
+
+
+def changed(root, base, paths):
+    """Whether any file under `paths` changed since `base` (first_change)."""
+    return first_change(root, base, paths) is not None
 
 
 def survey(root, base, own_units, code_unit=ANDROID_CODE_UNIT, extra_paths=EXTRA_PATHS, paths_of=None):
@@ -207,7 +214,8 @@ def survey(root, base, own_units, code_unit=ANDROID_CODE_UNIT, extra_paths=EXTRA
         base_text = show(root, base, manifest)
         head_version = section_version(head_text, section)
         base_version = section_version(base_text, section) if base_text else None
-        touched = changed(root, base, paths)
+        first = first_change(root, base, paths)
+        touched = first is not None
         # A unit new since the base has no older version to be newer than.
         owed = touched and base_version is not None and head_version == base_version
         record = {
@@ -215,6 +223,7 @@ def survey(root, base, own_units, code_unit=ANDROID_CODE_UNIT, extra_paths=EXTRA
             "manifest": manifest,
             "section": section,
             "changed": touched,
+            "first_change": first,
             "base": base_version,
             "head": head_version,
             "owed": owed,
@@ -224,7 +233,8 @@ def survey(root, base, own_units, code_unit=ANDROID_CODE_UNIT, extra_paths=EXTRA
             head_code = android_code(head_text)
             record["base_code"] = base_code
             record["head_code"] = head_code
-            if touched and base_code is not None and (head_code or 0) <= base_code:
+            # The bump's own rule decides whether the code is owed.
+            if next_android_code(touched, head_code, base_code) != head_code:
                 record["owed"] = True
         records.append(record)
     return records
@@ -570,6 +580,18 @@ def selftest():
         _write(root / "c" / "Cargo.toml", c_text.replace("version-code = 5", "version-code = 4"))
         _commit(root, env_git, "code back")
         expect("code not grown is owed", {r["unit"]: r["owed"] for r in survey(root, "base", units_fx, "c")}["c"], True)
+
+        # A base whose code unit has no version-code cannot show growth: the
+        # guard owes the code exactly when the bump would move it.
+        _write(root / "c" / "Cargo.toml", c_text.replace("\n[package.metadata.android]\nversion-code = 5\n", ""))
+        _commit(root, env_git, "c without a code")
+        subprocess.run(["git", "tag", "-f", "nocodebase"], cwd=root, check=True, capture_output=True)
+        _write(root / "c" / "Cargo.toml", c_text.replace('"0.2.1"', '"0.2.2"'))
+        _write(root / "c" / "src" / "lib.rs", "pub fn c2() {}\n")
+        _commit(root, env_git, "c work, a newer version and a code")
+        buf = io.StringIO()
+        expect("a base without a code owes it", run(root, "nocodebase", "check", units_fx, "c", out=buf), 1)
+        expect("OWED c against a base without a code", "OWED unit=c base_version=0.2.1 head_version=0.2.2 code=5 base_code=None" in buf.getvalue(), True)
 
         expect("unresolvable base in check mode", run(root, "no-such-rev", "check", units_fx, out=sink), 0)
 
