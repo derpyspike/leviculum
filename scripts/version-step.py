@@ -97,7 +97,7 @@ def target_code(record):
 # artefact builds, each with the line that says so. The reviewer decides
 # an entry; the selftest's real-tree case refuses a crate missing here.
 NOT_ARTEFACTS = {
-    "leviculum-heap-lab": "a host lab linked by nothing (leviculum-heap-lab/Cargo.toml:3-4)",
+    "leviculum-heap-lab": "a host lab linked by nothing (leviculum-heap-lab/Cargo.toml#package)",
 }
 
 
