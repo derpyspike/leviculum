@@ -194,10 +194,15 @@ def changed(root, base, paths):
     return False
 
 
-def survey(root, base, own_units, code_unit=ANDROID_CODE_UNIT, extra_paths=EXTRA_PATHS):
-    """One record per unit: changed, versions at base and HEAD, owed."""
+def survey(root, base, own_units, code_unit=ANDROID_CODE_UNIT, extra_paths=EXTRA_PATHS, paths_of=None):
+    """One record per unit: changed, versions at base and HEAD, owed.
+
+    `paths_of` maps a unit to the paths its change is read from instead of
+    its own (the version step passes each unit's build closure)."""
     records = []
     for name, manifest, section, paths in units(root, own_units, extra_paths):
+        if paths_of is not None:
+            paths = paths_of[name]
         head_text = (root / manifest).read_text()
         base_text = show(root, base, manifest)
         head_version = section_version(head_text, section)

@@ -9,6 +9,12 @@ a patch and the draft notes into `--out`, removes the worktree and prints a
 summary. It tags nothing, commits nothing, pushes nothing, and the real
 tree, its index and its worktree list are as they were.
 
+A unit is what a user installs or flashes. Every other crate with a
+number of its own is named in the summary: NOT-A-UNIT when its directory
+lies in a unit's build closure (a library inside an artefact, raised with
+it), UNCOVERED when no unit builds it, which the selftest's real-tree case
+refuses.
+
 What moves:
 
   * the tree (the workspace's `[workspace.package] version`) gets the
@@ -16,8 +22,12 @@ What moves:
     suffix goes;
   * a unit of its own (the list and the paths a unit answers for are
     bump-touched.py's OWN_UNITS and EXTRA_PATHS, one list for both) gets
-    its next patch number when files under it changed since the tag and it
-    still carries the tag's number. A unit already raised since the tag
+    its next patch number when a file in its build closure changed since
+    the tag and it still carries the tag's number. The build closure is
+    the unit's own directory and that of every local crate it builds in
+    (normal and build dependencies, not dev ones), from `cargo metadata`:
+    a firmware whose leviculum-core moved is a new binary (decision E36).
+    A Cargo.lock counts only when a registry or git package in it moved. A unit already raised since the tag
     (bump-touched raises at every landing until the slice removes it), or
     new since the tag, keeps its number: a version never goes backwards;
   * loquax-android's version-code grows by one under the same rule;
@@ -41,9 +51,11 @@ git failure).
 
 import argparse
 import importlib.util
+import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -82,8 +94,114 @@ def target_code(record):
     return head
 
 
-def unit_paths(root, own_units, extra_paths):
-    return {name: paths for name, _, _, paths in bt.units(root, own_units, extra_paths)}
+# Crates with a number of their own that are no artefact and that no
+# artefact builds, each with the line that says so. The reviewer decides
+# an entry; the selftest's real-tree case refuses a crate missing here.
+NOT_ARTEFACTS = {
+    "leviculum-heap-lab": "a host lab linked by nothing (leviculum-heap-lab/Cargo.toml:3-4)",
+}
+
+
+def _metadata(root, crate_dir, cache):
+    """`cargo metadata` of the workspace `crate_dir` belongs to, cached by
+    that workspace's members."""
+    if crate_dir not in cache:
+        proc = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--offline", "--all-features"]
+            + ["--manifest-path", str(root / crate_dir / "Cargo.toml")],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise Failure(f"cargo metadata in {crate_dir}: {proc.stderr.strip()}")
+        meta = json.loads(proc.stdout)
+        packages = {p["id"]: p for p in meta["packages"]}
+        for member in meta["workspace_members"]:
+            cache[_rel(root, packages[member])] = meta
+        cache.setdefault(crate_dir, meta)
+    return cache[crate_dir]
+
+
+def _rel(root, package):
+    crate_dir = Path(package["manifest_path"]).parent.resolve()
+    try:
+        return crate_dir.relative_to(Path(root).resolve()).as_posix()
+    except ValueError as error:
+        raise Failure(f"{package['name']} lies outside the tree: {crate_dir}") from error
+
+
+def closure(root, paths, cache=None):
+    """The directories of the build closure of the crates at `paths`: each
+    path, and every local crate (no registry or git source) reached by a
+    normal or build dependency. Dev dependencies build no artefact. All
+    features are on: a board image enables features the default leaves out
+    (leviculum-nrf's GNSS links vendor/nmea0183), and a closure too wide
+    raises a number once too often, never one too few."""
+    root = Path(root)
+    cache = {} if cache is None else cache
+    dirs = set()
+    for path in paths:
+        path = path.rstrip("/")
+        dirs.add(path)
+        if not (root / path / "Cargo.toml").exists():
+            continue
+        meta = _metadata(root, path, cache)
+        packages = {p["id"]: p for p in meta["packages"]}
+        nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+        todo = [i for i, p in packages.items() if p["source"] is None and _rel(root, p) == path]
+        seen = set(todo)
+        while todo:
+            for dep in nodes[todo.pop()]["deps"]:
+                if dep["pkg"] in seen or all(k["kind"] == "dev" for k in dep["dep_kinds"]):
+                    continue
+                seen.add(dep["pkg"])
+                todo.append(dep["pkg"])
+        dirs |= {_rel(root, packages[i]) for i in seen if packages[i]["source"] is None}
+    return dirs
+
+
+def unit_closures(root, own_units, extra_paths=bt.EXTRA_PATHS):
+    """{unit: sorted build-closure paths}, the workspace unit first."""
+    cache = {}
+    return {name: sorted(closure(root, paths, cache)) for name, _, _, paths in bt.units(root, own_units, extra_paths)}
+
+
+def _inside(path, dirs):
+    return any(path == d or path.startswith(d + "/") for d in dirs)
+
+
+def own_numbered_crates(root, own_units):
+    """[{name, version, dir}] of every tracked crate with a version of its
+    own (not `version.workspace`) that is not a unit's crate."""
+    unit_dirs = {crate_dir for _, crate_dir in own_units}
+    tracked = git(root, "ls-files", "--", "Cargo.toml", "*/Cargo.toml").stdout.split()
+    crates = []
+    for manifest in tracked:
+        package = tomllib.loads((Path(root) / manifest).read_text()).get("package", {})
+        crate_dir = str(Path(manifest).parent)
+        if isinstance(package.get("version"), str) and crate_dir not in unit_dirs:
+            crates.append({"name": package["name"], "version": package["version"], "dir": crate_dir})
+    return crates
+
+
+def accounting(root, own_units, closures, exempt=NOT_ARTEFACTS):
+    """Every crate of `own_numbered_crates` with the units whose build
+    closure holds it, or the reason it is no artefact."""
+    rows = []
+    for crate in own_numbered_crates(root, own_units):
+        holders = [name for name, dirs in closures.items() if _inside(crate["dir"], dirs)]
+        # Built in, or only lying under a crate directory that is (a fuzz
+        # crate, a spike): its files count for those units either way.
+        linked = any(crate["dir"] in closures[name] for name in holders)
+        rows.append({**crate, "units": holders, "linked": linked, "exempt": exempt.get(crate["name"])})
+    return rows
+
+
+def uncovered(root, own_units, extra_paths=bt.EXTRA_PATHS, exempt=NOT_ARTEFACTS):
+    """The crates no version step raises: a number of their own, no unit,
+    in no unit's build closure, and not named in `exempt`."""
+    closures = unit_closures(Path(root), own_units, extra_paths)
+    return [r for r in accounting(root, own_units, closures, exempt) if not r["units"] and not r["exempt"]]
 
 
 def specs(paths):
@@ -179,16 +297,17 @@ def run(
     tree = out_dir / "tree"
     git(root, "worktree", "add", "-q", "--detach", str(tree), "HEAD")
     try:
-        records = bt.survey(tree, since, own_units, code_unit, extra_paths)
+        closures = unit_closures(tree, own_units, extra_paths)
+        records = bt.survey(tree, since, own_units, code_unit, extra_paths, paths_of=closures)
         for record in records:
             record["to"] = target(record, version)
             if record["unit"] == code_unit:
                 record["code_to"] = target_code(record)
         apply(tree, records, code_unit)
         patch = git(tree, "diff", "--binary", "HEAD").stdout
-        paths = unit_paths(tree, own_units, extra_paths)
-        per_unit = {r["unit"]: commits(tree, since, paths[r["unit"]]) for r in records}
+        per_unit = {r["unit"]: commits(tree, since, closures[r["unit"]]) for r in records}
         everything = commits(tree, since)
+        crates = accounting(tree, own_units, closures)
     finally:
         # Only the worktree this run added, by its path: `git worktree
         # prune` would also drop other worktrees' stale entries.
@@ -213,6 +332,15 @@ def run(
                 why = "new since the tag" if r["base"] is None else f"already raised since the tag's {r['base']}"
             print(f"KEPT unit={r['unit']} version={r['head']}{code} commits={count} ({why})", file=out)
         units.append({"unit": r["unit"], "from": r["head"], "to": r["to"], "commits": count})
+    for c in crates:
+        if c["units"]:
+            where = "in" if c["linked"] else "under a directory of"
+            why = f"{where} the build closure of {','.join(c['units'])}"
+            print(f"NOT-A-UNIT crate={c['name']} version={c['version']} ({why})", file=out)
+        elif c["exempt"]:
+            print(f"NOT-A-UNIT crate={c['name']} version={c['version']} (no artefact: {c['exempt']})", file=out)
+        else:
+            print(f"UNCOVERED crate={c['name']} version={c['version']} (no unit builds it)", file=out)
     bare = sum(1 for _, _, texts in everything if not texts)
     print(f"commits={len(everything)} without_changelog_line={bare}", file=out)
     print(f"patch: {patch_path}", file=out)
