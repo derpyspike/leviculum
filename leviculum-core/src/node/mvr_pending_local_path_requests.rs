@@ -629,3 +629,107 @@ fn client_hosted_destination_keeps_the_response_grace() {
          answer serves the requester"
     );
 }
+
+/// What one path request for the client-hosted destination puts on the
+/// requesting interface when the client answers `response_after_ms` after
+/// the request (`None`: never). Drive: request on `net` at t0, the client's
+/// fresh PATH_RESPONSE at t0 + `response_after_ms` if it falls before the
+/// grace, a scheduler tick at exactly t0 + `PATH_REQUEST_GRACE_MS` (where
+/// the cached answer is due), the response if it falls after, then ticks at
+/// +10 ms and +5 s. Returns the emission timestamps of every announce for
+/// the destination reaching `net`, and the pending count read right after
+/// the grace tick.
+fn one_request_with_client_answer_at(response_after_ms: Option<u64>) -> (Vec<u64>, usize) {
+    let (mut node, net, client) = make_shared_instance(true);
+    let dest = make_client_destination();
+    let dest_hash = dest.hash().into_bytes();
+    register_client_destination(&mut node, client, &dest);
+
+    let mut actions: Vec<Action> = Vec::new();
+    let t0 = node.transport().clock().now_ms();
+    let out = node.handle_packet(InterfaceId(net), &make_path_request(&dest_hash, 0xE1));
+    actions.extend(out.actions);
+    assert_eq!(node.transport().pending_local_path_request_count(), 1);
+
+    let fresh = make_client_announce(&dest, FRESH_EMISSION_SECS, PacketContext::PathResponse);
+    let early = response_after_ms.filter(|d| *d < PATH_REQUEST_GRACE_MS);
+    let late = response_after_ms.filter(|d| *d >= PATH_REQUEST_GRACE_MS);
+
+    if let Some(d) = early {
+        node.transport().clock().set(t0 + d);
+        let out = node.handle_packet(InterfaceId(client), &fresh);
+        actions.extend(out.actions);
+    }
+
+    node.transport().clock().set(t0 + PATH_REQUEST_GRACE_MS);
+    let out = node.handle_timeout();
+    actions.extend(out.actions);
+    let pending_after_grace = node.transport().pending_local_path_request_count();
+
+    if let Some(d) = late {
+        node.transport().clock().set(t0 + d);
+        let out = node.handle_packet(InterfaceId(client), &fresh);
+        actions.extend(out.actions);
+    }
+
+    for delta in [10, 5_000] {
+        let now = node.transport().clock().now_ms();
+        node.transport().clock().set(now + delta);
+        let out = node.handle_timeout();
+        actions.extend(out.actions);
+    }
+
+    (
+        emissions_reaching(&actions, net, &dest_hash),
+        pending_after_grace,
+    )
+}
+
+/// LV-1251 O1: one path request gets at most one announce of the
+/// destination toward the requesting interface. The client's fresh answer
+/// may only REPLACE the cached answer while that one is unsent; once the
+/// cached answer went out at the grace, the pending entry is consumed and a
+/// client answer one millisecond later adds nothing. Our own client waits
+/// the same grace before answering (`node/mod.rs`, Block A), so its answer
+/// reaches the daemon one IPC round trip after the cached one by
+/// construction; before the fix it left as a second, all-interface
+/// broadcast (`[5000, 6000]`).
+#[test]
+fn a_client_answer_after_the_cached_answer_adds_no_second_announce() {
+    let (emissions, pending_after_grace) =
+        one_request_with_client_answer_at(Some(PATH_REQUEST_GRACE_MS + 1));
+    assert_eq!(
+        emissions,
+        std::vec![CACHED_EMISSION_SECS],
+        "one request, one announce toward the requester: the cached answer \
+         already went out, the late client answer must not follow it"
+    );
+    assert_eq!(
+        pending_after_grace, 0,
+        "the cached answer going out consumes the pending entry"
+    );
+}
+
+/// LV-1251 O1 control: the client answers one millisecond before the cached
+/// answer is due. Exactly one announce, the fresh one (#171 displacement).
+#[test]
+fn a_client_answer_just_inside_the_grace_replaces_the_cached_answer() {
+    let (emissions, _) = one_request_with_client_answer_at(Some(PATH_REQUEST_GRACE_MS - 1));
+    assert_eq!(emissions, std::vec![FRESH_EMISSION_SECS]);
+}
+
+/// LV-1251 O1 control: the client never answers. Exactly one announce, the
+/// cached one.
+#[test]
+fn a_silent_client_leaves_exactly_the_cached_answer() {
+    let (emissions, _) = one_request_with_client_answer_at(None);
+    assert_eq!(emissions, std::vec![CACHED_EMISSION_SECS]);
+}
+
+/// LV-1251 O1 control: the client answers 50 ms after the request, the
+/// timing of the #171 tests. Exactly one announce, the fresh one.
+#[test]
+fn a_client_answer_at_fifty_ms_replaces_the_cached_answer() {
+    let (emissions, _) = one_request_with_client_answer_at(Some(50));
+    assert_eq!(emissions, std::vec![FRESH_EMISSION_SECS]);
+}
