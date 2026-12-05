@@ -391,13 +391,13 @@ fn non_transport_full_chain_serves_fresh_response_to_requester() {
     );
 }
 
-/// Adverse case: the client never answers. The pending entry must expire
-/// instead of leaking (deliberate bounded-map deviation, see
-/// `PENDING_LOCAL_PR_EXPIRY_MS`; the reference culls only on interface
-/// departure, Transport.py:645-655), and the requester still gets the
-/// cached answer at the grace — today's behaviour as graceful fallback.
+/// Adverse case: the client never answers. The requester still gets the
+/// cached answer at the grace (graceful fallback), and that answer going
+/// out consumes the pending entry (LV-1251). The expiry of an entry no
+/// answer consumes is pinned on the non-transport instance below, where no
+/// cached answer exists.
 #[test]
-fn pending_entry_expires_and_cache_answers_when_client_is_silent() {
+fn cache_answers_and_consumes_the_entry_when_client_is_silent() {
     let (mut node, net, client) = make_shared_instance(true);
     let dest = make_client_destination();
     let dest_hash = dest.hash().into_bytes();
@@ -419,14 +419,45 @@ fn pending_entry_expires_and_cache_answers_when_client_is_silent() {
         "with the client silent, the cached copy must still answer at the \
          grace (fallback); emissions: {emissions:?}"
     );
+    // One path request gets at most one announce toward the requester
+    // (LV-1251). The client's fresh answer may only replace a cached answer
+    // that is still unsent; once the cached answer went out, a late fresh
+    // answer would be a second announce on every interface, so the entry
+    // that would have forwarded it is consumed by the cached answer.
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        0,
+        "the cached answer going out consumes the pending entry: a late \
+         fresh response must not follow it as a second announce"
+    );
+}
+
+/// Adverse case on the stock `rnsd` drop-in configuration: transport off,
+/// so no cached answer exists to consume the entry, and the client never
+/// answers. The pending entry must expire instead of leaking (deliberate
+/// bounded-map deviation, see `PENDING_LOCAL_PR_EXPIRY_MS`; the reference
+/// culls only on interface departure, Transport.py:645-655).
+#[test]
+fn unanswered_pending_entry_expires_without_transport() {
+    let (mut node, net, client) = make_shared_instance(false);
+    let dest = make_client_destination();
+    let dest_hash = dest.hash().into_bytes();
+    register_client_destination(&mut node, client, &dest);
+
+    let _ = node.handle_packet(InterfaceId(net), &make_path_request(&dest_hash, 0xC9));
+    assert_eq!(node.transport().pending_local_path_request_count(), 1);
+
+    let now = node.transport().clock().now_ms();
+    node.transport()
+        .clock()
+        .set(now + PATH_REQUEST_GRACE_MS + 100);
+    let _ = node.handle_timeout();
     assert_eq!(
         node.transport().pending_local_path_request_count(),
         1,
-        "the pending entry outlives the cached fallback answer — the fresh \
-         response may still arrive and supersede it at the requester"
+        "control: without transport nothing answers, the entry is held"
     );
 
-    // ... and the entry expires instead of leaking.
     let now = node.transport().clock().now_ms();
     node.transport()
         .clock()

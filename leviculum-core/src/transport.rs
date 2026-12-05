@@ -3578,8 +3578,9 @@ pub struct Transport<C: Clock, S: Storage> {
     /// `Transport.pending_local_path_requests`, Transport.py:2926-2936).
     /// Keyed by destination hash; value = (requesting interface, expiry ms).
     /// Consumed in `handle_announce` when the client's PATH_RESPONSE
-    /// arrives (Transport.py:1910-1930). Removal paths: consumption,
-    /// requesting-interface departure (handle_interface_down, mirroring
+    /// arrives (Transport.py:1910-1930). Removal paths: consumption, the
+    /// cached targeted answer to that interface going out (LV-1251: one
+    /// announce per request), requesting-interface departure (handle_interface_down, mirroring
     /// Transport.py:645-655), and the `PENDING_LOCAL_PR_EXPIRY_MS` time
     /// bound in `poll` (deliberate bounded-map deviation, see the constant).
     pending_local_path_requests: BTreeMap<[u8; TRUNCATED_HASHBYTES], (usize, u64)>,
@@ -13707,6 +13708,18 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             // skip is our own next hop's for this destination
                             // (leviculum#854, split horizon).
                             self.push_announce(target_iface, &dest_hash, buf[..len].to_vec());
+                            // LV-1251: one path request gets at most one
+                            // announce toward its interface. The client's
+                            // fresh answer (#171) may replace this one only
+                            // while it is unsent; now it is sent, so the
+                            // pending entry for this requester is consumed.
+                            if self
+                                .pending_local_path_requests
+                                .get(&dest_hash)
+                                .is_some_and(|(iface, _)| *iface == target_iface)
+                            {
+                                self.pending_local_path_requests.remove(&dest_hash);
+                            }
                             // Python records sent_announce() at transmit time for
                             // every announce, including targeted path responses
                             // (Transport.py:1323), so they count toward
