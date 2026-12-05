@@ -8135,9 +8135,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             // Immediate one-shot forward of the client's
                             // fresh PATH_RESPONSE (Transport.py:1917,
                             // `retransmit_timeout = now`). Displaces the
-                            // UNSENT cached entry case 2b scheduled, so the
-                            // requester gets the fresh data. Only inside the
-                            // grace: a sent cached answer consumed it (LV-1251).
+                            // cached entry case 2b scheduled. When it may is
+                            // stated once, in the #171 comment in
+                            // `handle_path_request`.
                             Some(now)
                         } else if should_rebroadcast && from_local {
                             // "If the announce is from a local client, it is
@@ -12858,18 +12858,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // (Transport.py:2978-2981). We keep the full grace there,
                 // because that is the case where the destination's own host
                 // may answer for itself: #171 forwards the request to that
-                // client. A client that answers at once (Python-RNS,
-                // Transport.py:2940) still displaces this cached entry inside
-                // the grace, so the requester learns the current emission
-                // timestamp instead of the cached one. A leviculum client
-                // waits the same grace before answering (node/mod.rs, Block
-                // A), so its answer arrives after this cached answer went out,
-                // and since LV-1251 that answer is dropped: the requester of a
-                // leviculum-hosted destination gets only the cached copy (old
-                // emission timestamp, app_data and ratchet), one grace later
-                // than the reference would send it. LV-1319 is the open
-                // decision. Pinned with the full argument in
-                // `node/mvr_pending_local_path_requests.rs`
+                // client. When that client's answer replaces this cached one
+                // is stated once, in the #171 comment below in this function.
+                // Pinned in `node/mvr_pending_local_path_requests.rs`
                 // (`client_hosted_destination_keeps_the_response_grace`).
                 let grace = if mode == InterfaceMode::Roaming {
                     PATH_REQUEST_GRACE_MS + crate::constants::PATH_REQUEST_RG_MS
@@ -12954,16 +12945,29 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // answered, so the pending entry recorded at :2926-2932
                 // never fires there and the requester keeps stale data for
                 // the path lifetime. The forward is byte-identical to the
-                // reference's non-transport local-client forward. Only a
-                // client answering inside the grace (Python-RNS answers at
-                // once, Transport.py:2940) displaces the cached entry above
-                // with its fresh PATH_RESPONSE, and only there is the gain.
-                // A leviculum client answers after the grace (node/mod.rs,
-                // Block A); since LV-1251 that answer is dropped, so the
-                // requester of a leviculum-hosted destination gets only the
-                // cached copy. LV-1319 is the open decision. Argument pinned
-                // in `node/mvr_pending_local_path_requests.rs`
-                // (`client_hosted_destination_keeps_the_response_grace`).
+                // reference's non-transport local-client forward.
+                //
+                // When the client's fresh answer wins. This is the one
+                // authoritative statement; the #172 note above, the
+                // `retransmit_at_ms` note in `handle_announce_inner` and the
+                // tests in `node/mvr_pending_local_path_requests.rs` point
+                // here instead of restating it.
+                // - The client's fresh PATH_RESPONSE replaces the cached
+                //   answer only while no cached answer toward this requesting
+                //   interface has been SENT. Sending it consumes the pending
+                //   entry (LV-1251), and a client answer after that is
+                //   dropped.
+                // - A cached answer suppressed by duty hold or dropped at max
+                //   hops is not sent: the pending entry stays, and a later
+                //   client answer is still forwarded.
+                // - A Python-RNS client answers at once (Transport.py:2940),
+                //   inside the grace. A leviculum client answers after
+                //   PATH_REQUEST_GRACE_MS (node/mod.rs, Block A), so its
+                //   answer is lost only on a requesting interface with the
+                //   base grace. On a roaming-mode interface (grace =
+                //   PATH_REQUEST_GRACE_MS + PATH_REQUEST_RG_MS) it lands
+                //   inside the grace and replaces the cached answer.
+                // LV-1319 is the open decision for the base-grace case.
                 let hosting_client = self
                     .storage
                     .get_path(&requested_hash)
