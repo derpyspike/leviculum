@@ -349,6 +349,28 @@ class RootLock(unittest.TestCase):
             self.assertFalse(step.bt.changed(root, "lockbase2", closures["b"]))
 
 
+class Conflict(unittest.TestCase):
+    """A crate is exactly one of three: one that a unit links and that also
+    declares itself an internal tool is a conflict, not a closure member."""
+
+    def test_a_linked_crate_that_declares_itself_an_internal_tool_is_a_conflict(self):
+        with tempfile.TemporaryDirectory(prefix="version-step-conflict-") as tmp:
+            root = fixture(tmp)
+            manifest = root / "e" / "Cargo.toml"
+            write(manifest, manifest.read_text() + "\n[package.metadata.leviculum]\ninternal-tool = true\n")
+            commit(root, "e: declares itself an internal tool")
+            rows = {r["name"]: r for r in step.accounting(root, UNITS, step.unit_closures(root, UNITS))}
+            self.assertEqual(rows["fx-e"]["kind"], "conflict")
+            self.assertEqual(rows["fx-e"]["units"], ["f"])
+            self.assertIn("fx-e", [c["name"] for c in step.uncovered(root, UNITS)])
+            sink = io.StringIO()
+            step.run(root, "0.3.0", "v0.2.0", Path(tmp) / "out", UNITS, code_unit="c", out=sink)
+            self.assertIn(
+                "CONFLICT crate=fx-e version=0.6.0 (linked by f and declared an internal tool)", sink.getvalue()
+            )
+            self.assertIn("CLOSURE-MEMBERS count=0", sink.getvalue())
+
+
 class RealTree(unittest.TestCase):
     def test_every_crate_in_the_tree_is_a_unit_in_a_unit_or_the_trees(self):
         # A new crate with a number of its own that no artefact builds would

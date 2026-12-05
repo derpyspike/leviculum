@@ -26,7 +26,8 @@ tree and not from a list in this file:
     published, its number never raised.
 
 A crate with a number of its own that is none of the three is UNCOVERED,
-and the selftest's real-tree case refuses it. Lying under a unit's
+one that a unit links and that also carries the key is a CONFLICT, and the
+selftest's real-tree case refuses both. Lying under a unit's
 directory is not being built into it. The summary prints the units one per
 line, and the closure members and internal tools as two sums.
 
@@ -203,20 +204,26 @@ def own_numbered_crates(root, own_units):
 def accounting(root, own_units, closures):
     """Every crate of `own_numbered_crates` with its kind: "closure" when a
     unit builds it in, "internal" when it declares itself an internal tool,
-    None when it is neither."""
+    "conflict" when both hold (a crate is exactly one of the three, and a
+    stale key on a crate a unit came to link would hide that its number
+    ships), None when it is neither."""
     rows = []
     for crate in own_numbered_crates(root, own_units):
         holders = [name for name, dirs in closures.items() if crate["dir"] in dirs]
-        kind = "closure" if holders else "internal" if crate["internal"] else None
+        if holders and crate["internal"]:
+            kind = "conflict"
+        else:
+            kind = "closure" if holders else "internal" if crate["internal"] else None
         rows.append({**crate, "units": holders, "kind": kind})
     return rows
 
 
 def uncovered(root, own_units, extra_paths=bt.EXTRA_PATHS):
-    """The crates with a number of their own that are no unit, in no unit's
-    build closure, and not declared an internal tool."""
+    """The crates with a number of their own that are not exactly one of the
+    three: no unit, in no unit's build closure and not declared an internal
+    tool, or linked by a unit and declared an internal tool (a conflict)."""
     closures = unit_closures(Path(root), own_units, extra_paths)
-    return [r for r in accounting(root, own_units, closures) if r["kind"] is None]
+    return [r for r in accounting(root, own_units, closures) if r["kind"] in (None, "conflict")]
 
 
 def specs(paths):
@@ -364,6 +371,12 @@ def run(
     for c in crates:
         if c["kind"] is None:
             print(f"UNCOVERED crate={c['name']} version={c['version']} (no unit builds it, no internal-tool key)", file=out)
+        elif c["kind"] == "conflict":
+            linked = ", ".join(c["units"])
+            print(
+                f"CONFLICT crate={c['name']} version={c['version']} (linked by {linked} and declared an internal tool)",
+                file=out,
+            )
     bare = sum(1 for _, _, texts in everything if not texts)
     print(f"commits={len(everything)} without_changelog_line={bare}", file=out)
     print(f"patch: {patch_path}", file=out)
