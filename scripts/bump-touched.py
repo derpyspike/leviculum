@@ -233,8 +233,9 @@ def survey(root, base, own_units, code_unit=ANDROID_CODE_UNIT, extra_paths=EXTRA
             head_code = android_code(head_text)
             record["base_code"] = base_code
             record["head_code"] = head_code
+            record["code_floor"] = code_floor(root, base, manifest, base_code)
             # The bump's own rule decides whether the code is owed.
-            if next_android_code(touched, head_code, base_code) != head_code:
+            if next_android_code(touched, head_code, record["code_floor"]) != head_code:
                 record["owed"] = True
         records.append(record)
     return records
@@ -259,15 +260,34 @@ def next_version(version):
     raise Failure(f"cannot spell the next version after {version!r}")
 
 
+def code_floor(root, base, manifest, base_code):
+    """The code a changed code unit has to grow past: the base's, or, when
+    the base has none (before 1226 the Makefile held it, or the manifest did
+    not exist there), the first code a commit since the base shows. That
+    commit cannot itself have shown growth, and taking the first keeps the
+    floor where it was once the bump's own commit lands on top, so the
+    guard and the bump settle after one move. None when no commit since the
+    base carries a code."""
+    if base_code is not None:
+        return base_code
+    shas = git(root, "rev-list", "--reverse", f"{base}..HEAD", "--", manifest).stdout.split()
+    for sha in shas:
+        code = android_code(show(root, sha, manifest))
+        if code is not None:
+            return code
+    return None
+
+
 def next_android_code(changed, head_code, base_code):
     """The version-code `loquax-android` leaves with, for a landing and for
     the version step alike.
 
     Unchanged since the base, the code stays. Changed, it stays only when
     it already grew past the base's; otherwise it becomes one above the
-    larger of the two. A base without the field (before 1226 the Makefile
-    held it) cannot show growth, so the code moves: one step too many costs
-    nothing, one too few and Android refuses the update."""
+    larger of the two. Without a code to compare against the code moves:
+    one step too many costs nothing, one too few and Android refuses the
+    update. A landing passes `code_floor` as `base_code`, so a base without
+    the field still has a floor to grow past."""
     head = head_code or 0
     if changed and (base_code is None or head <= base_code):
         return max(head, base_code or 0) + 1
@@ -358,7 +378,7 @@ def bump(root, records, code_unit=ANDROID_CODE_UNIT, out=sys.stdout):
         if record["unit"] == code_unit:
             # An owed record is a changed one: next_android_code's rule.
             head_code = record["head_code"] or 0
-            code = next_android_code(True, head_code, record["base_code"])
+            code = next_android_code(True, head_code, record["code_floor"])
             if code != head_code:
                 text = set_android_code(text, code)
             line += f" code_from={head_code} code_to={code}"
@@ -592,6 +612,29 @@ def selftest():
         buf = io.StringIO()
         expect("a base without a code owes it", run(root, "nocodebase", "check", units_fx, "c", out=buf), 1)
         expect("OWED c against a base without a code", "OWED unit=c base_version=0.2.1 head_version=0.2.2 code=5 base_code=None" in buf.getvalue(), True)
+        # The bump settles it: the guard and the bump are a fixed point, the
+        # code moved exactly once.
+        run(root, "nocodebase", "bump", units_fx, "c", out=sink)
+        _commit(root, env_git, "c code against a base without one")
+        expect("a base without a code settles after the bump", run(root, "nocodebase", "check", units_fx, "c", out=sink), 0)
+        expect("c code moved once against a base without a code", android_code((root / "c" / "Cargo.toml").read_text()), 6)
+
+        # A base at which the code unit's manifest does not exist: the same.
+        c_now = (root / "c" / "Cargo.toml").read_text()
+        ws_text = (root / "Cargo.toml").read_text()
+        (root / "c" / "Cargo.toml").unlink()
+        _write(root / "Cargo.toml", ws_text.replace('members = ["a", "b", "c"]', 'members = ["a", "b"]'))
+        _commit(root, env_git, "c without a manifest")
+        subprocess.run(["git", "tag", "-f", "nomanifestbase"], cwd=root, check=True, capture_output=True)
+        _write(root / "Cargo.toml", ws_text)
+        _write(root / "c" / "Cargo.toml", c_now)
+        _write(root / "c" / "src" / "lib.rs", "pub fn c3() {}\n")
+        _commit(root, env_git, "c back with a manifest")
+        expect("a base without the manifest owes the code", run(root, "nomanifestbase", "check", units_fx, "c", out=sink), 1)
+        run(root, "nomanifestbase", "bump", units_fx, "c", out=sink)
+        _commit(root, env_git, "c code against a base without the manifest")
+        expect("a base without the manifest settles after the bump", run(root, "nomanifestbase", "check", units_fx, "c", out=sink), 0)
+        expect("c code moved once against a base without the manifest", android_code((root / "c" / "Cargo.toml").read_text()), 7)
 
         expect("unresolvable base in check mode", run(root, "no-such-rev", "check", units_fx, out=sink), 0)
 
