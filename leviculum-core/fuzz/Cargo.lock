@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "leviculum-core"
-version = "0.10.0-dev.26"
+version = "0.10.0-dev.27"
 dependencies = [
  "aes",
  "cbc",
