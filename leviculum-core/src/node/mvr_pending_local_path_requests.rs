@@ -600,12 +600,13 @@ fn client_disconnect_after_request_still_answers_from_cache() {
 /// Why the deviation is the better behaviour here, and not merely different:
 /// this is the case in which the destination's own host — our
 /// shared-instance client — may answer for itself. #171 forwards the request
-/// to that client. A fresh PATH_RESPONSE displaces the cached entry only when
-/// the client answers inside the grace, as a Python-RNS client does (it
-/// answers at once, Transport.py:2940); the sibling test
+/// to that client. When the client's fresh PATH_RESPONSE replaces the cached
+/// entry is stated once, in the #171 comment in `handle_path_request`
+/// (transport.rs). For a client answering at once, as Python-RNS does, the
+/// sibling test
 /// `network_request_for_client_destination_gets_the_clients_fresh_response`
-/// pins that the requester then gets the FRESH announce and not the stale
-/// cached copy. Firing immediately would put the cached copy on the wire
+/// pins that the requester gets the FRESH announce and not the stale cached
+/// copy. Firing immediately would put the cached copy on the wire
 /// first, whose older emission timestamp can lose the newer-emission
 /// comparison at the requester (#155) and fail a request that looks
 /// answered. The deviation rule holds on all three counts for such a client:
@@ -613,14 +614,10 @@ fn client_disconnect_after_request_still_answers_from_cache() {
 /// answered far inside its path-request timeout, and it improves what the
 /// requester ends up believing.
 ///
-/// For a leviculum client the gain does not hold. It waits the same grace
-/// before answering (`node/mod.rs`, Block A), so its answer reaches the
-/// daemon after the cached answer went out, and since LV-1251 the cached
-/// answer consumes the pending entry and that late answer is dropped
-/// (`a_client_answer_after_the_cached_answer_adds_no_second_announce`). Until
-/// LV-1319 decides otherwise, the requester of a leviculum-hosted
-/// destination gets only the cached copy (old emission timestamp, app_data
-/// and ratchet), one grace later than the reference would send it.
+/// Where a leviculum client's later answer is lost and where it still wins
+/// is part of that same #171 comment, not restated here; the pins are
+/// `a_client_answer_after_the_cached_answer_adds_no_second_announce` and
+/// `a_roaming_requester_gets_a_leviculum_clients_answer_after_the_base_grace`.
 ///
 /// If a later change makes the grace unnecessary here, this test is the
 /// place to argue with — not a silent edit.
@@ -928,5 +925,56 @@ fn a_cached_answer_suppressed_by_duty_hold_keeps_the_entry() {
         emissions_reaching(&actions, net, &dest_hash),
         std::vec![FRESH_EMISSION_SECS],
         "after a suppressed cached answer the requester gets exactly the fresh one"
+    );
+}
+
+/// A request arrives on a roaming-mode interface, whose grace is
+/// `PATH_REQUEST_GRACE_MS + PATH_REQUEST_RG_MS`. A leviculum client answers
+/// after `PATH_REQUEST_GRACE_MS` (node/mod.rs, Block A), so its answer lands
+/// inside the roaming grace, before any cached answer was sent, and the
+/// requester gets the fresh copy only. The condition is stated in the #171
+/// comment in `handle_path_request` (transport.rs).
+#[test]
+fn a_roaming_requester_gets_a_leviculum_clients_answer_after_the_base_grace() {
+    let (mut node, net, client) = make_shared_instance(true);
+    node.set_interface_mode(net, crate::traits::InterfaceMode::Roaming);
+    let dest = make_client_destination();
+    let dest_hash = dest.hash().into_bytes();
+    register_client_destination(&mut node, client, &dest);
+
+    let mut actions: Vec<Action> = Vec::new();
+    let t0 = node.transport().clock().now_ms();
+    let out = node.handle_packet(InterfaceId(net), &make_path_request(&dest_hash, 0xB7));
+    actions.extend(out.actions);
+    assert_eq!(node.transport().pending_local_path_request_count(), 1);
+
+    // Where a leviculum client answers: one base grace after the request.
+    node.transport().clock().set(t0 + PATH_REQUEST_GRACE_MS + 1);
+    let out = node.handle_timeout();
+    actions.extend(out.actions);
+    assert!(
+        emissions_reaching(&actions, net, &dest_hash).is_empty(),
+        "roaming grace not yet elapsed, nothing may have reached net"
+    );
+    let fresh = make_client_announce(&dest, FRESH_EMISSION_SECS, PacketContext::PathResponse);
+    let out = node.handle_packet(InterfaceId(client), &fresh);
+    actions.extend(out.actions);
+
+    node.transport()
+        .clock()
+        .set(t0 + PATH_REQUEST_GRACE_MS + crate::constants::PATH_REQUEST_RG_MS + 10);
+    let out = node.handle_timeout();
+    actions.extend(out.actions);
+    for delta in [10, 5_000] {
+        let now = node.transport().clock().now_ms();
+        node.transport().clock().set(now + delta);
+        let out = node.handle_timeout();
+        actions.extend(out.actions);
+    }
+
+    assert_eq!(
+        emissions_reaching(&actions, net, &dest_hash),
+        std::vec![FRESH_EMISSION_SECS],
+        "roaming requester: the leviculum client's answer arrives inside the grace and replaces the cached one"
     );
 }
