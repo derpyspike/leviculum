@@ -12856,12 +12856,19 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // skips the grace entirely when the next hop toward the
                 // destination is on a local-client interface
                 // (Transport.py:2978-2981). We keep the full grace there,
-                // because that is exactly the case where the destination's own
-                // host is about to answer for itself: #171 forwards the request
-                // to that client and its fresh PATH_RESPONSE displaces this
-                // cached entry inside the window, so the requester learns the
-                // current emission timestamp instead of the cached one. Pinned
-                // with the full argument in
+                // because that is the case where the destination's own host
+                // may answer for itself: #171 forwards the request to that
+                // client. A client that answers at once (Python-RNS,
+                // Transport.py:2940) still displaces this cached entry inside
+                // the grace, so the requester learns the current emission
+                // timestamp instead of the cached one. A leviculum client
+                // waits the same grace before answering (node/mod.rs, Block
+                // A), so its answer arrives after this cached answer went out,
+                // and since LV-1251 that answer is dropped: the requester of a
+                // leviculum-hosted destination gets only the cached copy (old
+                // emission timestamp, app_data and ratchet), one grace later
+                // than the reference would send it. LV-1319 is the open
+                // decision. Pinned with the full argument in
                 // `node/mvr_pending_local_path_requests.rs`
                 // (`client_hosted_destination_keeps_the_response_grace`).
                 let grace = if mode == InterfaceMode::Roaming {

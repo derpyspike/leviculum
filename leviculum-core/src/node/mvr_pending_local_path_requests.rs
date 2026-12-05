@@ -598,19 +598,29 @@ fn client_disconnect_after_request_still_answers_from_cache() {
 /// case, exactly as for any other next hop (Codeberg #172).
 ///
 /// Why the deviation is the better behaviour here, and not merely different:
-/// this is precisely the case in which the destination's own host — our
-/// shared-instance client — is about to answer for itself. #171 forwards the
-/// request to that client, and the client's fresh PATH_RESPONSE displaces the
-/// cached entry inside the grace window; the sibling test
+/// this is the case in which the destination's own host — our
+/// shared-instance client — may answer for itself. #171 forwards the request
+/// to that client. A fresh PATH_RESPONSE displaces the cached entry only when
+/// the client answers inside the grace, as a Python-RNS client does (it
+/// answers at once, Transport.py:2940); the sibling test
 /// `network_request_for_client_destination_gets_the_clients_fresh_response`
 /// pins that the requester then gets the FRESH announce and not the stale
 /// cached copy. Firing immediately would put the cached copy on the wire
 /// first, whose older emission timestamp can lose the newer-emission
 /// comparison at the requester (#155) and fail a request that looks
-/// answered. The deviation rule holds on all three counts: the packet is
-/// byte-identical (timing only), the requester is still answered far inside
-/// its path-request timeout, and it measurably improves what the requester
-/// ends up believing.
+/// answered. The deviation rule holds on all three counts for such a client:
+/// the packet is byte-identical (timing only), the requester is still
+/// answered far inside its path-request timeout, and it improves what the
+/// requester ends up believing.
+///
+/// For a leviculum client the gain does not hold. It waits the same grace
+/// before answering (`node/mod.rs`, Block A), so its answer reaches the
+/// daemon after the cached answer went out, and since LV-1251 the cached
+/// answer consumes the pending entry and that late answer is dropped
+/// (`a_client_answer_after_the_cached_answer_adds_no_second_announce`). Until
+/// LV-1319 decides otherwise, the requester of a leviculum-hosted
+/// destination gets only the cached copy (old emission timestamp, app_data
+/// and ratchet), one grace later than the reference would send it.
 ///
 /// If a later change makes the grace unnecessary here, this test is the
 /// place to argue with — not a silent edit.
