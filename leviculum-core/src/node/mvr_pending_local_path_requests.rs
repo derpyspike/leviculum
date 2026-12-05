@@ -553,8 +553,8 @@ fn requester_interface_down_culls_pending_entry() {
 
 /// Adverse case: the client disconnects between request and response. The
 /// fresh response can no longer arrive; the already-scheduled cached
-/// answer still serves the requester, and the pending entry drains via
-/// the time bound.
+/// answer still serves the requester, and sending it consumes the pending
+/// entry (LV-1251), so nothing is left for the time bound to drain.
 #[test]
 fn client_disconnect_after_request_still_answers_from_cache() {
     let (mut node, net, client) = make_shared_instance(true);
@@ -578,16 +578,10 @@ fn client_disconnect_after_request_still_answers_from_cache() {
         "the cached answer scheduled before the client vanished must still \
          serve the requester; emissions: {emissions:?}"
     );
-
-    let now = node.transport().clock().now_ms();
-    node.transport()
-        .clock()
-        .set(now + crate::constants::PENDING_LOCAL_PR_EXPIRY_MS + 100);
-    let _ = node.handle_timeout();
     assert_eq!(
         node.transport().pending_local_path_request_count(),
         0,
-        "with the client gone, the pending entry drains via the time bound"
+        "the cached answer going out consumes the pending entry"
     );
 }
 
@@ -763,4 +757,166 @@ fn a_silent_client_leaves_exactly_the_cached_answer() {
 fn a_client_answer_at_fifty_ms_replaces_the_cached_answer() {
     let (emissions, _) = one_request_with_client_answer_at(Some(50));
     assert_eq!(emissions, std::vec![FRESH_EMISSION_SECS]);
+}
+
+/// LV-1251, the false branch of the interface check: the cached targeted
+/// answer toward `net` consumes only an entry recorded for `net`. A second
+/// local client asking for the same destination takes the one pending slot
+/// with its own interface (case 2a answers it at once and leaves the cached
+/// answer toward `net` scheduled); the cached answer firing toward `net`
+/// must leave that entry alone.
+#[test]
+fn a_cached_answer_leaves_another_interfaces_pending_entry() {
+    let (mut node, net, client) = make_shared_instance(true);
+    let client2 = node
+        .transport
+        .register_interface(Box::new(MockInterface::new("client2", 2)));
+    node.set_interface_name(client2, String::from("Local[rns/default]/1"));
+    node.transport.set_local_client(client2, true);
+
+    let dest = make_client_destination();
+    let dest_hash = dest.hash().into_bytes();
+    register_client_destination(&mut node, client, &dest);
+
+    let mut actions: Vec<Action> = Vec::new();
+    let t0 = node.transport().clock().now_ms();
+    let out = node.handle_packet(InterfaceId(net), &make_path_request(&dest_hash, 0xF1));
+    actions.extend(out.actions);
+    assert_eq!(node.transport().pending_local_path_request_count(), 1);
+
+    node.transport().clock().set(t0 + 10);
+    let out = node.handle_packet(InterfaceId(client2), &make_path_request(&dest_hash, 0xF2));
+    actions.extend(out.actions);
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        1,
+        "the local client's request takes the one pending slot"
+    );
+
+    node.transport().clock().set(t0 + PATH_REQUEST_GRACE_MS);
+    let out = node.handle_timeout();
+    actions.extend(out.actions);
+
+    assert_eq!(
+        emissions_reaching(&actions, net, &dest_hash),
+        std::vec![CACHED_EMISSION_SECS],
+        "positive control: the cached answer toward net went out exactly once"
+    );
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        1,
+        "the cached answer toward net must not consume an entry recorded for \
+         another interface"
+    );
+}
+
+/// LV-1251, the false branch of the interface check with two network
+/// requesters: the request on `net2` (in duty hold) takes the pending slot
+/// after the request on `net`. The cached answer that goes out toward `net`
+/// must not consume the entry `net2`'s request holds, and `net` gets
+/// exactly one announce.
+#[test]
+fn an_answer_to_another_interface_keeps_the_second_requesters_entry() {
+    let (mut node, net, client) = make_shared_instance(true);
+    let net2 = node
+        .transport
+        .register_interface(Box::new(MockInterface::new("net2", 2)));
+    node.set_interface_name(net2, String::from("tcp_server/0.0.0.0:4243"));
+    let dest = make_client_destination();
+    let dest_hash = dest.hash().into_bytes();
+    register_client_destination(&mut node, client, &dest);
+    // Retire the registration rebroadcast entry so the #170 held slot is free.
+    for delta in [3_000, 3_000] {
+        let now = node.transport().clock().now_ms();
+        node.transport().clock().set(now + delta);
+        let _ = node.handle_timeout();
+    }
+
+    let mut actions: Vec<Action> = Vec::new();
+    let t0 = node.transport().clock().now_ms();
+    let out = node.handle_packet(InterfaceId(net), &make_path_request(&dest_hash, 0xA2));
+    actions.extend(out.actions);
+
+    node.set_interface_duty_hold(net2, true);
+    node.transport().clock().set(t0 + 100);
+    let out = node.handle_packet(InterfaceId(net2), &make_path_request(&dest_hash, 0xA3));
+    actions.extend(out.actions);
+    assert_eq!(node.transport().pending_local_path_request_count(), 1);
+
+    for t in [
+        t0 + PATH_REQUEST_GRACE_MS,
+        t0 + 100 + PATH_REQUEST_GRACE_MS,
+        t0 + 100 + PATH_REQUEST_GRACE_MS + 10,
+        t0 + 100 + PATH_REQUEST_GRACE_MS + 20,
+    ] {
+        node.transport().clock().set(t);
+        let out = node.handle_timeout();
+        actions.extend(out.actions);
+    }
+
+    let to_net = emissions_reaching(&actions, net, &dest_hash);
+    let to_net2 = emissions_reaching(&actions, net2, &dest_hash);
+    assert!(to_net2.is_empty(), "net2 is in duty hold: {to_net2:?}");
+    assert_eq!(
+        to_net,
+        std::vec![CACHED_EMISSION_SECS],
+        "the first requester gets its (restored) cached answer exactly once"
+    );
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        1,
+        "an answer sent toward net must not consume the entry net2's request holds"
+    );
+}
+
+/// LV-1251: a cached answer that duty hold suppresses was not sent, so it
+/// leaves the pending entry in place, and the requester later gets exactly
+/// the client's fresh answer.
+#[test]
+fn a_cached_answer_suppressed_by_duty_hold_keeps_the_entry() {
+    let (mut node, net, client) = make_shared_instance(true);
+    let dest = make_client_destination();
+    let dest_hash = dest.hash().into_bytes();
+    register_client_destination(&mut node, client, &dest);
+
+    let mut actions: Vec<Action> = Vec::new();
+    node.set_interface_duty_hold(net, true);
+    let t0 = node.transport().clock().now_ms();
+    let out = node.handle_packet(InterfaceId(net), &make_path_request(&dest_hash, 0xA1));
+    actions.extend(out.actions);
+    assert_eq!(node.transport().pending_local_path_request_count(), 1);
+
+    node.transport()
+        .clock()
+        .set(t0 + PATH_REQUEST_GRACE_MS + 50);
+    let out = node.handle_timeout();
+    actions.extend(out.actions);
+    assert!(
+        emissions_reaching(&actions, net, &dest_hash).is_empty(),
+        "duty hold: nothing may reach the held interface"
+    );
+    assert_eq!(
+        node.transport().pending_local_path_request_count(),
+        1,
+        "the cached answer was not sent, so it must not consume the entry"
+    );
+
+    node.set_interface_duty_hold(net, false);
+    node.transport()
+        .clock()
+        .set(t0 + PATH_REQUEST_GRACE_MS + 100);
+    let fresh = make_client_announce(&dest, FRESH_EMISSION_SECS, PacketContext::PathResponse);
+    let out = node.handle_packet(InterfaceId(client), &fresh);
+    actions.extend(out.actions);
+    for delta in [10, 5_000] {
+        let now = node.transport().clock().now_ms();
+        node.transport().clock().set(now + delta);
+        let out = node.handle_timeout();
+        actions.extend(out.actions);
+    }
+    assert_eq!(
+        emissions_reaching(&actions, net, &dest_hash),
+        std::vec![FRESH_EMISSION_SECS],
+        "after a suppressed cached answer the requester gets exactly the fresh one"
+    );
 }
