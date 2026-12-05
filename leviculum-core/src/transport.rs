@@ -8135,9 +8135,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                             // Immediate one-shot forward of the client's
                             // fresh PATH_RESPONSE (Transport.py:1917,
                             // `retransmit_timeout = now`). Displaces the
-                            // cached-answer entry case 2b scheduled for the
-                            // same destination, so the requester gets the
-                            // fresh data instead of the cache.
+                            // UNSENT cached entry case 2b scheduled, so the
+                            // requester gets the fresh data. Only inside the
+                            // grace: a sent cached answer consumed it (LV-1251).
                             Some(now)
                         } else if should_rebroadcast && from_local {
                             // "If the announce is from a local client, it is
@@ -12954,16 +12954,16 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                 // answered, so the pending entry recorded at :2926-2932
                 // never fires there and the requester keeps stale data for
                 // the path lifetime. The forward is byte-identical to the
-                // reference's non-transport local-client forward; the
-                // client's fresh PATH_RESPONSE then displaces the cached
-                // entry above inside the grace window (see
-                // `handle_announce`), and the cached entry remains the
-                // fallback when the client stays silent. Wire and semantic
-                // compatibility preserved; measurably better than
-                // cache-only, whose stale emission timestamp can lose the
-                // newer-emission comparison at the requester and fail a
-                // request that looks answered (deviation rule,
-                // docs/src/concepts/python-rns-compatibility.md).
+                // reference's non-transport local-client forward. Only a
+                // client answering inside the grace (Python-RNS answers at
+                // once, Transport.py:2940) displaces the cached entry above
+                // with its fresh PATH_RESPONSE, and only there is the gain.
+                // A leviculum client answers after the grace (node/mod.rs,
+                // Block A); since LV-1251 that answer is dropped, so the
+                // requester of a leviculum-hosted destination gets only the
+                // cached copy. LV-1319 is the open decision. Argument pinned
+                // in `node/mvr_pending_local_path_requests.rs`
+                // (`client_hosted_destination_keeps_the_response_grace`).
                 let hosting_client = self
                     .storage
                     .get_path(&requested_hash)
