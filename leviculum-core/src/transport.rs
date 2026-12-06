@@ -35451,11 +35451,11 @@ mod tests {
         extern crate alloc;
         use alloc::vec::Vec;
 
-        const TEST_TIME_MS: u64 = 1_000_000;
-        const IFACE_A: usize = 0;
+        pub(super) const TEST_TIME_MS: u64 = 1_000_000;
+        pub(super) const IFACE_A: usize = 0;
         const IFACE_B: usize = 1;
 
-        fn make_transport() -> Transport<MockClock, MemoryStorage> {
+        pub(super) fn make_transport() -> Transport<MockClock, MemoryStorage> {
             let clock = MockClock::new(TEST_TIME_MS);
             let identity = Identity::generate(&mut OsRng);
             let config = TransportConfig {
@@ -35643,7 +35643,7 @@ mod tests {
         }
 
         /// The destination a retried path request in `actions` asks for.
-        fn retried_dests(actions: &[Action]) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
+        pub(super) fn retried_dests(actions: &[Action]) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
             actions
                 .iter()
                 .filter_map(|a| match a {
@@ -35759,6 +35759,1075 @@ mod tests {
             assert_eq!(
                 transport.next_deadline(),
                 Some(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS)
+            );
+        }
+    }
+
+    /// LV-1200 order A: a table-driven oracle for the discovery retry
+    /// cadence.
+    ///
+    /// The rule (design record LV-1200, accepted 2026-12-05): a pending
+    /// discovery window sends a retry at a tick `t` exactly when `t` is
+    /// before its expiry and `t >= last + DISCOVERY_RETRY_INTERVAL_MS`,
+    /// where `last` is the window's opening until its first retry, and a
+    /// withheld retry (a window that does not discover paths, or a peer-link
+    /// re-origination) counts as a send for the cadence. Every row is read
+    /// for three properties: S, two sends of one window are at least one
+    /// cadence apart and every send lies before the window's expiry; L,
+    /// every due tick sends; D, after every tick the wake-up deadline lies
+    /// after now.
+    ///
+    /// Price accepted with the rule (row D3): a driver that wakes on the
+    /// deadline but 1 s late every time spaces its retries 6 s apart and
+    /// gets 4 retries in a window instead of 5.
+    ///
+    /// `model` computes each row's expectation from the rule alone (the
+    /// greedy `last = opening; for t in ticks { if due(t) { send; last = t } }`)
+    /// and every row asserts that its `expect` equals it, so the table cannot
+    /// drift from the rule. A row whose `head` is set pins what the code does
+    /// today instead of `expect`: `Head::Breaks` rows break S (the defect),
+    /// `Head::Differs` keeps S and differs only by the accepted price. A fix
+    /// turns those rows into `Head::Agrees`; a partial fix leaves a row
+    /// matching neither and fails.
+    mod discovery_cadence_oracle {
+        use super::discovery_retry_tests::{make_transport, retried_dests, IFACE_A, TEST_TIME_MS};
+        use super::*;
+        use crate::constants::{DISCOVERY_RETRY_INTERVAL_MS as C, DISCOVERY_TIMEOUT_MS};
+        use crate::memory_storage::MemoryStorage;
+        use crate::test_utils::MockClock;
+        use rand_core::OsRng;
+        extern crate alloc;
+        use alloc::collections::{BTreeMap, BTreeSet};
+        use alloc::format;
+        use alloc::string::String;
+        use alloc::vec::Vec;
+
+        type Dest = [u8; TRUNCATED_HASHBYTES];
+        const A: Dest = [0xA1; TRUNCATED_HASHBYTES];
+        const B: Dest = [0xB2; TRUNCATED_HASHBYTES];
+        /// A second discovering interface, the heir of a hand-on (R9).
+        const IFACE_C: usize = 2;
+        /// The most wake-ups a deadline-driven driver may take over one
+        /// window: its five retry points plus one.
+        const MAX_WAKES: usize = 6;
+        /// A guard against a driver that never sleeps (a deadline at now).
+        const RUNAWAY_WAKES: usize = 64;
+
+        /// One step of a row; times are ms after the first window opened.
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            /// A tick at this time.
+            At(u64),
+            /// Ticks from `from` to `to`, both included, `step` apart.
+            Every { from: u64, to: u64, step: u64 },
+            /// Ticks that follow the wake-up deadline, each `late_ms` after
+            /// it, until the next one would fall on or after the expiry of
+            /// the last open window.
+            Follow { late_ms: u64 },
+            /// A window opens (a request with no pending window).
+            Open { at: u64, dest: Dest, iface: usize },
+            /// A further interface asks while the window is pending (#433).
+            Join { at: u64, dest: Dest, iface: usize },
+            /// An interface goes away (`remove_discovery_requesters_for_interface`).
+            Down { at: u64, iface: usize },
+            /// The window goes (answered).
+            Remove { at: u64, dest: Dest },
+        }
+
+        type Sends = &'static [(Dest, &'static [u64])];
+
+        #[derive(Clone, Copy)]
+        enum Head {
+            /// The code sends what the rule expects.
+            Agrees,
+            /// The code sends this, which breaks S: the defect of LV-1200.
+            Breaks(Sends),
+            /// The code sends this, which keeps S and differs from the rule
+            /// only by the accepted price (D3).
+            Differs(Sends),
+        }
+
+        struct Row {
+            name: &'static str,
+            /// Interface modes beyond `make_transport`'s Gateway on iface 0.
+            modes: &'static [(usize, InterfaceMode)],
+            /// Windows opened as a peer-link re-origination (#365).
+            peer_links: &'static [Dest],
+            steps: &'static [Step],
+            expect: Sends,
+            head: Head,
+        }
+
+        /// What happened, in order, with every tick resolved to its time.
+        #[derive(Clone, Debug)]
+        enum Event {
+            Tick { t: u64, sent: Vec<Dest> },
+            Open { t: u64, dest: Dest, iface: usize },
+            Join { dest: Dest, iface: usize },
+            Down { iface: usize },
+            Remove { dest: Dest },
+        }
+
+        struct Trace {
+            events: Vec<Event>,
+            withheld: u64,
+            max_wakes: usize,
+            /// D: each tick after which the deadline was not after now.
+            busy: Vec<String>,
+        }
+
+        struct Window {
+            iface: usize,
+            expiry: u64,
+            last: u64,
+        }
+
+        /// The rule's own state, mirroring the bookkeeping of the windows
+        /// (opening, batching, hand-on) but not the retry decision.
+        struct Rule<'a> {
+            row: &'a Row,
+            windows: BTreeMap<Dest, Window>,
+            extras: BTreeSet<(Dest, usize)>,
+            withheld: u64,
+        }
+
+        impl<'a> Rule<'a> {
+            fn new(row: &'a Row) -> Self {
+                Self {
+                    row,
+                    windows: BTreeMap::new(),
+                    extras: BTreeSet::new(),
+                    withheld: 0,
+                }
+            }
+
+            fn mode(&self, iface: usize) -> InterfaceMode {
+                self.row
+                    .modes
+                    .iter()
+                    .find(|(i, _)| *i == iface)
+                    .map(|(_, m)| *m)
+                    .unwrap_or(if iface == IFACE_A {
+                        InterfaceMode::Gateway
+                    } else {
+                        InterfaceMode::Full
+                    })
+            }
+
+            /// Whether a due retry of `dest` goes on the air, rather than
+            /// being withheld.
+            fn on_air(&self, dest: &Dest) -> bool {
+                !self.row.peer_links.contains(dest)
+                    && self
+                        .windows
+                        .get(dest)
+                        .is_some_and(|w| self.mode(w.iface).discovers_paths())
+            }
+
+            /// The windows the rule says are due at `t`.
+            fn due(&self, t: u64) -> Vec<Dest> {
+                self.windows
+                    .iter()
+                    .filter(|(_, w)| t < w.expiry && t >= w.last.saturating_add(C))
+                    .map(|(d, _)| *d)
+                    .collect()
+            }
+
+            /// A tick at `t`: every due window advances its last send, and
+            /// the ones on the air are returned.
+            fn tick(&mut self, t: u64) -> Vec<Dest> {
+                let mut sent = Vec::new();
+                for d in self.due(t) {
+                    let on_air = self.on_air(&d);
+                    let full = !self.row.peer_links.contains(&d) && !on_air;
+                    if let Some(w) = self.windows.get_mut(&d) {
+                        w.last = t;
+                    }
+                    if on_air {
+                        sent.push(d);
+                    } else if full {
+                        self.withheld += 1;
+                    }
+                }
+                sent
+            }
+
+            /// The rule's wake-up deadline: the earliest `last + C` that
+            /// lies before its window's expiry.
+            fn deadline(&self) -> Option<u64> {
+                self.windows
+                    .values()
+                    .filter_map(|w| {
+                        let at = w.last.saturating_add(C);
+                        (at < w.expiry).then_some(at)
+                    })
+                    .min()
+            }
+
+            fn horizon(&self) -> Option<u64> {
+                self.windows.values().map(|w| w.expiry).max()
+            }
+
+            /// The bookkeeping of everything but a tick, as the transport
+            /// does it: a store that keeps the first request, a batched
+            /// requester that is not the owner, a hand-on to the lowest
+            /// batched interface.
+            fn apply(&mut self, event: &Event) {
+                match *event {
+                    Event::Tick { .. } => {}
+                    Event::Open { t, dest, iface } => {
+                        self.windows.entry(dest).or_insert(Window {
+                            iface,
+                            expiry: t + DISCOVERY_TIMEOUT_MS,
+                            last: t,
+                        });
+                    }
+                    Event::Join { dest, iface } => {
+                        if self.windows.get(&dest).map(|w| w.iface) != Some(iface) {
+                            self.extras.insert((dest, iface));
+                        }
+                    }
+                    Event::Down { iface } => {
+                        self.extras.retain(|&(_, i)| i != iface);
+                        let owned: Vec<Dest> = self
+                            .windows
+                            .iter()
+                            .filter(|(_, w)| w.iface == iface)
+                            .map(|(d, _)| *d)
+                            .collect();
+                        for d in owned {
+                            let heir = self.extras.iter().find(|(e, _)| *e == d).copied();
+                            match heir {
+                                Some(entry @ (_, heir_iface)) => {
+                                    self.extras.remove(&entry);
+                                    if let Some(w) = self.windows.get_mut(&d) {
+                                        w.iface = heir_iface;
+                                    }
+                                }
+                                None => {
+                                    self.windows.remove(&d);
+                                    self.extras.retain(|(e, _)| *e != d);
+                                }
+                            }
+                        }
+                    }
+                    Event::Remove { dest } => {
+                        self.windows.remove(&dest);
+                        self.extras.retain(|(e, _)| *e != dest);
+                    }
+                }
+            }
+        }
+
+        fn event_of(step: Step) -> Option<Event> {
+            match step {
+                Step::Open { at, dest, iface } => Some(Event::Open { t: at, dest, iface }),
+                Step::Join { dest, iface, .. } => Some(Event::Join { dest, iface }),
+                Step::Down { iface, .. } => Some(Event::Down { iface }),
+                Step::Remove { dest, .. } => Some(Event::Remove { dest }),
+                Step::At(_) | Step::Every { .. } | Step::Follow { .. } => None,
+            }
+        }
+
+        fn every(from: u64, to: u64, step: u64) -> impl Iterator<Item = u64> {
+            (0..)
+                .map(move |i| from + i * step)
+                .take_while(move |t| *t <= to)
+        }
+
+        /// The rule's expectation for a row.
+        fn model(row: &Row) -> Trace {
+            let mut rule = Rule::new(row);
+            let mut events = Vec::new();
+            let mut max_wakes = 0;
+            for &step in row.steps {
+                match step {
+                    Step::At(t) => {
+                        let sent = rule.tick(t);
+                        events.push(Event::Tick { t, sent });
+                    }
+                    Step::Every { from, to, step } => {
+                        for t in every(from, to, step) {
+                            let sent = rule.tick(t);
+                            events.push(Event::Tick { t, sent });
+                        }
+                    }
+                    Step::Follow { late_ms } => {
+                        let mut wakes = 0;
+                        while let (Some(due), Some(horizon)) = (rule.deadline(), rule.horizon()) {
+                            let t = due + late_ms;
+                            if t >= horizon || wakes == RUNAWAY_WAKES {
+                                break;
+                            }
+                            wakes += 1;
+                            let sent = rule.tick(t);
+                            events.push(Event::Tick { t, sent });
+                        }
+                        max_wakes = max_wakes.max(wakes);
+                    }
+                    _ => {
+                        if let Some(event) = event_of(step) {
+                            rule.apply(&event);
+                            events.push(event);
+                        }
+                    }
+                }
+            }
+            Trace {
+                events,
+                withheld: rule.withheld,
+                max_wakes,
+                busy: Vec::new(),
+            }
+        }
+
+        /// A tick of the transport at `t`, with D read right after it.
+        fn tick(
+            transport: &mut Transport<MockClock, MemoryStorage>,
+            t: u64,
+            busy: &mut Vec<String>,
+        ) -> Event {
+            let now = TEST_TIME_MS + t;
+            transport.clock.set(now);
+            transport.retry_pending_discoveries(&mut OsRng);
+            let sent = retried_dests(&transport.drain_actions());
+            if let Some(due) = transport.next_discovery_retry_deadline(now) {
+                if due <= now {
+                    busy.push(format!(
+                        "after the tick at {t} the deadline is {}",
+                        due as i128 - TEST_TIME_MS as i128
+                    ));
+                }
+            }
+            Event::Tick { t, sent }
+        }
+
+        /// The transport's output for a row.
+        fn run(row: &Row) -> Trace {
+            let mut transport = make_transport();
+            for &(iface, mode) in row.modes {
+                transport.set_interface_mode(iface, mode);
+            }
+            transport.drain_actions();
+            let mut events = Vec::new();
+            let mut busy = Vec::new();
+            let mut max_wakes = 0;
+            for &step in row.steps {
+                match step {
+                    Step::At(t) => events.push(tick(&mut transport, t, &mut busy)),
+                    Step::Every { from, to, step } => {
+                        for t in every(from, to, step) {
+                            events.push(tick(&mut transport, t, &mut busy));
+                        }
+                    }
+                    Step::Follow { late_ms } => {
+                        let mut wakes = 0;
+                        loop {
+                            let now = transport.clock.now_ms();
+                            let Some(due) = transport.next_discovery_retry_deadline(now) else {
+                                break;
+                            };
+                            let horizon = transport
+                                .storage
+                                .discovery_path_request_dest_hashes()
+                                .iter()
+                                .filter_map(|d| transport.storage.get_discovery_path_request(d))
+                                .map(|(_, expiry)| expiry)
+                                .max();
+                            let at = due + late_ms;
+                            if horizon.is_none_or(|h| at >= h)
+                                || wakes == RUNAWAY_WAKES
+                                || !busy.is_empty()
+                            {
+                                break;
+                            }
+                            wakes += 1;
+                            events.push(tick(&mut transport, at - TEST_TIME_MS, &mut busy));
+                        }
+                        max_wakes = max_wakes.max(wakes);
+                    }
+                    Step::Open { at, dest, iface } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        transport.storage.set_discovery_path_request(
+                            dest,
+                            iface,
+                            TEST_TIME_MS + at + DISCOVERY_TIMEOUT_MS,
+                        );
+                        if row.peer_links.contains(&dest) {
+                            transport.peer_link_reoriginations.insert(dest);
+                        }
+                        events.push(Event::Open { t: at, dest, iface });
+                    }
+                    Step::Join { at, dest, iface } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        transport.remember_extra_discovery_requester(&dest, iface);
+                        events.push(Event::Join { dest, iface });
+                    }
+                    Step::Down { at, iface } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        transport.remove_discovery_requesters_for_interface(iface);
+                        events.push(Event::Down { iface });
+                    }
+                    Step::Remove { at, dest } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        transport.forget_discovery_requesters(&dest);
+                        events.push(Event::Remove { dest });
+                    }
+                }
+            }
+            Trace {
+                events,
+                withheld: transport.stats().path_request_retry_withholds(),
+                max_wakes,
+                busy,
+            }
+        }
+
+        fn sends_of(trace: &Trace) -> BTreeMap<Dest, Vec<u64>> {
+            let mut sends: BTreeMap<Dest, Vec<u64>> = BTreeMap::new();
+            for event in &trace.events {
+                if let Event::Tick { t, sent } = event {
+                    for d in sent {
+                        sends.entry(*d).or_default().push(*t);
+                    }
+                }
+            }
+            sends
+        }
+
+        /// `A [5000, 10000]`, readable in a finding.
+        fn show(sends: &BTreeMap<Dest, Vec<u64>>) -> String {
+            let name = |d: &Dest| match *d {
+                A => "A",
+                B => "B",
+                _ => "?",
+            };
+            sends
+                .iter()
+                .map(|(d, times)| format!("{} {times:?}", name(d)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+
+        fn table(sends: Sends) -> BTreeMap<Dest, Vec<u64>> {
+            sends
+                .iter()
+                .filter(|(_, times)| !times.is_empty())
+                .map(|(d, times)| (*d, times.to_vec()))
+                .collect()
+        }
+
+        /// S: every send of a window lies at least one cadence after its
+        /// opening or its previous send, and before its expiry.
+        fn safety(trace: &Trace) -> Result<(), String> {
+            // dest -> (last send or opening, expiry)
+            let mut open: BTreeMap<Dest, (u64, u64)> = BTreeMap::new();
+            for event in &trace.events {
+                match event {
+                    Event::Open { t, dest, .. } => {
+                        open.entry(*dest).or_insert((*t, t + DISCOVERY_TIMEOUT_MS));
+                    }
+                    Event::Remove { dest } => {
+                        open.remove(dest);
+                    }
+                    Event::Tick { t, sent } => {
+                        for d in sent {
+                            let Some((last, expiry)) = open.get_mut(d) else {
+                                return Err(format!("a send at {t} for no open window"));
+                            };
+                            let gap = *t as i128 - *last as i128;
+                            if gap < C as i128 {
+                                return Err(format!("sends at {last} and {t} are {gap} ms apart"));
+                            }
+                            if *t >= *expiry {
+                                return Err(format!("a send at {t} at or after expiry {expiry}"));
+                            }
+                            *last = *t;
+                        }
+                    }
+                    Event::Join { .. } | Event::Down { .. } => {}
+                }
+            }
+            Ok(())
+        }
+
+        /// L: every tick at which a window on the air is due sends it,
+        /// spaced from the sends the trace actually made.
+        fn liveness(row: &Row, trace: &Trace) -> Result<(), String> {
+            let mut rule = Rule::new(row);
+            for event in &trace.events {
+                let Event::Tick { t, sent } = event else {
+                    rule.apply(event);
+                    continue;
+                };
+                for d in rule.due(*t) {
+                    if rule.on_air(&d) && !sent.contains(&d) {
+                        return Err(format!("a due retry at {t} was not sent"));
+                    }
+                    if let Some(w) = rule.windows.get_mut(&d) {
+                        w.last = *t;
+                    }
+                }
+                for d in sent {
+                    if let Some(w) = rule.windows.get_mut(d) {
+                        w.last = *t;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Every finding of one row, empty when the row holds.
+        fn check(row: &Row) -> Vec<String> {
+            let mut findings = Vec::new();
+            let mut fail = |what: String| findings.push(format!("{}: {what}", row.name));
+            let expected = table(row.expect);
+            let modelled = model(row);
+            if sends_of(&modelled) != expected {
+                fail(format!(
+                    "the table drifted from the rule: expect {}, model {}",
+                    show(&expected),
+                    show(&sends_of(&modelled))
+                ));
+            }
+            let got = run(row);
+            let sends = sends_of(&got);
+            if !got.busy.is_empty() {
+                fail(format!("D broken: {:?}", got.busy));
+            }
+            if got.max_wakes > MAX_WAKES {
+                fail(format!("{} wakes for one window", got.max_wakes));
+            }
+            match row.head {
+                Head::Agrees => {
+                    if sends != expected {
+                        fail(format!(
+                            "sends {}, the rule expects {}",
+                            show(&sends),
+                            show(&expected)
+                        ));
+                    }
+                    if let Err(e) = safety(&got) {
+                        fail(format!("S broken: {e}"));
+                    }
+                    if let Err(e) = liveness(row, &got) {
+                        fail(format!("L broken: {e}"));
+                    }
+                    if got.withheld != modelled.withheld {
+                        fail(format!(
+                            "{} retries withheld, the rule withholds {}",
+                            got.withheld, modelled.withheld
+                        ));
+                    }
+                }
+                Head::Breaks(head) => {
+                    if sends != table(head) {
+                        fail(format!(
+                            "sends {}, pinned HEAD {}; a fix drops `head`",
+                            show(&sends),
+                            show(&table(head))
+                        ));
+                    }
+                    if safety(&got).is_ok() {
+                        fail("S holds, the pinned defect is gone".into());
+                    }
+                }
+                Head::Differs(head) => {
+                    if sends != table(head) {
+                        fail(format!(
+                            "sends {}, pinned HEAD {}; a fix drops `head`",
+                            show(&sends),
+                            show(&table(head))
+                        ));
+                    }
+                    if let Err(e) = safety(&got) {
+                        fail(format!("S broken: {e}"));
+                    }
+                }
+            }
+            findings
+        }
+
+        fn check_all(rows: &[Row]) {
+            let findings: Vec<String> = rows.iter().flat_map(check).collect();
+            assert!(findings.is_empty(), "{findings:#?}");
+        }
+
+        const OPEN_A: Step = Step::Open {
+            at: 0,
+            dest: A,
+            iface: IFACE_A,
+        };
+        const FIVE_ON_GRID: &[u64] = &[5_000, 10_000, 15_000, 20_000, 25_000];
+        const NO_MODES: &[(usize, InterfaceMode)] = &[];
+
+        /// F1-F11: tick sequences the code already gets right; the traps
+        /// of the two reverted fix tries (F6, F7) among them.
+        const CONTROLS: &[Row] = &[
+            Row {
+                name: "F1 on time",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Every {
+                        from: 0,
+                        to: 30_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, FIVE_ON_GRID)],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F2 every 100 ms",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Every {
+                        from: 0,
+                        to: 30_000,
+                        step: 100,
+                    },
+                ],
+                expect: &[(A, FIVE_ON_GRID)],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F3 constant 1 s late",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Every {
+                        from: 6_000,
+                        to: 26_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[6_000, 11_000, 16_000, 21_000, 26_000])],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F4 constant 2.5 s late",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Every {
+                        from: 7_500,
+                        to: 27_500,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[7_500, 12_500, 17_500, 22_500, 27_500])],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F5 constant 4 s late",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Every {
+                        from: 9_000,
+                        to: 29_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[9_000, 14_000, 19_000, 24_000, 29_000])],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F6 8 s driver",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Every {
+                        from: 0,
+                        to: 24_000,
+                        step: 8_000,
+                    },
+                ],
+                expect: &[(A, &[8_000, 16_000, 24_000])],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F7 7.6 s driver",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Every {
+                        from: 0,
+                        to: 22_800,
+                        step: 7_600,
+                    },
+                ],
+                expect: &[(A, &[7_600, 15_200, 22_800])],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F8 jitter +-100 ms",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_900),
+                    Step::At(5_100),
+                    Step::At(9_900),
+                    Step::At(10_100),
+                    Step::At(14_900),
+                    Step::At(15_100),
+                    Step::At(19_900),
+                    Step::At(20_100),
+                    Step::At(24_900),
+                    Step::At(25_100),
+                ],
+                expect: &[(A, &[5_100, 10_100, 15_100, 20_100, 25_100])],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F9 doubled ticks",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(5_000),
+                    Step::At(5_000),
+                    Step::At(10_000),
+                    Step::At(10_000),
+                ],
+                expect: &[(A, &[5_000, 10_000])],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F10 early by 1 ms",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_999),
+                    Step::At(5_000),
+                    Step::At(9_999),
+                    Step::At(10_000),
+                ],
+                expect: &[(A, &[5_000, 10_000])],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F11 last retry near expiry",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Every {
+                        from: 9_900,
+                        to: 29_900,
+                        step: 5_000,
+                    },
+                    Step::At(30_000),
+                ],
+                expect: &[(A, &[9_900, 14_900, 19_900, 24_900, 29_900])],
+                head: Head::Agrees,
+            },
+        ];
+
+        /// R1-R9: a missed retry point is served late and the next point on
+        /// time, two sends closer than the cadence (`retry_pending_discoveries`
+        /// retries every window whose latest grid point lies after the
+        /// previous tick).
+        const DEFECT: &[Row] = &[
+            Row {
+                name: "R1 audit 2245",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(9_900),
+                    Step::Every {
+                        from: 10_000,
+                        to: 25_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[9_900, 15_000, 20_000, 25_000])],
+                head: Head::Breaks(&[(A, &[9_900, 10_000, 15_000, 20_000, 25_000])]),
+            },
+            Row {
+                name: "R2 audit 2309",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_900),
+                    Step::At(7_600),
+                    Step::Every {
+                        from: 10_000,
+                        to: 25_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[7_600, 15_000, 20_000, 25_000])],
+                head: Head::Breaks(&[(A, &[7_600, 10_000, 15_000, 20_000, 25_000])]),
+            },
+            Row {
+                name: "R3 exactly half a cadence",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_900),
+                    Step::At(7_500),
+                    Step::Every {
+                        from: 10_000,
+                        to: 25_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[7_500, 15_000, 20_000, 25_000])],
+                head: Head::Breaks(&[(A, &[7_500, 10_000, 15_000, 20_000, 25_000])]),
+            },
+            Row {
+                name: "R4 alternating 4 s late and on time",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(9_000),
+                    Step::At(10_000),
+                    Step::At(19_000),
+                    Step::At(20_000),
+                    Step::At(29_000),
+                ],
+                expect: &[(A, &[9_000, 19_000, 29_000])],
+                head: Head::Breaks(&[(A, &[9_000, 10_000, 19_000, 20_000, 29_000])]),
+            },
+            Row {
+                name: "R5 long stall",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(17_000),
+                    Step::At(20_000),
+                    Step::At(25_000),
+                ],
+                expect: &[(A, &[17_000, 25_000])],
+                head: Head::Breaks(&[(A, &[17_000, 20_000, 25_000])]),
+            },
+            Row {
+                name: "R6 point missed by 1 ms",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(4_999),
+                    Step::At(9_999),
+                    Step::Every {
+                        from: 10_000,
+                        to: 25_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, &[9_999, 15_000, 20_000, 25_000])],
+                head: Head::Breaks(&[(A, &[9_999, 10_000, 15_000, 20_000, 25_000])]),
+            },
+            Row {
+                name: "R7 clock stepped back",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(5_000),
+                    Step::At(2_000),
+                    Step::At(7_000),
+                    Step::At(10_000),
+                ],
+                expect: &[(A, &[5_000, 10_000])],
+                head: Head::Breaks(&[(A, &[5_000, 7_000, 10_000])]),
+            },
+            Row {
+                name: "R8 two windows, B opened at 3 s",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Open {
+                        at: 3_000,
+                        dest: B,
+                        iface: IFACE_A,
+                    },
+                    Step::At(3_000),
+                    Step::At(9_900),
+                    Step::At(10_000),
+                    Step::At(13_000),
+                    Step::At(15_000),
+                ],
+                expect: &[(A, &[9_900, 15_000]), (B, &[9_900, 15_000])],
+                head: Head::Breaks(&[(A, &[9_900, 10_000, 15_000]), (B, &[9_900, 13_000])]),
+            },
+            Row {
+                name: "R9 a hand-on keeps the spacing",
+                modes: &[(IFACE_C, InterfaceMode::Gateway)],
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::Join {
+                        at: 0,
+                        dest: A,
+                        iface: IFACE_C,
+                    },
+                    Step::At(0),
+                    Step::At(9_900),
+                    Step::Down {
+                        at: 9_900,
+                        iface: IFACE_A,
+                    },
+                    Step::At(10_000),
+                    Step::At(15_000),
+                ],
+                expect: &[(A, &[9_900, 15_000])],
+                head: Head::Breaks(&[(A, &[9_900, 10_000, 15_000])]),
+            },
+        ];
+
+        /// D1-D6: drivers that wake on the deadline, the accepted price
+        /// (D3), and the traps of a fix (D4, D5, D6).
+        const DEADLINE: &[Row] = &[
+            Row {
+                name: "D1 deadline, on time",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 0 }],
+                expect: &[(A, FIVE_ON_GRID)],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "D2 one stall, then the deadline",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(9_900),
+                    Step::Follow { late_ms: 0 },
+                ],
+                expect: &[(A, &[9_900, 14_900, 19_900, 24_900, 29_900])],
+                head: Head::Breaks(&[(A, &[9_900, 10_000, 15_000, 20_000, 25_000])]),
+            },
+            Row {
+                name: "D3 deadline, every wake 1 s late (the price)",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 1_000 }],
+                expect: &[(A, &[6_000, 12_000, 18_000, 24_000])],
+                head: Head::Differs(&[(A, &[6_000, 11_000, 16_000, 21_000, 26_000])]),
+            },
+            Row {
+                name: "D4 Full-mode window withholds and still sleeps",
+                modes: &[(IFACE_A, InterfaceMode::Full)],
+                peer_links: &[],
+                steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 0 }],
+                expect: &[],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "D5 peer-link re-origination stays silent and still sleeps",
+                modes: NO_MODES,
+                peer_links: &[A],
+                steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 0 }],
+                expect: &[],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "D6 reopened window",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::At(5_000),
+                    Step::Remove { at: 6_000, dest: A },
+                    Step::Open {
+                        at: 7_000,
+                        dest: A,
+                        iface: IFACE_A,
+                    },
+                    Step::Every {
+                        from: 7_000,
+                        to: 20_000,
+                        step: 100,
+                    },
+                ],
+                expect: &[(A, &[5_000, 12_000, 17_000])],
+                head: Head::Agrees,
+            },
+        ];
+
+        #[test]
+        fn control_rows_follow_the_rule() {
+            check_all(CONTROLS);
+        }
+
+        #[test]
+        fn defect_rows_pin_head_and_break_the_spacing() {
+            check_all(DEFECT);
+        }
+
+        #[test]
+        fn deadline_rows_follow_the_rule_or_pin_head() {
+            check_all(DEADLINE);
+        }
+
+        /// D4 and the withheld count: a Full-mode window withholds one
+        /// retry per due point (five), never more, however the driver
+        /// wakes.
+        #[test]
+        fn full_mode_window_withholds_once_per_point() {
+            let row = &DEADLINE[3];
+            assert_eq!(model(row).withheld, 5, "{}", row.name);
+            assert_eq!(run(row).withheld, 5, "{}", row.name);
+        }
+
+        /// The oracle can fail: a row that pins HEAD while the code honours
+        /// the rule, and a control row whose expectation is not the rule's,
+        /// both report a finding.
+        #[test]
+        fn oracle_reports_a_wrong_row() {
+            let wrong_head = Row {
+                name: "pins a defect F1 does not show",
+                head: Head::Breaks(&[(A, FIVE_ON_GRID)]),
+                ..CONTROLS[0]
+            };
+            assert!(!check(&wrong_head).is_empty());
+            let drifted = Row {
+                name: "expects R1's HEAD output",
+                expect: &[(A, &[9_900, 10_000, 15_000, 20_000, 25_000])],
+                head: Head::Agrees,
+                ..DEFECT[0]
+            };
+            let findings = check(&drifted);
+            assert!(
+                findings.iter().any(|f| f.contains("drifted")),
+                "{findings:?}"
             );
         }
     }
