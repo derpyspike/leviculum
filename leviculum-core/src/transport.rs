@@ -3679,10 +3679,16 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Pending I/O actions for the driver (sans-I/O buffer)
     pending_actions: Vec<Action>,
 
-    /// When `retry_pending_discoveries` last looked at the windows: each
-    /// window's retry points (one cadence after its own opening, #479)
-    /// after this instant are owed. Reset to 0; not a persistent field.
-    last_discovery_retry_ms: u64,
+    /// The last send of each discovery window that has sent a retry, keyed
+    /// by destination, with the window's expiry beside it (LV-1200): a
+    /// window retries one `DISCOVERY_RETRY_INTERVAL_MS` after its last
+    /// send, and the opening counts as the first send, so a window that
+    /// has not retried yet has no record. A record whose expiry is not the
+    /// store's is from an earlier window of the same destination and is
+    /// ignored. A withheld retry and a peer-link re-origination's tick count
+    /// as a send. Pruned with the windows in `retry_pending_discoveries`;
+    /// not a persistent field.
+    discovery_last_sent: BTreeMap<[u8; TRUNCATED_HASHBYTES], (u64, u64)>,
 
     /// Interfaces for test use only (not used in production sans-I/O path)
     #[cfg(test)]
@@ -3763,7 +3769,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             tunnel_interface_hashes: IfaceMap::new(),
             own_tunnel_ids: IfaceMap::new(),
             pending_actions: Vec::new(),
-            last_discovery_retry_ms: 0,
+            discovery_last_sent: BTreeMap::new(),
             #[cfg(test)]
             interfaces: Vec::new(),
         }
@@ -5576,7 +5582,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
 
         // Discovery path request retry deadline
-        if let Some(deadline) = self.next_discovery_retry_deadline(now) {
+        if let Some(deadline) = self.next_discovery_retry_deadline() {
             update(deadline);
         }
 
@@ -5794,6 +5800,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             + hc::btree_set_bytes(&self.peer_link_reoriginations)
             + hc::btree_map_bytes(&self.discovery_request_peers)
             + hc::btree_set_bytes(&self.discovery_extra_requesters)
+            + hc::btree_map_bytes(&self.discovery_last_sent)
             + self.loop_refusals.as_ref().map_or(0, |r| {
                 core::mem::size_of::<LoopRefusals>() + hc::vec_bytes(&r.0)
             })
@@ -14536,21 +14543,21 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
     /// Re-send path requests for pending discovery entries.
     ///
-    /// Called from `NodeCore::handle_timeout()` on every tick. Each window
-    /// is retried on its own grid: one `DISCOVERY_RETRY_INTERVAL_MS` after
-    /// it opened, then every interval (#479). The opening is read back from
-    /// the window's expiry, so the entry needs no field of its own. Until
-    /// #479 one global clock throttled all windows, and it went stale
-    /// whenever nothing had been pending for an interval: a new window was
-    /// then re-originated a millisecond after it opened, when no loss can
-    /// have happened, and every such copy drew an answer on the air. Each
-    /// retry uses a fresh random tag so receivers don't dedup it as a
-    /// duplicate path request.
+    /// Called from `NodeCore::handle_timeout()` on every tick. A window
+    /// retries at a tick exactly when the tick lies before its expiry and
+    /// at least one `DISCOVERY_RETRY_INTERVAL_MS` after the window's last
+    /// send, its opening until the first retry (LV-1200). The opening is
+    /// read back from the window's expiry. A tick that comes late serves
+    /// the window once and the cadence restarts from that tick, so two
+    /// retries of one window are never closer than the interval (until
+    /// LV-1200 a late tick served a missed grid point and the next on-time
+    /// tick the next point, 100 ms apart). Each retry uses a fresh random
+    /// tag so receivers don't dedup it as a duplicate path request.
     ///
     /// With a 30s discovery timeout and 5s retry interval, each destination
-    /// gets up to 6 attempts (original + 5 retries, at 5, 10, 15, 20 and
-    /// 25 s; the 30 s point is the expiry). At 40% per-packet LoRa loss,
-    /// P(all 6 fail) = 0.4^6 = 0.4%.
+    /// gets up to 6 attempts (original + up to 5 retries, at 5, 10, 15, 20
+    /// and 25 s when every tick is on time; a late tick spaces the rest
+    /// from it). At 40% per-packet LoRa loss, P(all 6 fail) = 0.4^6 = 0.4%.
     pub fn retry_pending_discoveries<R: rand_core::CryptoRngCore>(&mut self, rng: &mut R) {
         let now = self.clock.now_ms();
         // Prune re-origination markers whose discovery entry is gone
@@ -14566,28 +14573,36 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         peer_link_reoriginations.retain(|d| storage.get_discovery_path_request(d).is_some());
         discovery_request_peers.retain(|d, _| storage.get_discovery_path_request(d).is_some());
         discovery_extra_requesters.retain(|(d, _)| storage.get_discovery_path_request(d).is_some());
+        // A record of a window that is gone, or of an earlier window of the
+        // same destination (another expiry), no longer spaces anything.
+        self.discovery_last_sent.retain(|d, (expiry, _)| {
+            storage
+                .get_discovery_path_request(d)
+                .is_some_and(|(_, timeout_ms)| timeout_ms == *expiry)
+        });
 
-        let since = core::mem::replace(&mut self.last_discovery_retry_ms, now);
-        // The windows with a retry point in (since, now]. A tick that came
-        // late still retries a window once, not once per missed point.
-        let due: Vec<[u8; TRUNCATED_HASHBYTES]> = self
+        // The windows due at `now`: before their expiry and one interval
+        // after their last send (LV-1200).
+        let due: Vec<([u8; TRUNCATED_HASHBYTES], usize, u64)> = self
             .storage
             .discovery_path_request_dest_hashes()
             .into_iter()
-            .filter(|d| {
-                self.storage
-                    .get_discovery_path_request(d)
-                    .and_then(|(_, timeout_ms)| {
-                        Self::latest_discovery_retry_point(
-                            Self::discovery_window_opened_ms(timeout_ms),
-                            now,
-                        )
-                    })
-                    .is_some_and(|point| point > since)
+            .filter_map(|d| {
+                let (iface, timeout_ms) = self.storage.get_discovery_path_request(&d)?;
+                let next = self
+                    .discovery_last_send_ms(&d, timeout_ms)
+                    .saturating_add(DISCOVERY_RETRY_INTERVAL_MS);
+                (now >= next && now < timeout_ms).then_some((d, iface, timeout_ms))
             })
             .collect();
 
-        for dest_hash in due {
+        for (dest_hash, requesting_iface, timeout_ms) in due {
+            // Every due window counts this tick as its send for the
+            // cadence, the withheld and the silent ones too: otherwise their
+            // deadline would stay at or before now and wake the driver on
+            // every tick.
+            self.discovery_last_sent
+                .insert(dest_hash, (timeout_ms, now));
             // A peer-link re-origination fires ONCE (Codeberg #365): the
             // all-interfaces retry broadcast would reach media without
             // live peers and break the once-per-interval bound. Its
@@ -14595,17 +14610,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             if self.peer_link_reoriginations.contains(&dest_hash) {
                 continue;
             }
-            let (requesting_iface, timeout_ms) =
-                match self.storage.get_discovery_path_request(&dest_hash) {
-                    Some(entry) => entry,
-                    None => continue,
-                };
             // The link that asked, when one was named (Codeberg #422).
             let requesting_peer = self.discovery_request_peers.get(&dest_hash).copied();
-
-            if now >= timeout_ms {
-                continue; // expired, will be cleaned up by expire_discovery_path_requests
-            }
 
             // A window whose requesting interface does not discover paths
             // gets its single re-origination at open and NO retry cadence
@@ -14704,22 +14710,36 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
     }
 
-    /// The earliest retry point any pending discovery window is owed or
-    /// will be owed (#479): a point no tick has served yet, else the next
-    /// one.
-    fn next_discovery_retry_deadline(&self, now: u64) -> Option<u64> {
+    /// The earliest instant a pending discovery window is due (LV-1200):
+    /// one interval after its last send, for the windows where that lies
+    /// before their expiry. After a tick it is after the tick, because the
+    /// tick served every window that was due.
+    fn next_discovery_retry_deadline(&self) -> Option<u64> {
         self.storage
             .discovery_path_request_dest_hashes()
             .iter()
-            .filter_map(|d| self.storage.get_discovery_path_request(d))
-            .map(|(_, timeout_ms)| {
-                let opened = Self::discovery_window_opened_ms(timeout_ms);
-                match Self::latest_discovery_retry_point(opened, now) {
-                    Some(point) if point > self.last_discovery_retry_ms => point,
-                    _ => Self::next_discovery_retry_point(opened, now),
-                }
+            .filter_map(|d| {
+                let (_, timeout_ms) = self.storage.get_discovery_path_request(d)?;
+                let next = self
+                    .discovery_last_send_ms(d, timeout_ms)
+                    .saturating_add(DISCOVERY_RETRY_INTERVAL_MS);
+                (next < timeout_ms).then_some(next)
             })
             .min()
+    }
+
+    /// A discovery window's last send for the cadence: its last retry (or
+    /// withheld or silent tick) when the record is of this window, else its
+    /// opening (LV-1200).
+    fn discovery_last_send_ms(
+        &self,
+        dest_hash: &[u8; TRUNCATED_HASHBYTES],
+        timeout_ms: u64,
+    ) -> u64 {
+        match self.discovery_last_sent.get(dest_hash) {
+            Some(&(expiry, last)) if expiry == timeout_ms => last,
+            _ => Self::discovery_window_opened_ms(timeout_ms),
+        }
     }
 
     /// When a discovery window opened, read back from its expiry: every
@@ -14727,22 +14747,6 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// hand-on to a later requester keeps the expiry (#479).
     fn discovery_window_opened_ms(timeout_ms: u64) -> u64 {
         timeout_ms.saturating_sub(DISCOVERY_TIMEOUT_MS)
-    }
-
-    /// The latest retry point of a window opened at `opened` that is not
-    /// after `now`: one `DISCOVERY_RETRY_INTERVAL_MS` after the opening,
-    /// then every interval. `None` before the first one (#479).
-    fn latest_discovery_retry_point(opened: u64, now: u64) -> Option<u64> {
-        let age = now.checked_sub(opened)?;
-        let cycles = age / DISCOVERY_RETRY_INTERVAL_MS;
-        (cycles > 0).then(|| opened + cycles * DISCOVERY_RETRY_INTERVAL_MS)
-    }
-
-    /// The first retry point of a window opened at `opened` that is after
-    /// `now` (#479).
-    fn next_discovery_retry_point(opened: u64, now: u64) -> u64 {
-        let cycles = now.saturating_sub(opened) / DISCOVERY_RETRY_INTERVAL_MS;
-        opened.saturating_add((cycles + 1).saturating_mul(DISCOVERY_RETRY_INTERVAL_MS))
     }
 
     /// Remember an interface that asked for `dest_hash` while a discovery for
@@ -35732,7 +35736,8 @@ mod tests {
 
         /// #479 a: the wake-up deadline names a window's own retry point,
         /// an owed point stays due until a tick serves it, and the next one
-        /// follows one cadence later.
+        /// follows one cadence after the tick that served it (LV-1200), not
+        /// on the grid of the opening.
         #[test]
         fn test_discovery_retry_deadline_follows_the_window() {
             let mut transport = make_transport();
@@ -35758,7 +35763,7 @@ mod tests {
             transport.retry_pending_discoveries(&mut OsRng);
             assert_eq!(
                 transport.next_deadline(),
-                Some(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS)
+                Some(t0 + 2 * DISCOVERY_RETRY_INTERVAL_MS + 300)
             );
         }
     }
@@ -35784,11 +35789,10 @@ mod tests {
     /// `model` computes each row's expectation from the rule alone (the
     /// greedy `last = opening; for t in ticks { if due(t) { send; last = t } }`)
     /// and every row asserts that its `expect` equals it, so the table cannot
-    /// drift from the rule. A row whose `head` is set pins what the code does
-    /// today instead of `expect`: `Head::Breaks` rows break S (the defect),
-    /// `Head::Differs` keeps S and differs only by the accepted price. A fix
-    /// turns those rows into `Head::Agrees`; a partial fix leaves a row
-    /// matching neither and fails.
+    /// drift from the rule. Every row then asserts that the transport sends
+    /// `expect` and keeps S, L and D. Until the fix of LV-1200 the R rows
+    /// and D2 pinned the defect (two sends closer than the cadence) and D3
+    /// the five retries the grid gave a late driver.
     mod discovery_cadence_oracle {
         use super::discovery_retry_tests::{make_transport, retried_dests, IFACE_A, TEST_TIME_MS};
         use super::*;
@@ -35855,17 +35859,6 @@ mod tests {
 
         type Sends = &'static [(Dest, &'static [u64])];
 
-        #[derive(Clone, Copy)]
-        enum Head {
-            /// The code sends what the rule expects.
-            Agrees,
-            /// The code sends this, which breaks S: the defect of LV-1200.
-            Breaks(Sends),
-            /// The code sends this, which keeps S and differs from the rule
-            /// only by the accepted price (D3).
-            Differs(Sends),
-        }
-
         struct Row {
             name: &'static str,
             /// Interface modes beyond `make_transport`'s Gateway on iface 0.
@@ -35874,7 +35867,6 @@ mod tests {
             peer_links: &'static [Dest],
             steps: &'static [Step],
             expect: Sends,
-            head: Head,
         }
 
         /// What happened, in order, with every tick resolved to its time.
@@ -36132,7 +36124,7 @@ mod tests {
             transport.clock.set(now);
             transport.retry_pending_discoveries(&mut OsRng);
             let sent = retried_dests(&transport.drain_actions());
-            if let Some(due) = transport.next_discovery_retry_deadline(now) {
+            if let Some(due) = transport.next_discovery_retry_deadline() {
                 if due <= now {
                     busy.push(format!(
                         "after the tick at {t} the deadline is {}",
@@ -36185,11 +36177,7 @@ mod tests {
                     }
                     Step::Follow { late_ms } => {
                         let mut wakes = 0;
-                        loop {
-                            let now = transport.clock.now_ms();
-                            let Some(due) = transport.next_discovery_retry_deadline(now) else {
-                                break;
-                            };
+                        while let Some(due) = transport.next_discovery_retry_deadline() {
                             let horizon = transport
                                 .storage
                                 .discovery_path_request_dest_hashes()
@@ -36400,52 +36388,24 @@ mod tests {
                     windows(row)
                 ));
             }
-            match row.head {
-                Head::Agrees => {
-                    if sends != expected {
-                        fail(format!(
-                            "sends {}, the rule expects {}",
-                            show(&sends),
-                            show(&expected)
-                        ));
-                    }
-                    if let Err(e) = safety(&got) {
-                        fail(format!("S broken: {e}"));
-                    }
-                    if let Err(e) = liveness(row, &got) {
-                        fail(format!("L broken: {e}"));
-                    }
-                    if got.withheld != modelled.withheld {
-                        fail(format!(
-                            "{} retries withheld, the rule withholds {}",
-                            got.withheld, modelled.withheld
-                        ));
-                    }
-                }
-                Head::Breaks(head) => {
-                    if sends != table(head) {
-                        fail(format!(
-                            "sends {}, pinned HEAD {}; a fix drops `head`",
-                            show(&sends),
-                            show(&table(head))
-                        ));
-                    }
-                    if safety(&got).is_ok() {
-                        fail("S holds, the pinned defect is gone".into());
-                    }
-                }
-                Head::Differs(head) => {
-                    if sends != table(head) {
-                        fail(format!(
-                            "sends {}, pinned HEAD {}; a fix drops `head`",
-                            show(&sends),
-                            show(&table(head))
-                        ));
-                    }
-                    if let Err(e) = safety(&got) {
-                        fail(format!("S broken: {e}"));
-                    }
-                }
+            if sends != expected {
+                fail(format!(
+                    "sends {}, the rule expects {}",
+                    show(&sends),
+                    show(&expected)
+                ));
+            }
+            if let Err(e) = safety(&got) {
+                fail(format!("S broken: {e}"));
+            }
+            if let Err(e) = liveness(row, &got) {
+                fail(format!("L broken: {e}"));
+            }
+            if got.withheld != modelled.withheld {
+                fail(format!(
+                    "{} retries withheld, the rule withholds {}",
+                    got.withheld, modelled.withheld
+                ));
             }
             findings
         }
@@ -36479,7 +36439,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, FIVE_ON_GRID)],
-                head: Head::Agrees,
             },
             Row {
                 name: "F2 every 100 ms",
@@ -36494,7 +36453,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, FIVE_ON_GRID)],
-                head: Head::Agrees,
             },
             Row {
                 name: "F3 constant 1 s late",
@@ -36510,7 +36468,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[6_000, 11_000, 16_000, 21_000, 26_000])],
-                head: Head::Agrees,
             },
             Row {
                 name: "F4 constant 2.5 s late",
@@ -36526,7 +36483,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[7_500, 12_500, 17_500, 22_500, 27_500])],
-                head: Head::Agrees,
             },
             Row {
                 name: "F5 constant 4 s late",
@@ -36542,7 +36498,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[9_000, 14_000, 19_000, 24_000, 29_000])],
-                head: Head::Agrees,
             },
             Row {
                 name: "F6 8 s driver",
@@ -36557,7 +36512,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[8_000, 16_000, 24_000])],
-                head: Head::Agrees,
             },
             Row {
                 name: "F7 7.6 s driver",
@@ -36572,7 +36526,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[7_600, 15_200, 22_800])],
-                head: Head::Agrees,
             },
             Row {
                 name: "F8 jitter +-100 ms",
@@ -36593,7 +36546,6 @@ mod tests {
                     Step::At(25_100),
                 ],
                 expect: &[(A, &[5_100, 10_100, 15_100, 20_100, 25_100])],
-                head: Head::Agrees,
             },
             Row {
                 name: "F9 doubled ticks",
@@ -36608,7 +36560,6 @@ mod tests {
                     Step::At(10_000),
                 ],
                 expect: &[(A, &[5_000, 10_000])],
-                head: Head::Agrees,
             },
             Row {
                 name: "F10 early by 1 ms",
@@ -36623,7 +36574,6 @@ mod tests {
                     Step::At(10_000),
                 ],
                 expect: &[(A, &[5_000, 10_000])],
-                head: Head::Agrees,
             },
             Row {
                 name: "F11 last retry near expiry",
@@ -36640,14 +36590,12 @@ mod tests {
                     Step::At(30_000),
                 ],
                 expect: &[(A, &[9_900, 14_900, 19_900, 24_900, 29_900])],
-                head: Head::Agrees,
             },
         ];
 
-        /// R1-R9: a missed retry point is served late and the next point on
-        /// time, two sends closer than the cadence (`retry_pending_discoveries`
-        /// retries every window whose latest grid point lies after the
-        /// previous tick).
+        /// R1-R9: a missed retry point is served late; the next retry waits a
+        /// full cadence after it (until LV-1200 the next grid point was sent
+        /// on time, two sends closer than the cadence).
         const DEFECT: &[Row] = &[
             Row {
                 name: "R1 audit 2245",
@@ -36664,7 +36612,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[9_900, 15_000, 20_000, 25_000])],
-                head: Head::Breaks(&[(A, &[9_900, 10_000, 15_000, 20_000, 25_000])]),
             },
             Row {
                 name: "R2 audit 2309",
@@ -36682,7 +36629,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[7_600, 15_000, 20_000, 25_000])],
-                head: Head::Breaks(&[(A, &[7_600, 10_000, 15_000, 20_000, 25_000])]),
             },
             Row {
                 name: "R3 exactly half a cadence",
@@ -36700,7 +36646,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[7_500, 15_000, 20_000, 25_000])],
-                head: Head::Breaks(&[(A, &[7_500, 10_000, 15_000, 20_000, 25_000])]),
             },
             Row {
                 name: "R4 alternating 4 s late and on time",
@@ -36716,7 +36661,6 @@ mod tests {
                     Step::At(29_000),
                 ],
                 expect: &[(A, &[9_000, 19_000, 29_000])],
-                head: Head::Breaks(&[(A, &[9_000, 10_000, 19_000, 20_000, 29_000])]),
             },
             Row {
                 name: "R5 long stall",
@@ -36730,7 +36674,6 @@ mod tests {
                     Step::At(25_000),
                 ],
                 expect: &[(A, &[17_000, 25_000])],
-                head: Head::Breaks(&[(A, &[17_000, 20_000, 25_000])]),
             },
             Row {
                 name: "R6 point missed by 1 ms",
@@ -36748,7 +36691,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[9_999, 15_000, 20_000, 25_000])],
-                head: Head::Breaks(&[(A, &[9_999, 10_000, 15_000, 20_000, 25_000])]),
             },
             Row {
                 name: "R7 clock stepped back",
@@ -36763,7 +36705,6 @@ mod tests {
                     Step::At(10_000),
                 ],
                 expect: &[(A, &[5_000, 10_000])],
-                head: Head::Breaks(&[(A, &[5_000, 7_000, 10_000])]),
             },
             Row {
                 name: "R8 two windows, B opened at 3 s",
@@ -36784,7 +36725,6 @@ mod tests {
                     Step::At(15_000),
                 ],
                 expect: &[(A, &[9_900, 15_000]), (B, &[9_900, 15_000])],
-                head: Head::Breaks(&[(A, &[9_900, 10_000, 15_000]), (B, &[9_900, 13_000])]),
             },
             Row {
                 name: "R9 a hand-on keeps the spacing",
@@ -36807,7 +36747,6 @@ mod tests {
                     Step::At(15_000),
                 ],
                 expect: &[(A, &[9_900, 15_000])],
-                head: Head::Breaks(&[(A, &[9_900, 10_000, 15_000])]),
             },
         ];
 
@@ -36821,7 +36760,6 @@ mod tests {
                 peer_links: &[],
                 steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 0 }],
                 expect: &[(A, FIVE_ON_GRID)],
-                head: Head::Agrees,
             },
             Row {
                 name: "D2 one stall, then the deadline",
@@ -36834,7 +36772,6 @@ mod tests {
                     Step::Follow { late_ms: 0 },
                 ],
                 expect: &[(A, &[9_900, 14_900, 19_900, 24_900, 29_900])],
-                head: Head::Breaks(&[(A, &[9_900, 10_000, 15_000, 20_000, 25_000])]),
             },
             Row {
                 name: "D3 deadline, every wake 1 s late (the price)",
@@ -36842,7 +36779,6 @@ mod tests {
                 peer_links: &[],
                 steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 1_000 }],
                 expect: &[(A, &[6_000, 12_000, 18_000, 24_000])],
-                head: Head::Differs(&[(A, &[6_000, 11_000, 16_000, 21_000, 26_000])]),
             },
             Row {
                 name: "D4 Full-mode window withholds and still sleeps",
@@ -36850,7 +36786,6 @@ mod tests {
                 peer_links: &[],
                 steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 0 }],
                 expect: &[],
-                head: Head::Agrees,
             },
             Row {
                 name: "D5 peer-link re-origination stays silent and still sleeps",
@@ -36858,7 +36793,6 @@ mod tests {
                 peer_links: &[A],
                 steps: &[OPEN_A, Step::At(0), Step::Follow { late_ms: 0 }],
                 expect: &[],
-                head: Head::Agrees,
             },
             Row {
                 name: "D6 reopened window",
@@ -36881,7 +36815,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[5_000, 12_000, 17_000])],
-                head: Head::Agrees,
             },
             Row {
                 name: "D7 two windows under the deadline",
@@ -36901,7 +36834,6 @@ mod tests {
                     (A, FIVE_ON_GRID),
                     (B, &[8_000, 13_000, 18_000, 23_000, 28_000]),
                 ],
-                head: Head::Agrees,
             },
         ];
 
@@ -36930,7 +36862,6 @@ mod tests {
                     },
                 ],
                 expect: &[(A, FIVE_ON_GRID)],
-                head: Head::Agrees,
             },
             Row {
                 name: "F1 opened by a peer-link re-origination",
@@ -36950,7 +36881,6 @@ mod tests {
                     },
                 ],
                 expect: &[],
-                head: Head::Agrees,
             },
         ];
 
@@ -36965,12 +36895,12 @@ mod tests {
         }
 
         #[test]
-        fn defect_rows_pin_head_and_break_the_spacing() {
+        fn defect_rows_follow_the_rule() {
             check_all(DEFECT);
         }
 
         #[test]
-        fn deadline_rows_follow_the_rule_or_pin_head() {
+        fn deadline_rows_follow_the_rule() {
             check_all(DEADLINE);
         }
 
@@ -36996,6 +36926,32 @@ mod tests {
             }
         }
 
+        /// `heap_bytes` counts the table of last sends: one retried window
+        /// adds exactly one record's share of a B-tree node, and nothing
+        /// else moves between the two readings.
+        #[test]
+        fn heap_bytes_counts_the_last_sends() {
+            let mut transport = make_transport();
+            transport.storage.set_discovery_path_request(
+                A,
+                IFACE_A,
+                TEST_TIME_MS + DISCOVERY_TIMEOUT_MS,
+            );
+            transport.clock.set(TEST_TIME_MS + C);
+            transport.retry_pending_discoveries(&mut OsRng);
+            assert_eq!(retried_dests(&transport.drain_actions()), Vec::from([A]));
+            assert_eq!(transport.discovery_last_sent.len(), 1);
+            let with = transport.heap_bytes();
+            transport.discovery_last_sent.clear();
+            let without = transport.heap_bytes();
+            let record = core::mem::size_of::<(Dest, (u64, u64))>();
+            assert_eq!(
+                with - without,
+                crate::heap_census::btree_bytes_model(1, record)
+            );
+            assert!(with - without > record);
+        }
+
         /// D4 and the withheld count: a Full-mode window withholds one
         /// retry per due point (five), never more, however the driver
         /// wakes.
@@ -37006,21 +36962,13 @@ mod tests {
             assert_eq!(run(row).withheld, 5, "{}", row.name);
         }
 
-        /// The oracle can fail: a row that pins HEAD while the code honours
-        /// the rule, and a control row whose expectation is not the rule's,
-        /// both report a finding.
+        /// The oracle can fail: a row whose expectation is not the rule's
+        /// reports a finding.
         #[test]
         fn oracle_reports_a_wrong_row() {
-            let wrong_head = Row {
-                name: "pins a defect F1 does not show",
-                head: Head::Breaks(&[(A, FIVE_ON_GRID)]),
-                ..CONTROLS[0]
-            };
-            assert!(!check(&wrong_head).is_empty());
             let drifted = Row {
                 name: "expects R1's HEAD output",
                 expect: &[(A, &[9_900, 10_000, 15_000, 20_000, 25_000])],
-                head: Head::Agrees,
                 ..DEFECT[0]
             };
             let findings = check(&drifted);

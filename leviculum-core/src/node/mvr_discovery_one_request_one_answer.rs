@@ -11,10 +11,10 @@
 //! alpha's own `retry_pending_discoveries` re-originations, each with a
 //! fresh random tag. The first of them fired 1 to 3 ms after the window
 //! opened (`SER RX -> 1 actions` at t=30347, `timeout: 1 actions` at
-//! t=30348; again at t=161425 / t=161427), because the retry throttle
-//! compares against `last_discovery_retry_ms`, which the window's opening
-//! does not set and which is stale whenever no window was pending in the
-//! last `DISCOVERY_RETRY_INTERVAL_MS`.
+//! t=30348; again at t=161425 / t=161427), because the retry throttle of
+//! that time compared against a global `last_discovery_retry_ms`, which the
+//! window's opening did not set and which was stale whenever no window had
+//! been pending in the last `DISCOVERY_RETRY_INTERVAL_MS`.
 //!
 //! The second answer then sat in beta's LoRa queue in front of the rncp
 //! link proof (beta t=185534, 2.7 s of airtime ahead of the proof at

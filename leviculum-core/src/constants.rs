@@ -228,7 +228,7 @@ pub const PATH_REQUEST_TIMEOUT_MS: u64 = 15_000;
 
 /// Timeout for discovery path request entries (milliseconds).
 /// Longer than PATH_REQUEST_TIMEOUT_MS to allow multiple retries over slow
-/// links (LoRa). With 5s retry interval: 6 attempts in 30s window.
+/// links (LoRa). With 5s retry interval: up to 6 attempts in 30s window.
 pub const DISCOVERY_TIMEOUT_MS: u64 = 30_000;
 
 /// Interval between discovery path request retries (milliseconds).
