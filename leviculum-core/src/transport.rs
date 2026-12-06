@@ -35807,6 +35807,9 @@ mod tests {
         const B: Dest = [0xB2; TRUNCATED_HASHBYTES];
         /// A second discovering interface, the heir of a hand-on (R9).
         const IFACE_C: usize = 2;
+        /// The interface `make_transport` names besides `IFACE_A`; it
+        /// carries the live peer link of a #365 re-origination.
+        const IFACE_PEER: usize = 1;
         /// The most wake-ups a deadline-driven driver may take over one
         /// window: its five retry points plus one.
         const MAX_WAKES: usize = 6;
@@ -35824,8 +35827,24 @@ mod tests {
             /// it, until the next one would fall on or after the expiry of
             /// the last open window.
             Follow { late_ms: u64 },
-            /// A window opens (a request with no pending window).
+            /// A window opens (a request with no pending window), put into
+            /// the store directly.
             Open { at: u64, dest: Dest, iface: usize },
+            /// A window opens through the transport's own request path: a
+            /// path request for `dest` arrives on the discovering `iface`
+            /// and `handle_path_request` opens the window itself.
+            Request { at: u64, dest: Dest, iface: usize },
+            /// A window opens as a peer-link re-origination (#365): `peer`
+            /// has a live peer, a path request for `dest` arrives on the
+            /// non-discovering `iface`, and `reoriginate_toward_peer_links`
+            /// opens the window itself. The row lists `dest` in
+            /// `peer_links`.
+            PeerRequest {
+                at: u64,
+                dest: Dest,
+                iface: usize,
+                peer: usize,
+            },
             /// A further interface asks while the window is pending (#433).
             Join { at: u64, dest: Dest, iface: usize },
             /// An interface goes away (`remove_discovery_requesters_for_interface`).
@@ -36039,7 +36058,11 @@ mod tests {
 
         fn event_of(step: Step) -> Option<Event> {
             match step {
-                Step::Open { at, dest, iface } => Some(Event::Open { t: at, dest, iface }),
+                Step::Open { at, dest, iface }
+                | Step::Request { at, dest, iface }
+                | Step::PeerRequest {
+                    at, dest, iface, ..
+                } => Some(Event::Open { t: at, dest, iface }),
                 Step::Join { dest, iface, .. } => Some(Event::Join { dest, iface }),
                 Step::Down { iface, .. } => Some(Event::Down { iface }),
                 Step::Remove { dest, .. } => Some(Event::Remove { dest }),
@@ -36120,6 +36143,28 @@ mod tests {
             Event::Tick { t, sent }
         }
 
+        /// A path request for `dest` from a neighbour, with a tag no other
+        /// request of a row carries.
+        fn path_request(transport: &Transport<MockClock, MemoryStorage>, dest: Dest) -> Packet {
+            let mut data = Vec::from(dest);
+            data.extend_from_slice(&[0xEE; TRUNCATED_HASHBYTES]);
+            Packet {
+                flags: PacketFlags {
+                    ifac_flag: false,
+                    header_type: HeaderType::Type1,
+                    context_flag: false,
+                    transport_type: TransportType::Broadcast,
+                    dest_type: DestinationType::Plain,
+                    packet_type: PacketType::Data,
+                },
+                hops: 1,
+                transport_id: None,
+                destination_hash: *transport.path_request_hash(),
+                context: PacketContext::None,
+                data: PacketData::Owned(data),
+            }
+        }
+
         /// The transport's output for a row.
         fn run(row: &Row) -> Trace {
             let mut transport = make_transport();
@@ -36174,6 +36219,34 @@ mod tests {
                         if row.peer_links.contains(&dest) {
                             transport.peer_link_reoriginations.insert(dest);
                         }
+                        events.push(Event::Open { t: at, dest, iface });
+                    }
+                    Step::Request { at, dest, iface }
+                    | Step::PeerRequest {
+                        at, dest, iface, ..
+                    } => {
+                        transport.clock.set(TEST_TIME_MS + at);
+                        if let Step::PeerRequest { peer, .. } = step {
+                            transport.set_interface_peer_count(peer, 1);
+                        }
+                        transport
+                            .handle_path_request(path_request(&transport, dest), iface)
+                            .unwrap();
+                        // The request's own emission is the opening, not a
+                        // retry; a tick must not count it.
+                        transport.drain_actions();
+                        assert_eq!(
+                            transport.storage.get_discovery_path_request(&dest),
+                            Some((iface, TEST_TIME_MS + at + DISCOVERY_TIMEOUT_MS)),
+                            "{}: the request did not open the window",
+                            row.name
+                        );
+                        assert_eq!(
+                            transport.peer_link_reoriginations.contains(&dest),
+                            row.peer_links.contains(&dest),
+                            "{}: the window opened on the other path",
+                            row.name
+                        );
                         events.push(Event::Open { t: at, dest, iface });
                     }
                     Step::Join { at, dest, iface } => {
@@ -36793,9 +36866,63 @@ mod tests {
             },
         ];
 
+        /// F1 again, with the window opened by the transport's real request
+        /// paths instead of the store: `handle_path_request`'s discovery
+        /// arm (the `set_discovery_path_request` in its case 3) and the
+        /// peer-link re-origination (`reoriginate_toward_peer_links`).
+        /// Both assert S, L and D as F1 does; the peer-link window is never
+        /// retried on the air (D5), so it sends nothing and withholds
+        /// nothing.
+        const REAL_PATHS: &[Row] = &[
+            Row {
+                name: "F1 opened by a path request",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    Step::Request {
+                        at: 0,
+                        dest: A,
+                        iface: IFACE_A,
+                    },
+                    Step::Every {
+                        from: 0,
+                        to: 30_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[(A, FIVE_ON_GRID)],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "F1 opened by a peer-link re-origination",
+                modes: &[(IFACE_A, InterfaceMode::Full)],
+                peer_links: &[A],
+                steps: &[
+                    Step::PeerRequest {
+                        at: 0,
+                        dest: A,
+                        iface: IFACE_A,
+                        peer: IFACE_PEER,
+                    },
+                    Step::Every {
+                        from: 0,
+                        to: 30_000,
+                        step: 5_000,
+                    },
+                ],
+                expect: &[],
+                head: Head::Agrees,
+            },
+        ];
+
         #[test]
         fn control_rows_follow_the_rule() {
             check_all(CONTROLS);
+        }
+
+        #[test]
+        fn rows_opened_by_the_real_request_paths_follow_the_rule() {
+            check_all(REAL_PATHS);
         }
 
         #[test]
