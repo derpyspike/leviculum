@@ -36361,6 +36361,19 @@ mod tests {
             Ok(())
         }
 
+        /// How many windows a row opens; the wake bound is per window.
+        fn windows(row: &Row) -> usize {
+            row.steps
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step,
+                        Step::Open { .. } | Step::Request { .. } | Step::PeerRequest { .. }
+                    )
+                })
+                .count()
+        }
+
         /// Every finding of one row, empty when the row holds.
         fn check(row: &Row) -> Vec<String> {
             let mut findings = Vec::new();
@@ -36379,8 +36392,13 @@ mod tests {
             if !got.busy.is_empty() {
                 fail(format!("D broken: {:?}", got.busy));
             }
-            if got.max_wakes > MAX_WAKES {
-                fail(format!("{} wakes for one window", got.max_wakes));
+            let wake_limit = MAX_WAKES * windows(row);
+            if got.max_wakes > wake_limit {
+                fail(format!(
+                    "{} wakes for {} windows, at most {wake_limit}",
+                    got.max_wakes,
+                    windows(row)
+                ));
             }
             match row.head {
                 Head::Agrees => {
@@ -36793,8 +36811,9 @@ mod tests {
             },
         ];
 
-        /// D1-D6: drivers that wake on the deadline, the accepted price
-        /// (D3), and the traps of a fix (D4, D5, D6).
+        /// D1-D7: drivers that wake on the deadline, the accepted price
+        /// (D3), the traps of a fix (D4, D5, D6), and two windows under one
+        /// deadline (D7: the deadline is a minimum over the windows).
         const DEADLINE: &[Row] = &[
             Row {
                 name: "D1 deadline, on time",
@@ -36862,6 +36881,26 @@ mod tests {
                     },
                 ],
                 expect: &[(A, &[5_000, 12_000, 17_000])],
+                head: Head::Agrees,
+            },
+            Row {
+                name: "D7 two windows under the deadline",
+                modes: NO_MODES,
+                peer_links: &[],
+                steps: &[
+                    OPEN_A,
+                    Step::At(0),
+                    Step::Open {
+                        at: 3_000,
+                        dest: B,
+                        iface: IFACE_A,
+                    },
+                    Step::Follow { late_ms: 0 },
+                ],
+                expect: &[
+                    (A, FIVE_ON_GRID),
+                    (B, &[8_000, 13_000, 18_000, 23_000, 28_000]),
+                ],
                 head: Head::Agrees,
             },
         ];
@@ -36933,6 +36972,28 @@ mod tests {
         #[test]
         fn deadline_rows_follow_the_rule_or_pin_head() {
             check_all(DEADLINE);
+        }
+
+        /// Every row with what the transport sends, for a report
+        /// (`--nocapture`); the assertions live in the tests above.
+        #[test]
+        fn print_the_table() {
+            extern crate std;
+            for row in CONTROLS
+                .iter()
+                .chain(DEFECT)
+                .chain(DEADLINE)
+                .chain(REAL_PATHS)
+            {
+                let got = run(row);
+                std::println!(
+                    "ROW {:<62} sends {} | withheld {} | wakes {}",
+                    row.name,
+                    show(&sends_of(&got)),
+                    got.withheld,
+                    got.max_wakes
+                );
+            }
         }
 
         /// D4 and the withheld count: a Full-mode window withholds one
