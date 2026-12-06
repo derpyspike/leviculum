@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "leviculum-rrc"
-version = "0.10.0-dev.27"
+version = "0.10.0-dev.28"
 
 [[package]]
 name = "leviculum-rrc-fuzz"
