@@ -36926,6 +36926,36 @@ mod tests {
             }
         }
 
+        /// D6 read before the next tick: a window reopened after its
+        /// destination retried in an earlier window is due one cadence
+        /// after its own opening, not after the earlier window's last send,
+        /// even while that record is still stored (a tick prunes it).
+        #[test]
+        fn reopened_window_deadline_ignores_the_earlier_send() {
+            let mut transport = make_transport();
+            transport.storage.set_discovery_path_request(
+                A,
+                IFACE_A,
+                TEST_TIME_MS + DISCOVERY_TIMEOUT_MS,
+            );
+            transport.clock.set(TEST_TIME_MS + C);
+            transport.retry_pending_discoveries(&mut OsRng);
+            assert_eq!(retried_dests(&transport.drain_actions()), Vec::from([A]));
+            transport.clock.set(TEST_TIME_MS + 6_000);
+            transport.forget_discovery_requesters(&A);
+            transport.clock.set(TEST_TIME_MS + 7_000);
+            transport.storage.set_discovery_path_request(
+                A,
+                IFACE_A,
+                TEST_TIME_MS + 7_000 + DISCOVERY_TIMEOUT_MS,
+            );
+            assert!(transport.discovery_last_sent.contains_key(&A));
+            assert_eq!(
+                transport.next_discovery_retry_deadline(),
+                Some(TEST_TIME_MS + 7_000 + C)
+            );
+        }
+
         /// `heap_bytes` counts the table of last sends: one retried window
         /// adds exactly one record's share of a B-tree node, and nothing
         /// else moves between the two readings.
