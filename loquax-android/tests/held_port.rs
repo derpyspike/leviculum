@@ -163,10 +163,12 @@ fn port_zero_binds_never_get_a_held_number() {
 /// `connect` even ones, so ports held by [`HeldPort::new`] are never in a
 /// connect's way whatever the kernel does; this test holds the
 /// [`HELD_IN_THE_WAY`] even numbers right ahead of where the connects to one
-/// target are going, by [`HeldPort::at`], and makes 1 000 of them. With the
-/// holds dropped and their numbers kept, this test is red. It also asserts
-/// that the holds were in the way (see [`connects_skip_the_holds`]): on a
-/// kernel that picked ports elsewhere the test would prove nothing.
+/// target are going, by [`HeldPort::at`], and makes [`DRAWS`] of them. With the
+/// holds dropped and their numbers kept, this test is red
+/// (`a_connect_onto_a_held_number_is_red`). It also asserts that the holds
+/// were in the way (see [`connects_skip_the_holds`]): on a kernel that picked
+/// ports elsewhere the test would prove nothing
+/// (`holds_out_of_the_way_are_red`).
 ///
 /// The held numbers wrap at the end of the ephemeral range as the connects
 /// do. The gate's red at cab93b38 (window 53364..=54390, a connect landed
@@ -194,6 +196,116 @@ fn outgoing_connects_never_get_a_held_number_past_a_strangers_bind() {
     connects_skip_the_holds(Setup::StrangerPastTheWindow);
 }
 
+/// A foreign process that connects to one fixed address while a cell runs
+/// moves the cursor the first target's connects scan from (LV-1151: the land
+/// gate on 6df02d61 was red with "outgoing connect 0 landed 19790 past the
+/// one before"). Here the stranger connects [`FOREIGN_CONNECTS`] times to the
+/// first target right before draw 0 of every attempt: the first attempt is
+/// spoiled with exactly the gate's message, a later one, on a fresh target,
+/// is not, and the cell is green. Three runs per setup, nine in a row.
+/// Later attempts may be spoiled too, by jumps this test does not make (see
+/// [`ATTEMPTS`]); the stranger never reaches their targets.
+#[test]
+fn a_foreign_flow_beside_the_first_target_does_not_decide_the_cell() {
+    for setup in [
+        Setup::AsTheKernelPicks,
+        Setup::AtTheRangeEnd,
+        Setup::StrangerPastTheWindow,
+    ] {
+        for run in 0..3 {
+            let first = TcpListener::bind("127.0.0.1:0").expect("the first target");
+            let mut stranger = Stranger::at(&first);
+            let spoiled = connects_skip_the_holds_with(
+                setup,
+                Some(first),
+                &mut |_: &TcpListener| stranger.connect(FOREIGN_CONNECTS),
+                Fault::None,
+            );
+            assert!(
+                spoiled
+                    .first()
+                    .is_some_and(|first| first.starts_with("attempt 0: outgoing connect 0 landed")),
+                "run {run}: the stranger did not spoil the first attempt: {spoiled:?}"
+            );
+            assert!(
+                spoiled[0].contains("outgoing connect 0 landed")
+                    && spoiled[0].contains("the kernel did not scan forward"),
+                "run {run}: the first attempt was spoiled for another reason: {}",
+                spoiled[0]
+            );
+        }
+    }
+}
+
+/// The counter-test to the one above: a stranger that follows the cell to
+/// every target it tries spoils every attempt, and the cell is red. A kernel
+/// that does not scan forward from the last connect spoils every attempt the
+/// same way, so the jump check can still fail a cell.
+#[test]
+fn a_cursor_moved_in_every_attempt_is_red() {
+    let message = red_message(|| {
+        connects_skip_the_holds_with(
+            Setup::AsTheKernelPicks,
+            None,
+            &mut |target: &TcpListener| Stranger::at(target).connect(FOREIGN_CONNECTS),
+            Fault::None,
+        );
+    });
+    assert!(
+        message.contains(&format!("all {ATTEMPTS} attempts"))
+            && message.contains("the kernel did not scan forward"),
+        "red for another reason: {message}"
+    );
+}
+
+/// The defect the cells exist to catch: a connect that gets a held number.
+/// The holds are dropped and their numbers kept, so the kernel hands the
+/// next connect the first of them; the cell is red at once, without another
+/// attempt.
+#[test]
+fn a_connect_onto_a_held_number_is_red() {
+    let message = red_message(|| {
+        connects_skip_the_holds_with(
+            Setup::AsTheKernelPicks,
+            None,
+            &mut |_: &TcpListener| {},
+            Fault::HoldsDroppedNumbersKept,
+        );
+    });
+    assert!(
+        message.contains("got the held port"),
+        "red for another reason: {message}"
+    );
+}
+
+/// The earlier proof that the holds were in the way still fails a cell: a
+/// window held 2 048 numbers behind the connects, where [`DRAWS`] steps of at
+/// most [`SLACK`] never reach, is
+/// red, without another attempt.
+#[test]
+fn holds_out_of_the_way_are_red() {
+    let message = red_message(|| {
+        connects_skip_the_holds_with(
+            Setup::AsTheKernelPicks,
+            None,
+            &mut |_: &TcpListener| {},
+            Fault::WindowBehindTheConnects,
+        );
+    });
+    assert!(
+        message.contains("the holds were not in their way"),
+        "red for another reason: {message}"
+    );
+}
+
+/// The text a cell panicked with; panics itself if the cell was green.
+fn red_message(cell: impl FnOnce()) -> String {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(cell)) {
+        Ok(()) => panic!("the cell was green"),
+        Err(payload) => panic_message(payload.as_ref()),
+    }
+}
+
 /// Where the held window starts, and what else holds a port.
 #[derive(Clone, Copy, PartialEq)]
 enum Setup {
@@ -207,6 +319,19 @@ enum Setup {
     StrangerPastTheWindow,
 }
 
+/// A defect a counter-test puts into an attempt.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    /// The attempt as the cells run it.
+    None,
+    /// The held sockets are closed before the first draw and their numbers
+    /// kept: the connects land on them.
+    HoldsDroppedNumbersKept,
+    /// The window is held 2 048 numbers behind the first connect, where the
+    /// connects do not go.
+    WindowBehindTheConnects,
+}
+
 /// How many even numbers ahead of the connects a cell holds.
 const HELD_IN_THE_WAY: u32 = 256;
 
@@ -217,6 +342,28 @@ const HELD_IN_THE_WAY: u32 = 256;
 /// number bound in between: 64 leaves room for 24 strangers' binds in one
 /// step besides the held numbers, which are counted exactly.
 const SLACK: u32 = 64;
+
+/// How many connects an attempt makes. The first one after the holds passes
+/// the whole window, so the held numbers are all passed by draw 0 unless a
+/// hold failed; the rest show that the connects keep scanning forward. A
+/// random pick makes a short step in about 200, never 128 in a row.
+const DRAWS: u32 = 128;
+
+/// How many fresh targets a cell tries before a jump past [`SLACK`] fails
+/// it; see [`connects_skip_the_holds`]. Besides the foreign connects the
+/// cells are built to tolerate, this pass saw targets nobody else dialed
+/// jump by 2 700 to 25 000 in the middle of an attempt, about once in 600
+/// draws, while the host ran slowly (a 55 s run of this binary instead of
+/// 6 s; cause not found, LV-1151). With [`DRAWS`] per attempt such a period
+/// spoils about one attempt in five, and all eight in about one cell in
+/// 600 000.
+const ATTEMPTS: usize = 8;
+
+/// How many times the stranger of the foreign-flow cells connects before
+/// draw 0. Each connect moves the cursor by at least 2 after the first has
+/// passed the window, so 64 put draw 0 at least 642 past the start, beyond
+/// the 576 the check allows there.
+const FOREIGN_CONNECTS: usize = 64;
 
 /// One cell of `connects_skip_the_holds` runs at a time: each holds up to
 /// [`HELD_IN_THE_WAY`] + 1 sockets, and the binary's descriptors must fit a
@@ -246,7 +393,33 @@ fn dial(target: &TcpListener, to: std::net::SocketAddr) -> u16 {
     port
 }
 
-/// Hold the even numbers ahead of a target's connects and dial it 1 000
+/// Someone outside a cell's own sequence who connects to one fixed address,
+/// as another process on the host does. It keeps its own handle on the
+/// listener there, so the address stays taken after the cell dropped its
+/// own, and accepts what it dials.
+struct Stranger {
+    listener: TcpListener,
+    to: std::net::SocketAddr,
+}
+
+impl Stranger {
+    /// A stranger that connects to `target`'s address.
+    fn at(target: &TcpListener) -> Self {
+        Self {
+            listener: target.try_clone().expect("the stranger's listener"),
+            to: target.local_addr().expect("addr"),
+        }
+    }
+
+    /// `n` connects, each accepted and closed.
+    fn connect(&mut self, n: usize) {
+        for _ in 0..n {
+            dial(&self.listener, self.to);
+        }
+    }
+}
+
+/// Hold the even numbers ahead of a target's connects and dial it [`DRAWS`]
 /// times: no connect gets a held number, and the holds were in the way.
 ///
 /// "In the way" is checked so that a kernel picking connect ports at random
@@ -254,12 +427,27 @@ fn dial(target: &TcpListener, to: std::net::SocketAddr) -> u16 {
 /// before the holds, for the first) by at most [`SLACK`] plus two for each
 /// held number in between: the kernel scans forward from the last connect
 /// and skips what is bound. And the connects together must pass over every
-/// held number. A random pick makes one short step in about 200, never 1 000
-/// in a row. Something else on the host may already use a number in the
+/// held number. A random pick makes one short step in about 200, never
+/// [`DRAWS`] in a row. Something else on the host may already use a number in the
 /// window (a connect or a TIME_WAIT from another process: the nightly's
 /// Python daemons leave thousands), so the hold there fails and a connect
 /// may land in that gap; the check does not mind where the connects land,
 /// only how far they jump.
+///
+/// The cursor the kernel scans from is not the target's alone. It is one
+/// entry of `table_perturb`, a table of 65 536 shared by every network
+/// namespace and picked by a hash of the destination: every connect anyone
+/// on the host makes to the same address, or to one of the other addresses
+/// that hash to the same entry, moves it on by 2 to 16 (measured for LV-1151:
+/// a flow found to share the entry, connected to 2 000 times before draw 0,
+/// made every setup red with "landed 18 278 past"; 2 000 connects to unrelated
+/// addresses moved it not at all). A cell cannot see those connects, so a
+/// jump past the bound spoils only its attempt: the cell tries again on a
+/// fresh target, whose entry a given foreign flow shares with a chance of
+/// one in 65 536, and is red only when all [`ATTEMPTS`] are spoiled, as on a
+/// kernel that does not scan forward. A held number taken, or a window the
+/// connects never passed in short steps, fails the cell at once: nobody
+/// else's connects can bring either about.
 ///
 /// Descriptor budget: [`ONE_CONNECT_CELL_AT_A_TIME`] lets one cell hold
 /// sockets at a time, at most [`HELD_IN_THE_WAY`] + 1 (the stranger) plus
@@ -267,10 +455,49 @@ fn dial(target: &TcpListener, to: std::net::SocketAddr) -> u16 {
 /// holds 64 beside it and every other test of the binary one or two, so the
 /// binary peaks near 330 sockets, well under a limit of 1024.
 fn connects_skip_the_holds(setup: Setup) {
-    use std::collections::HashSet;
+    connects_skip_the_holds_with(setup, None, &mut |_: &TcpListener| {}, Fault::None);
+}
+
+/// [`connects_skip_the_holds`] with what the tests of the check put in: the
+/// first attempt's target (a fresh one when `None`), what happens beside the
+/// cell right before draw 0 of each attempt, given that attempt's target, and
+/// a fault. Returns the messages of the spoiled attempts of a green cell.
+fn connects_skip_the_holds_with(
+    setup: Setup,
+    mut first: Option<TcpListener>,
+    beside: &mut dyn FnMut(&TcpListener),
+    fault: Fault,
+) -> Vec<String> {
     let _one = ONE_CONNECT_CELL_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut spoiled = Vec::new();
+    for attempt in 0..ATTEMPTS {
+        let target = match first.take() {
+            Some(target) => target,
+            None => TcpListener::bind("127.0.0.1:0").expect("a dial target"),
+        };
+        match connects_skip_the_holds_once(setup, &target, beside, fault) {
+            Ok(()) => return spoiled,
+            Err(jump) => spoiled.push(format!("attempt {attempt}: {jump}")),
+        }
+    }
+    panic!(
+        "all {ATTEMPTS} attempts, each on a fresh target, had a connect jump past the bound: \
+         {spoiled:#?}"
+    );
+}
+
+/// One attempt of [`connects_skip_the_holds`] on `target`: `Err` with the
+/// message when a connect jumped further than the check allows, a panic when
+/// a connect got a held number or the holds were not in the way.
+fn connects_skip_the_holds_once(
+    setup: Setup,
+    target: &TcpListener,
+    beside: &mut dyn FnMut(&TcpListener),
+    fault: Fault,
+) -> Result<(), String> {
+    use std::collections::HashSet;
     let (low, high) = ephemeral_range();
     // The kernel scans `low..=high` rounded down to an even count of numbers
     // (`__inet_hash_connect`), and wraps there.
@@ -280,30 +507,37 @@ fn connects_skip_the_holds(setup: Setup) {
         |offset: u32| u16::try_from(u32::from(low) + offset % span).expect("a port in the range");
     // How far `to` lies after `from`, counting forward through the wrap.
     let ahead = |from: u16, to: u16| (offset(to) + span - offset(from)) % span;
-    let target = TcpListener::bind("127.0.0.1:0").expect("a dial target");
     let to = target.local_addr().expect("addr");
-    let mut start = dial(&target, to);
+    let mut start = dial(target, to);
     if setup == Setup::AtTheRangeEnd {
         let mut dials = 0u32;
         while offset(start) < span - 256 {
             dials += 1;
             assert!(dials < 30_000, "the connects never reached the range end");
-            start = dial(&target, to);
+            start = dial(target, to);
         }
     }
-    let held: Vec<HeldPort> = (1..=HELD_IN_THE_WAY)
-        .map(|step| port_at(offset(start) + 2 * step))
+    let window = match fault {
+        Fault::WindowBehindTheConnects => offset(start) + span - 2_048,
+        Fault::None | Fault::HoldsDroppedNumbersKept => offset(start),
+    };
+    let mut held: Vec<HeldPort> = (1..=HELD_IN_THE_WAY)
+        .map(|step| port_at(window + 2 * step))
         .filter_map(HeldPort::at)
         .collect();
     assert!(held.len() >= 64, "only {} ports held", held.len());
     let _stranger = (setup == Setup::StrangerPastTheWindow)
-        .then(|| HeldPort::at(port_at(offset(start) + 2 * (HELD_IN_THE_WAY + 1))))
+        .then(|| HeldPort::at(port_at(window + 2 * (HELD_IN_THE_WAY + 1))))
         .flatten();
     let numbers: HashSet<u16> = held.iter().map(HeldPort::port).collect();
+    if fault == Fault::HoldsDroppedNumbersKept {
+        held.clear();
+    }
     let mut passed: HashSet<u16> = HashSet::new();
     let mut previous = start;
-    for draw in 0..1_000 {
-        let port = dial(&target, to);
+    beside(target);
+    for draw in 0..DRAWS {
+        let port = dial(target, to);
         assert!(
             !numbers.contains(&port),
             "outgoing connect {draw} got the held port {port}"
@@ -315,13 +549,14 @@ fn connects_skip_the_holds(setup: Setup) {
             .filter(|&n| ahead(previous, n) < step && n != previous)
             .collect();
         let allowed = SLACK + 2 * u32::try_from(skipped.len()).expect("a count");
-        assert!(
-            step > 0 && step <= allowed,
-            "outgoing connect {draw} landed {step} past the one before ({previous} to {port}, \
-             {} held numbers between, at most {allowed} allowed): the kernel did not scan \
-             forward from the last connect",
-            skipped.len()
-        );
+        if step == 0 || step > allowed {
+            return Err(format!(
+                "outgoing connect {draw} landed {step} past the one before ({previous} to {port}, \
+                 {} held numbers between, at most {allowed} allowed): the kernel did not scan \
+                 forward from the last connect",
+                skipped.len()
+            ));
+        }
         passed.extend(skipped);
         previous = port;
     }
@@ -333,4 +568,5 @@ fn connects_skip_the_holds(setup: Setup) {
         passed.len(),
         numbers.len()
     );
+    Ok(())
 }
