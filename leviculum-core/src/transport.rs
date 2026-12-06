@@ -35882,12 +35882,21 @@ mod tests {
             last: u64,
         }
 
-        /// The rule's own state, mirroring the bookkeeping of the windows
-        /// (opening, batching, hand-on) but not the retry decision.
-        struct Rule<'a> {
-            row: &'a Row,
+        /// The bookkeeping of the windows (opening, batching, hand-on), as
+        /// the transport does it, shared by the rule and by S so both drop
+        /// and hand on windows alike. `last` is the opening or the last
+        /// retry point.
+        #[derive(Default)]
+        struct Book {
             windows: BTreeMap<Dest, Window>,
             extras: BTreeSet<(Dest, usize)>,
+        }
+
+        /// The rule's own state: the windows' bookkeeping, not the retry
+        /// decision.
+        struct Rule<'a> {
+            row: &'a Row,
+            book: Book,
             withheld: u64,
         }
 
@@ -35895,8 +35904,7 @@ mod tests {
             fn new(row: &'a Row) -> Self {
                 Self {
                     row,
-                    windows: BTreeMap::new(),
-                    extras: BTreeSet::new(),
+                    book: Book::default(),
                     withheld: 0,
                 }
             }
@@ -35919,6 +35927,7 @@ mod tests {
             fn on_air(&self, dest: &Dest) -> bool {
                 !self.row.peer_links.contains(dest)
                     && self
+                        .book
                         .windows
                         .get(dest)
                         .is_some_and(|w| self.mode(w.iface).discovers_paths())
@@ -35926,7 +35935,8 @@ mod tests {
 
             /// The windows the rule says are due at `t`.
             fn due(&self, t: u64) -> Vec<Dest> {
-                self.windows
+                self.book
+                    .windows
                     .iter()
                     .filter(|(_, w)| t < w.expiry && t >= w.last.saturating_add(C))
                     .map(|(d, _)| *d)
@@ -35940,7 +35950,7 @@ mod tests {
                 for d in self.due(t) {
                     let on_air = self.on_air(&d);
                     let full = !self.row.peer_links.contains(&d) && !on_air;
-                    if let Some(w) = self.windows.get_mut(&d) {
+                    if let Some(w) = self.book.windows.get_mut(&d) {
                         w.last = t;
                     }
                     if on_air {
@@ -35955,7 +35965,8 @@ mod tests {
             /// The rule's wake-up deadline: the earliest `last + C` that
             /// lies before its window's expiry.
             fn deadline(&self) -> Option<u64> {
-                self.windows
+                self.book
+                    .windows
                     .values()
                     .filter_map(|w| {
                         let at = w.last.saturating_add(C);
@@ -35965,13 +35976,20 @@ mod tests {
             }
 
             fn horizon(&self) -> Option<u64> {
-                self.windows.values().map(|w| w.expiry).max()
+                self.book.windows.values().map(|w| w.expiry).max()
             }
 
+            fn apply(&mut self, event: &Event) {
+                self.book.apply(event);
+            }
+        }
+
+        impl Book {
             /// The bookkeeping of everything but a tick, as the transport
             /// does it: a store that keeps the first request, a batched
             /// requester that is not the owner, a hand-on to the lowest
-            /// batched interface.
+            /// batched interface, and a window dropped when its owner goes
+            /// down with no batched heir.
             fn apply(&mut self, event: &Event) {
                 match *event {
                     Event::Tick { .. } => {}
@@ -36218,34 +36236,27 @@ mod tests {
         }
 
         /// S: every send of a window lies at least one cadence after its
-        /// opening or its previous send, and before its expiry.
+        /// opening or its previous send, and before its expiry; a window
+        /// removed, or dropped with its owner and no heir, sends nothing.
         fn safety(trace: &Trace) -> Result<(), String> {
-            // dest -> (last send or opening, expiry)
-            let mut open: BTreeMap<Dest, (u64, u64)> = BTreeMap::new();
+            let mut book = Book::default();
             for event in &trace.events {
-                match event {
-                    Event::Open { t, dest, .. } => {
-                        open.entry(*dest).or_insert((*t, t + DISCOVERY_TIMEOUT_MS));
+                let Event::Tick { t, sent } = event else {
+                    book.apply(event);
+                    continue;
+                };
+                for d in sent {
+                    let Some(w) = book.windows.get_mut(d) else {
+                        return Err(format!("a send at {t} for no open window"));
+                    };
+                    let gap = *t as i128 - w.last as i128;
+                    if gap < C as i128 {
+                        return Err(format!("sends at {} and {t} are {gap} ms apart", w.last));
                     }
-                    Event::Remove { dest } => {
-                        open.remove(dest);
+                    if *t >= w.expiry {
+                        return Err(format!("a send at {t} at or after expiry {}", w.expiry));
                     }
-                    Event::Tick { t, sent } => {
-                        for d in sent {
-                            let Some((last, expiry)) = open.get_mut(d) else {
-                                return Err(format!("a send at {t} for no open window"));
-                            };
-                            let gap = *t as i128 - *last as i128;
-                            if gap < C as i128 {
-                                return Err(format!("sends at {last} and {t} are {gap} ms apart"));
-                            }
-                            if *t >= *expiry {
-                                return Err(format!("a send at {t} at or after expiry {expiry}"));
-                            }
-                            *last = *t;
-                        }
-                    }
-                    Event::Join { .. } | Event::Down { .. } => {}
+                    w.last = *t;
                 }
             }
             Ok(())
@@ -36264,12 +36275,12 @@ mod tests {
                     if rule.on_air(&d) && !sent.contains(&d) {
                         return Err(format!("a due retry at {t} was not sent"));
                     }
-                    if let Some(w) = rule.windows.get_mut(&d) {
+                    if let Some(w) = rule.book.windows.get_mut(&d) {
                         w.last = *t;
                     }
                 }
                 for d in sent {
-                    if let Some(w) = rule.windows.get_mut(d) {
+                    if let Some(w) = rule.book.windows.get_mut(d) {
                         w.last = *t;
                     }
                 }
@@ -36829,6 +36840,46 @@ mod tests {
                 findings.iter().any(|f| f.contains("drifted")),
                 "{findings:?}"
             );
+            // A window whose owner goes down with no batched heir is gone,
+            // as `Rule::apply` and the transport drop it: a later send for
+            // it is a send for no open window, however well spaced.
+            let open = Event::Open {
+                t: 0,
+                dest: A,
+                iface: IFACE_A,
+            };
+            let late_send = Event::Tick {
+                t: 5_000,
+                sent: Vec::from([A]),
+            };
+            let trace = |events: Vec<Event>| Trace {
+                events,
+                withheld: 0,
+                max_wakes: 0,
+                busy: Vec::new(),
+            };
+            let orphaned = trace(Vec::from([
+                open.clone(),
+                Event::Down { iface: IFACE_A },
+                late_send.clone(),
+            ]));
+            assert!(
+                safety(&orphaned).is_err_and(|e| e.contains("for no open window")),
+                "S missed a send after a no-heir Down: {:?}",
+                safety(&orphaned)
+            );
+            // The positive control: with a batched heir the window is
+            // handed on, not dropped, and the same send keeps S.
+            let handed_on = trace(Vec::from([
+                open,
+                Event::Join {
+                    dest: A,
+                    iface: IFACE_C,
+                },
+                Event::Down { iface: IFACE_A },
+                late_send,
+            ]));
+            assert_eq!(safety(&handed_on), Ok(()));
         }
     }
 
