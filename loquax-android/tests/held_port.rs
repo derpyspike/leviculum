@@ -433,11 +433,13 @@ const DRAWS: u32 = 128;
 /// aside saw boundary `k`; the next starts after `k`, so a boundary falls
 /// into it only if it runs on to `k + 1`, ten seconds after a point inside
 /// the attempt before it: the two together last ten seconds or more. One
-/// green attempt here took 6 ms for the setups that start where the kernel
-/// picks and 9 to 80 ms for the range end, and the first attempt of a binary
-/// up to 0.3 s (measured for LV-1151 on the coder host in a debug build;
-/// `--nocapture` prints each), so both attempts set aside means attempts
-/// thirty times slower than the slowest of those, and that is worth a red.
+/// green attempt here took 5.7 to 6.4 ms for the setups that start where the
+/// kernel picks and 17.4 to 77.3 ms for the range end over six runs, and at
+/// most 246.6 ms under a 25 % CPU quota over two (debug build on the coder
+/// host, 2026-12-07, `--nocapture` prints each; figures cut to 0.1 ms, logs
+/// `followup-2382/nocapture-*.log` in the order's keep directory), so both
+/// attempts set aside means one attempt of five seconds or more, twenty
+/// times the slowest of those, and that is worth a red.
 const ATTEMPTS: usize = 2;
 
 /// How many times a stranger connects before draw 0 in the cells that check
@@ -449,7 +451,8 @@ const FOREIGN_CONNECTS: usize = 2_000;
 
 /// How far before the next resalt a cell that must see none starts: three
 /// seconds. `a_jump_off_a_resalt_boundary_is_red`'s attempts, with the
-/// stranger's 2 000 connects, took 55 to 180 ms (measured as for
+/// stranger's 2 000 connects, were red after 54.5 to 113.3 ms over six runs
+/// and 127.5 to 399.7 ms under a 25 % CPU quota over two (measured as for
 /// [`ATTEMPTS`]).
 const CLEAR_OF_A_RESALT_SECS: i64 = 3;
 
