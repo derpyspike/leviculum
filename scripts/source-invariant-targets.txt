@@ -105,6 +105,7 @@ skip  leviculum-cli   lnsd_without_interface_features # spawns lnsd built withou
 skip  leviculum-cli   selftest_ratchet_message_count # spawns lnsd and runs the selftest binary twice against it
 skip  leviculum-cli   storage_path_from_config   # spawns lnsd against a temp-dir config
 skip  leviculum-core  ble_reassembly_budget      # reassembly allocation under a refusing Llff heap; subject is the code
+skip  leviculum-core  board_call_transient       # measures one core call under a tracking allocator; subject is the code
 skip  leviculum-core  board_link_budget          # measures a real transfer under a tracking allocator; subject is the code
 skip  leviculum-core  compression_vectors        # reads a vector corpus, but the subject is the compressor
 skip  leviculum-core  embedded_eviction_alloc    # allocation behaviour under an embedded budget; subject is the code
