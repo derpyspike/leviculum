@@ -196,55 +196,89 @@ fn outgoing_connects_never_get_a_held_number_past_a_strangers_bind() {
     connects_skip_the_holds(Setup::StrangerPastTheWindow);
 }
 
-/// A foreign process that connects to one fixed address while a cell runs
-/// moves the cursor the first target's connects scan from (LV-1151: the land
-/// gate on 6df02d61 was red with "outgoing connect 0 landed 19790 past the
-/// one before"). Here the stranger connects [`FOREIGN_CONNECTS`] times to the
-/// first target right before draw 0 of every attempt: the first attempt is
-/// spoiled with exactly the gate's message, a later one, on a fresh target,
-/// is not, and the cell is green. Three runs per setup, nine in a row.
-/// Later attempts may be spoiled too, by jumps this test does not make (see
-/// [`ATTEMPTS`]); the stranger never reaches their targets.
+/// The one jump a cell forgives: the kernel re-salts the hash behind the
+/// connects' cursor at a [`resalt_epoch`] boundary, and here the first
+/// attempt waits right before draw 0 until one has passed. That attempt is
+/// set aside with the resalt as its reason, the next one is clean, and the
+/// cell is green. One setup, the range end, whose attempt re-reads the epoch
+/// on every dial towards its start: each crossing costs a wait of up to ten
+/// seconds, and the other setups set aside through the same code.
 #[test]
-fn a_foreign_flow_beside_the_first_target_does_not_decide_the_cell() {
+fn a_resalt_inside_an_attempt_is_forgiven() {
+    let setup = Setup::AtTheRangeEnd;
+    let mut waited = false;
+    let set_aside = connects_skip_the_holds_with(
+        &one_connect_cell(),
+        setup,
+        None,
+        &mut |_: &TcpListener| {
+            if !waited {
+                waited = true;
+                wait_for_a_resalt();
+            }
+        },
+        Fault::None,
+    );
+    assert_eq!(
+        set_aside.len(),
+        1,
+        "one attempt set aside, the one a resalt fell into: {set_aside:?}"
+    );
+    assert!(
+        set_aside[0].starts_with("attempt 0: ") && set_aside[0].contains("resalt epoch"),
+        "the attempt was set aside for another reason: {}",
+        set_aside[0]
+    );
+}
+
+/// A jump off a resalt boundary is red at once, whoever made it. Here a
+/// stranger connects [`FOREIGN_CONNECTS`] times to the first target right
+/// before draw 0 (the flow and the count of LV-1151's measurement, which made
+/// every setup red with the land gate's message on 6df02d61): draw 0 lands
+/// far past the one before, no resalt epoch boundary lies between the two,
+/// and the cell is red in attempt 0 without trying another target. The run
+/// starts at least [`CLEAR_OF_A_RESALT_SECS`] before the next boundary, so the
+/// stranger's connects cannot meet one.
+#[test]
+fn a_jump_off_a_resalt_boundary_is_red() {
     for setup in [
         Setup::AsTheKernelPicks,
         Setup::AtTheRangeEnd,
         Setup::StrangerPastTheWindow,
     ] {
-        for run in 0..3 {
-            let first = TcpListener::bind("127.0.0.1:0").expect("the first target");
-            let mut stranger = Stranger::at(&first);
-            let spoiled = connects_skip_the_holds_with(
+        let one = one_connect_cell();
+        wait_until_clear_of_a_resalt();
+        let began = std::time::Instant::now();
+        let first = TcpListener::bind("127.0.0.1:0").expect("the first target");
+        let mut stranger = Stranger::at(&first);
+        let message = red_message(|| {
+            connects_skip_the_holds_with(
+                &one,
                 setup,
                 Some(first),
                 &mut |_: &TcpListener| stranger.connect(FOREIGN_CONNECTS),
                 Fault::None,
             );
-            assert!(
-                spoiled
-                    .first()
-                    .is_some_and(|first| first.starts_with("attempt 0: outgoing connect 0 landed")),
-                "run {run}: the stranger did not spoil the first attempt: {spoiled:?}"
-            );
-            assert!(
-                spoiled[0].contains("outgoing connect 0 landed")
-                    && spoiled[0].contains("the kernel did not scan forward"),
-                "run {run}: the first attempt was spoiled for another reason: {}",
-                spoiled[0]
-            );
-        }
+        });
+        eprintln!("{setup:?}: red after {:?}", began.elapsed());
+        assert!(
+            message.contains("attempt 0: outgoing connect 0 landed")
+                && message.contains("not on a resalt boundary"),
+            "{setup:?}: red for another reason: {message}"
+        );
     }
 }
 
-/// The counter-test to the one above: a stranger that follows the cell to
-/// every target it tries spoils every attempt, and the cell is red. A kernel
-/// that does not scan forward from the last connect spoils every attempt the
-/// same way, so the jump check can still fail a cell.
+/// A stranger that follows the cell to every target spoils the first
+/// attempt that no resalt falls into, and the cell is red there: a kernel
+/// that does not scan forward from the last connect looks the same, so the
+/// jump check can still fail a cell however its attempts fall.
 #[test]
 fn a_cursor_moved_in_every_attempt_is_red() {
+    let one = one_connect_cell();
     let message = red_message(|| {
         connects_skip_the_holds_with(
+            &one,
             Setup::AsTheKernelPicks,
             None,
             &mut |target: &TcpListener| Stranger::at(target).connect(FOREIGN_CONNECTS),
@@ -252,7 +286,7 @@ fn a_cursor_moved_in_every_attempt_is_red() {
         );
     });
     assert!(
-        message.contains(&format!("all {ATTEMPTS} attempts"))
+        message.contains("not on a resalt boundary")
             && message.contains("the kernel did not scan forward"),
         "red for another reason: {message}"
     );
@@ -264,8 +298,10 @@ fn a_cursor_moved_in_every_attempt_is_red() {
 /// attempt.
 #[test]
 fn a_connect_onto_a_held_number_is_red() {
+    let one = one_connect_cell();
     let message = red_message(|| {
         connects_skip_the_holds_with(
+            &one,
             Setup::AsTheKernelPicks,
             None,
             &mut |_: &TcpListener| {},
@@ -280,12 +316,14 @@ fn a_connect_onto_a_held_number_is_red() {
 
 /// The earlier proof that the holds were in the way still fails a cell: a
 /// window held 2 048 numbers behind the connects, where [`DRAWS`] steps of at
-/// most [`SLACK`] never reach, is
-/// red, without another attempt.
+/// most [`SLACK`] never reach, is red, without another attempt unless a
+/// resalt fell into the attempt.
 #[test]
 fn holds_out_of_the_way_are_red() {
+    let one = one_connect_cell();
     let message = red_message(|| {
         connects_skip_the_holds_with(
+            &one,
             Setup::AsTheKernelPicks,
             None,
             &mut |_: &TcpListener| {},
@@ -298,6 +336,34 @@ fn holds_out_of_the_way_are_red() {
     );
 }
 
+/// A resalt that no jump shows still sets its attempt aside: the connects
+/// after it scan from a start the holds were not put for. The epoch moves
+/// by [`Fault::EpochMovedWithoutAJump`], since a real boundary shows no jump
+/// too seldom to wait for; the cell starts clear of a real one.
+#[test]
+fn a_resalt_without_a_jump_sets_its_attempt_aside() {
+    let one = one_connect_cell();
+    wait_until_clear_of_a_resalt();
+    let set_aside = connects_skip_the_holds_with(
+        &one,
+        Setup::AsTheKernelPicks,
+        None,
+        &mut |_: &TcpListener| {},
+        Fault::EpochMovedWithoutAJump,
+    );
+    assert_eq!(
+        set_aside.len(),
+        1,
+        "one attempt set aside, the one the epoch moved in: {set_aside:?}"
+    );
+    assert!(
+        set_aside[0].starts_with("attempt 0: ")
+            && set_aside[0].contains("without a jump past the bound"),
+        "the attempt was set aside for another reason: {}",
+        set_aside[0]
+    );
+}
+
 /// The text a cell panicked with; panics itself if the cell was green.
 fn red_message(cell: impl FnOnce()) -> String {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(cell)) {
@@ -307,7 +373,7 @@ fn red_message(cell: impl FnOnce()) -> String {
 }
 
 /// Where the held window starts, and what else holds a port.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Setup {
     /// Where the kernel puts the first connect to a fresh target.
     AsTheKernelPicks,
@@ -330,6 +396,13 @@ enum Fault {
     /// The window is held 2 048 numbers behind the first connect, where the
     /// connects do not go.
     WindowBehindTheConnects,
+    /// The first attempt reads the resalt epoch one higher from the middle
+    /// of its draws on, as when a boundary falls between two connects and
+    /// the kernel's new start lies, by chance, within the bound of the last
+    /// connect: no jump shows it. The bound is [`SLACK`] in 28 232 numbers
+    /// between two later draws, one re-salt in about 440, and 576 at draw 0,
+    /// one in about 50.
+    EpochMovedWithoutAJump,
 }
 
 /// How many even numbers ahead of the connects a cell holds.
@@ -349,27 +422,153 @@ const SLACK: u32 = 64;
 /// random pick makes a short step in about 200, never 128 in a row.
 const DRAWS: u32 = 128;
 
-/// How many fresh targets a cell tries before a jump past [`SLACK`] fails
-/// it; see [`connects_skip_the_holds`]. Besides the foreign connects the
-/// cells are built to tolerate, this pass saw targets nobody else dialed
-/// jump by 2 700 to 25 000 in the middle of an attempt, about once in 600
-/// draws, while the host ran slowly (a 55 s run of this binary instead of
-/// 6 s; cause not found, LV-1151). With [`DRAWS`] per attempt such a period
-/// spoils about one attempt in five, and all eight in about one cell in
-/// 600 000.
-const ATTEMPTS: usize = 8;
+/// How many attempts a cell makes before it is red because every one was
+/// set aside. An attempt is set aside for one reason only, measured inside
+/// it: a [`resalt_epoch`] boundary fell between its first connect and its
+/// last. Any other jump, a held number taken, or holds never passed is red
+/// at once.
+///
+/// Two attempts are enough, and a third would only hide a defect. The
+/// boundaries are [`resalt_period_ticks`] (ten seconds) apart. An attempt set
+/// aside saw boundary `k`; the next starts after `k`, so a boundary falls
+/// into it only if it runs on to `k + 1`, ten seconds after a point inside
+/// the attempt before it: the two together last ten seconds or more. One
+/// green attempt here took 6 ms for the setups that start where the kernel
+/// picks and 9 to 80 ms for the range end, and the first attempt of a binary
+/// up to 0.3 s (measured for LV-1151 on the coder host in a debug build;
+/// `--nocapture` prints each), so both attempts set aside means attempts
+/// thirty times slower than the slowest of those, and that is worth a red.
+const ATTEMPTS: usize = 2;
 
-/// How many times the stranger of the foreign-flow cells connects before
-/// draw 0. Each connect moves the cursor by at least 2 after the first has
-/// passed the window, so 64 put draw 0 at least 642 past the start, beyond
-/// the 576 the check allows there.
-const FOREIGN_CONNECTS: usize = 64;
+/// How many times a stranger connects before draw 0 in the cells that check
+/// the jump check. LV-1151's measurement used 2 000 connects onto the target
+/// flow; each moves the cursor by at least 2 after the first, so draw 0
+/// lands at least 4 000 past the start, far beyond the 576 the check allows
+/// there.
+const FOREIGN_CONNECTS: usize = 2_000;
+
+/// How far before the next resalt a cell that must see none starts: three
+/// seconds. `a_jump_off_a_resalt_boundary_is_red`'s attempts, with the
+/// stranger's 2 000 connects, took 55 to 180 ms (measured as for
+/// [`ATTEMPTS`]).
+const CLEAR_OF_A_RESALT_SECS: i64 = 3;
 
 /// One cell of `connects_skip_the_holds` runs at a time: each holds up to
 /// [`HELD_IN_THE_WAY`] + 1 sockets, and the binary's descriptors must fit a
 /// limit of 1024 with every test running in parallel (the harness's
 /// `just complete` ran out at 10d738e9 with three cells of 513 each).
 static ONE_CONNECT_CELL_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A cell's hold on [`ONE_CONNECT_CELL_AT_A_TIME`]. The caller takes it, so
+/// a test that must start its cell clear of a resalt waits for that after it
+/// holds the lock, not before a wait for another cell.
+type OneConnectCell = std::sync::MutexGuard<'static, ()>;
+
+/// Takes [`ONE_CONNECT_CELL_AT_A_TIME`]; a cell that panicked in another
+/// test does not poison it for the rest.
+fn one_connect_cell() -> OneConnectCell {
+    ONE_CONNECT_CELL_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `sysconf(_SC_CLK_TCK)`, the unit `times()` counts in (100 on Linux).
+fn clock_ticks_per_second() -> i64 {
+    const SC_CLK_TCK: std::os::raw::c_int = 2;
+    extern "C" {
+        fn sysconf(name: std::os::raw::c_int) -> std::os::raw::c_long;
+    }
+    // SAFETY: sysconf takes a plain integer and touches no memory of ours.
+    // `c_long` is `i64` here but 32 bits on 32-bit targets.
+    #[allow(clippy::useless_conversion)]
+    let ticks = i64::from(unsafe { sysconf(SC_CLK_TCK) });
+    assert!(ticks > 0, "sysconf(_SC_CLK_TCK) gave {ticks}");
+    ticks
+}
+
+/// The kernel's period between two re-salts of the connects' cursor, in
+/// `times()` ticks: `EPHEMERAL_PORT_SHUFFLE_PERIOD` is `10 * HZ` jiffies
+/// (`net/core/secure_seq.c`), ten seconds, and `times()` counts
+/// [`clock_ticks_per_second`] ticks a second.
+fn resalt_period_ticks() -> i64 {
+    10 * clock_ticks_per_second()
+}
+
+/// `times()`: the kernel's jiffies counter in clock ticks
+/// (`jiffies_64_to_clock_t(get_jiffies_64())`), not the monotonic clock, and
+/// not shifted by a time namespace.
+fn jiffies_in_ticks() -> i64 {
+    #[repr(C)]
+    struct Tms {
+        utime: std::os::raw::c_long,
+        stime: std::os::raw::c_long,
+        cutime: std::os::raw::c_long,
+        cstime: std::os::raw::c_long,
+    }
+    extern "C" {
+        fn times(buf: *mut Tms) -> std::os::raw::c_long;
+    }
+    let mut buf = Tms {
+        utime: 0,
+        stime: 0,
+        cutime: 0,
+        cstime: 0,
+    };
+    // SAFETY: `buf` is a valid, writable `struct tms` for the whole call.
+    // `c_long` is `i64` here but 32 bits on 32-bit targets.
+    #[allow(clippy::useless_conversion)]
+    let ticks = i64::from(unsafe { times(&mut buf) });
+    ticks
+}
+
+/// The kernel's resalt epoch for the connects' cursor, as the kernel itself
+/// counts it: `jiffies / EPHEMERAL_PORT_SHUFFLE_PERIOD`.
+///
+/// Linux 6.12.101 (`net/core/secure_seq.c`) picks the cursor's
+/// `table_perturb` entry and offset for a connect by
+/// `secure_ipv4_port_ephemeral(saddr, daddr, dport)`, which mixes
+/// `jiffies / EPHEMERAL_PORT_SHUFFLE_PERIOD` into the siphash, with
+/// `#define EPHEMERAL_PORT_SHUFFLE_PERIOD (10 * HZ)`; the IPv6 variant mixes
+/// the same value in as `.timeseed`. When the quotient moves on, every flow
+/// gets another entry and another start: a jump nobody's connect made.
+/// Measured for LV-1151 on the coder host (6.12.101+deb13-amd64) with one
+/// flow and no other connects: four jumps in 36 s, at 2.869, 12.869, 22.869
+/// and 32.869 s, 9.9998 to 10.0002 s apart, each on the first connect after
+/// `times()` crossed a boundary (1.3 million connects, 27 us each in a
+/// release build), and none in two 9 s runs between two boundaries.
+///
+/// With `HZ` 100, 250 or 1000, `jiffies_64_to_clock_t` is an exact floor of
+/// `jiffies * USER_HZ / HZ`, and `10 * HZ` jiffies are exactly `10 * USER_HZ`
+/// ticks, so the quotient here moves on the very jiffy the kernel's does.
+/// Two reads that agree bracket a span in which no connect saw a resalt.
+fn resalt_epoch() -> i64 {
+    jiffies_in_ticks().div_euclid(resalt_period_ticks())
+}
+
+/// Blocks until the resalt epoch has moved on, at most a period and a
+/// second.
+fn wait_for_a_resalt() {
+    let from = resalt_epoch();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(11);
+    while resalt_epoch() == from {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the resalt epoch stood at {from} for 11 s, longer than its period"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Blocks until the next resalt is at least [`CLEAR_OF_A_RESALT_SECS`]
+/// away.
+fn wait_until_clear_of_a_resalt() {
+    let period = resalt_period_ticks();
+    let now = jiffies_in_ticks();
+    let left = period - now.rem_euclid(period);
+    if left < CLEAR_OF_A_RESALT_SECS * clock_ticks_per_second() {
+        wait_for_a_resalt();
+    }
+}
 
 /// Linux's ephemeral range as `ip_local_port_range` gives it, both ends
 /// inclusive.
@@ -434,20 +633,22 @@ impl Stranger {
 /// may land in that gap; the check does not mind where the connects land,
 /// only how far they jump.
 ///
-/// The cursor the kernel scans from is not the target's alone. It is one
-/// entry of `table_perturb`, a table of 65 536 shared by every network
-/// namespace and picked by a hash of the destination: every connect anyone
-/// on the host makes to the same address, or to one of the other addresses
-/// that hash to the same entry, moves it on by 2 to 16 (measured for LV-1151:
-/// a flow found to share the entry, connected to 2 000 times before draw 0,
-/// made every setup red with "landed 18 278 past"; 2 000 connects to unrelated
-/// addresses moved it not at all). A cell cannot see those connects, so a
-/// jump past the bound spoils only its attempt: the cell tries again on a
-/// fresh target, whose entry a given foreign flow shares with a chance of
-/// one in 65 536, and is red only when all [`ATTEMPTS`] are spoiled, as on a
-/// kernel that does not scan forward. A held number taken, or a window the
-/// connects never passed in short steps, fails the cell at once: nobody
-/// else's connects can bring either about.
+/// The cursor the kernel scans from belongs to the flow (source address,
+/// destination address and port), and it moves for two reasons only. Every
+/// connect on a flow sharing its `table_perturb` entry moves it on by 2 to
+/// 16; a cell cannot see a foreign one, and does not forgive it: on the
+/// target's own flow it took LV-1151 2 000 connects to give the land gate's
+/// red on 6df02d61, which says another process on the host dialed that
+/// address while the cell ran, and the cell says so. And at every
+/// [`resalt_epoch`] boundary the kernel hashes the flow afresh, which a cell
+/// measures: an attempt that a boundary fell into is set aside with that
+/// reason and the cell tries a fresh target, at most [`ATTEMPTS`] in all.
+/// A jump with no boundary between its two connects, a held number taken, or
+/// a window the connects never passed in an attempt no boundary fell into
+/// fails the cell at once.
+///
+/// Every attempt set aside is written to stderr with its setup and reason,
+/// so a gate log shows how many each cell lost and why.
 ///
 /// Descriptor budget: [`ONE_CONNECT_CELL_AT_A_TIME`] lets one cell hold
 /// sockets at a time, at most [`HELD_IN_THE_WAY`] + 1 (the stranger) plus
@@ -455,44 +656,59 @@ impl Stranger {
 /// holds 64 beside it and every other test of the binary one or two, so the
 /// binary peaks near 330 sockets, well under a limit of 1024.
 fn connects_skip_the_holds(setup: Setup) {
-    connects_skip_the_holds_with(setup, None, &mut |_: &TcpListener| {}, Fault::None);
+    connects_skip_the_holds_with(
+        &one_connect_cell(),
+        setup,
+        None,
+        &mut |_: &TcpListener| {},
+        Fault::None,
+    );
 }
 
 /// [`connects_skip_the_holds`] with what the tests of the check put in: the
-/// first attempt's target (a fresh one when `None`), what happens beside the
+/// proof that the caller holds [`ONE_CONNECT_CELL_AT_A_TIME`], the first
+/// attempt's target (a fresh one when `None`), what happens beside the
 /// cell right before draw 0 of each attempt, given that attempt's target, and
-/// a fault. Returns the messages of the spoiled attempts of a green cell.
+/// a fault. Returns the reasons of the attempts a green cell set aside.
 fn connects_skip_the_holds_with(
+    _one: &OneConnectCell,
     setup: Setup,
     mut first: Option<TcpListener>,
     beside: &mut dyn FnMut(&TcpListener),
     fault: Fault,
 ) -> Vec<String> {
-    let _one = ONE_CONNECT_CELL_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut spoiled = Vec::new();
+    let mut set_aside = Vec::new();
     for attempt in 0..ATTEMPTS {
         let target = match first.take() {
             Some(target) => target,
             None => TcpListener::bind("127.0.0.1:0").expect("a dial target"),
         };
-        match connects_skip_the_holds_once(setup, &target, beside, fault) {
-            Ok(()) => return spoiled,
-            Err(jump) => spoiled.push(format!("attempt {attempt}: {jump}")),
+        let began = std::time::Instant::now();
+        let outcome = connects_skip_the_holds_once(setup, attempt, &target, beside, fault);
+        let took = began.elapsed();
+        match outcome {
+            Ok(()) => {
+                eprintln!("{setup:?}: attempt {attempt} green in {took:?}");
+                return set_aside;
+            }
+            Err(resalt) => {
+                eprintln!("{setup:?}: set aside after {took:?}: {resalt}");
+                set_aside.push(resalt);
+            }
         }
     }
     panic!(
-        "all {ATTEMPTS} attempts, each on a fresh target, had a connect jump past the bound: \
-         {spoiled:#?}"
+        "all {ATTEMPTS} attempts, each on a fresh target, had a resalt boundary fall into \
+         them, so together they lasted a resalt period or more: {set_aside:#?}"
     );
 }
 
 /// One attempt of [`connects_skip_the_holds`] on `target`: `Err` with the
-/// message when a connect jumped further than the check allows, a panic when
-/// a connect got a held number or the holds were not in the way.
+/// reason when a resalt boundary fell into it, a panic when a connect got a
+/// held number, jumped off a boundary, or the holds were not in the way.
 fn connects_skip_the_holds_once(
     setup: Setup,
+    attempt: usize,
     target: &TcpListener,
     beside: &mut dyn FnMut(&TcpListener),
     fault: Fault,
@@ -508,18 +724,25 @@ fn connects_skip_the_holds_once(
     // How far `to` lies after `from`, counting forward through the wrap.
     let ahead = |from: u16, to: u16| (offset(to) + span - offset(from)) % span;
     let to = target.local_addr().expect("addr");
+    // The resalt epoch read before the connect that gave `start`, and later
+    // `previous`: a jump to the next connect is the kernel's own only if the
+    // epoch read after that one differs.
+    let mut first_epoch = resalt_epoch();
     let mut start = dial(target, to);
     if setup == Setup::AtTheRangeEnd {
         let mut dials = 0u32;
         while offset(start) < span - 256 {
             dials += 1;
             assert!(dials < 30_000, "the connects never reached the range end");
+            first_epoch = resalt_epoch();
             start = dial(target, to);
         }
     }
     let window = match fault {
         Fault::WindowBehindTheConnects => offset(start) + span - 2_048,
-        Fault::None | Fault::HoldsDroppedNumbersKept => offset(start),
+        Fault::None | Fault::HoldsDroppedNumbersKept | Fault::EpochMovedWithoutAJump => {
+            offset(start)
+        }
     };
     let mut held: Vec<HeldPort> = (1..=HELD_IN_THE_WAY)
         .map(|step| port_at(window + 2 * step))
@@ -535,12 +758,19 @@ fn connects_skip_the_holds_once(
     }
     let mut passed: HashSet<u16> = HashSet::new();
     let mut previous = start;
+    let mut previous_epoch = first_epoch;
+    let mut moved = 0;
     beside(target);
     for draw in 0..DRAWS {
+        if fault == Fault::EpochMovedWithoutAJump && attempt == 0 && draw == DRAWS / 2 {
+            moved = 1;
+        }
+        let epoch_before = resalt_epoch() + moved;
         let port = dial(target, to);
+        let epoch_after = resalt_epoch() + moved;
         assert!(
             !numbers.contains(&port),
-            "outgoing connect {draw} got the held port {port}"
+            "attempt {attempt}: outgoing connect {draw} got the held port {port}"
         );
         let step = ahead(previous, port);
         let skipped: Vec<u16> = numbers
@@ -550,21 +780,40 @@ fn connects_skip_the_holds_once(
             .collect();
         let allowed = SLACK + 2 * u32::try_from(skipped.len()).expect("a count");
         if step == 0 || step > allowed {
-            return Err(format!(
-                "outgoing connect {draw} landed {step} past the one before ({previous} to {port}, \
-                 {} held numbers between, at most {allowed} allowed): the kernel did not scan \
-                 forward from the last connect",
+            let jump = format!(
+                "attempt {attempt}: outgoing connect {draw} landed {step} past the one before \
+                 ({previous} to {port}, {} held numbers between, at most {allowed} allowed)",
                 skipped.len()
-            ));
+            );
+            if previous_epoch != epoch_after {
+                return Err(format!(
+                    "{jump}: the kernel re-salted the flow between the two connects (resalt \
+                     epoch {previous_epoch} to {epoch_after})"
+                ));
+            }
+            panic!(
+                "{jump}, not on a resalt boundary (resalt epoch {epoch_after} throughout): \
+                 the kernel did not scan forward from the last connect, or another process \
+                 connected to {to} meanwhile"
+            );
         }
         passed.extend(skipped);
         previous = port;
+        previous_epoch = epoch_before;
+    }
+    let last_epoch = resalt_epoch() + moved;
+    if last_epoch != first_epoch {
+        return Err(format!(
+            "attempt {attempt}: a resalt boundary fell into it without a jump past the bound \
+             (resalt epoch {first_epoch} to {last_epoch}), so its later connects did not scan \
+             from where its holds were put"
+        ));
     }
     assert_eq!(
         passed.len(),
         numbers.len(),
-        "the connects passed over {} of the {} held numbers (window from {start}, range \
-         {low}..={high}): the holds were not in their way",
+        "attempt {attempt}: the connects passed over {} of the {} held numbers (window from \
+         {start}, range {low}..={high}): the holds were not in their way",
         passed.len(),
         numbers.len()
     );
