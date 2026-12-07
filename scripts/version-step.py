@@ -50,8 +50,10 @@ What moves:
     until the slice removes it), or new since the tag, keeps its number: a
     version never goes backwards. Each unit's line names its reason;
   * a unit's numbers move together or not at all (E39): loquax-android's
-    version-code rises by one above the larger of its code and the tag's
-    exactly when its version rises;
+    version-code rises by one above the larger of its code and its floor
+    exactly when its version rises. The floor is the landing's
+    (bump-touched's code_floor): the tag's code, or, when the tag has none,
+    the first code a commit since the tag shows;
   * every Cargo.lock naming a raised crate follows (bump-touched's
     refresh_locks, offline).
 
@@ -109,11 +111,13 @@ def target(record, version):
 
 def target_code(record):
     """The Android version-code a unit leaves the step with: it moves with
-    the version and only with it (E39). A landing's guard compares against
-    the last landing instead and keeps bump-touched's next_android_code."""
+    the version and only with it (E39), to bump-touched's code_above the
+    floor the landing decides against (code_floor, which survey put in the
+    record), so the step never picks a code below one a landing shipped
+    (LV-1307)."""
     if record["to"] == record["head"]:
         return record["head_code"]
-    return max(record["head_code"] or 0, record["base_code"] or 0) + 1
+    return bt.code_above(record["head_code"], record["code_floor"])
 
 
 def _metadata(root, crate_dir, cache):

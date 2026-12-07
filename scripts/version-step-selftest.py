@@ -274,24 +274,34 @@ class DryRun(unittest.TestCase):
 
     def test_the_android_code_moves_with_the_version_and_only_with_it(self):
         # A unit's numbers move together or not at all (E39).
-        record = {"unit": "c", "changed": True, "base": "0.2.0", "head": "0.2.0", "base_code": 7, "head_code": 7}
+        record = {"unit": "c", "changed": True, "base": "0.2.0", "head": "0.2.0", "base_code": 7, "code_floor": 7, "head_code": 7}
         record["to"] = step.target(record, "0.3.0")
         self.assertEqual((record["to"], step.target_code(record)), ("0.2.1", 8))
         record.update(head_code=9)
         self.assertEqual(step.target_code(record), 10)
         # Already raised since the tag: the version is kept, so is the code.
-        record = {"unit": "c", "changed": True, "base": "0.2.0", "head": "0.2.3", "base_code": 7, "head_code": 7}
+        record = {"unit": "c", "changed": True, "base": "0.2.0", "head": "0.2.3", "base_code": 7, "code_floor": 7, "head_code": 7}
         record["to"] = step.target(record, "0.3.0")
         self.assertEqual((record["to"], step.target_code(record)), ("0.2.3", 7))
-        record = {"unit": "c", "changed": False, "base": "0.2.0", "head": "0.2.0", "base_code": 7, "head_code": 7}
+        record = {"unit": "c", "changed": False, "base": "0.2.0", "head": "0.2.0", "base_code": 7, "code_floor": 7, "head_code": 7}
         record["to"] = step.target(record, "0.3.0")
         self.assertEqual((record["to"], step.target_code(record)), ("0.2.0", 7))
 
     def test_a_unit_new_since_the_tag_keeps_its_code(self):
         # loquax-android did not exist at v0.9.0: neither number moves.
-        record = {"unit": "c", "changed": True, "base": None, "head": "0.1.22", "base_code": None, "head_code": 23}
+        record = {"unit": "c", "changed": True, "base": None, "head": "0.1.22", "base_code": None, "code_floor": 23, "head_code": 23}
         record["to"] = step.target(record, "0.10.0")
         self.assertEqual((record["to"], step.target_code(record)), ("0.1.22", 23))
+
+    def test_the_step_decides_the_code_against_the_landings_floor(self):
+        # The tag has no code; the first commit since gave 5, a later one
+        # went back to 3 (LV-1307). The landing grows past 5; so must the
+        # step, or Android refuses the update over an installed 5.
+        record = {"unit": "c", "changed": True, "base": "0.2.0", "head": "0.2.0", "base_code": None, "code_floor": 5, "head_code": 3}
+        record["to"] = step.target(record, "0.3.0")
+        landing = step.bt.next_android_code(True, record["head_code"], record["code_floor"])
+        self.assertEqual((record["to"], step.target_code(record)), ("0.2.1", landing))
+        self.assertEqual(landing, 6)
 
     def test_a_version_that_is_not_plain_is_refused(self):
         with self.assertRaises(step.Failure):

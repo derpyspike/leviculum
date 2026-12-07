@@ -51,8 +51,11 @@ fresh one by git alone; its date on the base line is the witness.
 Exit 0 = nothing owed (or everything owed was bumped). Exit 1 = `--check`
 found owed units, or a fixture misbehaved. Exit 2 = the script could not
 work (no git, unresolvable base in bump mode, a base that is not an
-ancestor of HEAD, a version it cannot spell); a gate reads it as
-infrastructure, not as owed versions.
+ancestor of HEAD, a version it cannot spell, a code-unit manifest that does
+not parse at a commit the floor is read from, a changed code unit with no
+version-code line to move); a gate reads it as infrastructure, not as owed
+versions. In `--check` the guard prints such a failure as a `FAIL` line,
+the bump's own message, instead of an OWED line.
 """
 
 import argparse
@@ -121,10 +124,14 @@ def section_version(text, section):
 
 
 def android_code(text):
-    """`[package.metadata.android] version-code`, or None."""
+    """`[package.metadata.android] version-code`, or None. A manifest that
+    does not parse is a Failure, as in section_version (LV-1305)."""
     if text is None:
         return None
-    data = tomllib.loads(text)
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise Failure(f"manifest does not parse: {error}") from error
     code = data.get("package", {}).get("metadata", {}).get("android", {}).get("version-code")
     return code if isinstance(code, int) else None
 
@@ -267,30 +274,42 @@ def code_floor(root, base, manifest, base_code):
     commit cannot itself have shown growth, and taking the first keeps the
     floor where it was once the bump's own commit lands on top, so the
     guard and the bump settle after one move. None when no commit since the
-    base carries a code."""
+    base carries a code. A commit whose manifest does not parse is not
+    skipped: the floor cannot be known past it, so it is a Failure naming
+    the commit, and the guard and the bump exit 2 (LV-1305)."""
     if base_code is not None:
         return base_code
     shas = git(root, "rev-list", "--reverse", f"{base}..HEAD", "--", manifest).stdout.split()
     for sha in shas:
-        code = android_code(show(root, sha, manifest))
+        try:
+            code = android_code(show(root, sha, manifest))
+        except Failure as error:
+            raise Failure(f"{manifest} at {sha[:12]}: {error}") from error
         if code is not None:
             return code
     return None
 
 
-def next_android_code(changed, head_code, base_code):
-    """The version-code `loquax-android` leaves with, for a landing and for
-    the version step alike.
+def code_above(head_code, floor):
+    """One above the larger of a code and its floor: the code a move gives,
+    for a landing (next_android_code) and the version step (version-step.py
+    target_code) alike."""
+    return max(head_code or 0, floor or 0) + 1
+
+
+def next_android_code(changed, head_code, floor):
+    """The version-code `loquax-android` leaves a landing with; `floor` is
+    `code_floor`, so a base without the field still has a floor to grow
+    past.
 
     Unchanged since the base, the code stays. Changed, it stays only when
-    it already grew past the base's; otherwise it becomes one above the
-    larger of the two. Without a code to compare against the code moves:
-    one step too many costs nothing, one too few and Android refuses the
-    update. A landing passes `code_floor` as `base_code`, so a base without
-    the field still has a floor to grow past."""
-    head = head_code or 0
-    if changed and (base_code is None or head <= base_code):
-        return max(head, base_code or 0) + 1
+    it already grew past the floor; otherwise it becomes code_above. Without
+    a floor the code moves: one step too many costs nothing, one too few and
+    Android refuses the update. The version step decides against the same
+    floor with the same code_above, but moves the code exactly when the
+    version moves (E39, version-step.py target_code)."""
+    if changed and (floor is None or (head_code or 0) <= floor):
+        return code_above(head_code, floor)
     return head_code
 
 
@@ -423,7 +442,24 @@ def run(root, base, mode, own_units=OWN_UNITS, code_unit=ANDROID_CODE_UNIT, out=
     if not is_ancestor(root, base):
         print(f"version-guard: {NOT_ANCESTOR} (base {sha12})", file=out if mode != "json" else sys.stderr)
         return 2
-    records = survey(root, base, own_units, code_unit)
+    # The guard fails where the bump would, with the bump's message as a
+    # FAIL line, and exits 2 like it (LV-1305, LV-1306).
+    try:
+        records = survey(root, base, own_units, code_unit)
+    except Failure as error:
+        if mode != "check":
+            raise
+        print(f"FAIL {error}", file=out)
+        return 2
+    if mode == "check":
+        for r in records:
+            if r["unit"] == code_unit and r["owed"] and r["head_code"] is None:
+                try:
+                    # The bump moves a missing code with exactly this call.
+                    set_android_code((root / r["manifest"]).read_text(), 1)
+                except Failure as error:
+                    print(f"FAIL unit={r['unit']} {error}", file=out)
+                    return 2
     if mode == "json":
         print(json.dumps({"base": base, "base_sha": sha12, "units": records}, indent=2), file=out)
         return 1 if any(r["owed"] for r in records) else 0
@@ -432,7 +468,7 @@ def run(root, base, mode, own_units=OWN_UNITS, code_unit=ANDROID_CODE_UNIT, out=
         for r in owed:
             extra = ""
             if r["unit"] == code_unit:
-                extra = f" code={r['head_code']} base_code={r['base_code']}"
+                extra = f" code={r['head_code']} base_code={r['base_code']} code_floor={r['code_floor']}"
             print(
                 f"OWED unit={r['unit']} base_version={r['base']} head_version={r['head']}{extra}"
                 f" (changed since {base})",
@@ -612,6 +648,8 @@ def selftest():
         buf = io.StringIO()
         expect("a base without a code owes it", run(root, "nocodebase", "check", units_fx, "c", out=buf), 1)
         expect("OWED c against a base without a code", "OWED unit=c base_version=0.2.1 head_version=0.2.2 code=5 base_code=None" in buf.getvalue(), True)
+        # The OWED line names the floor the decision used (LV-1305 c).
+        expect("OWED c names its floor", " base_code=None code_floor=5 " in buf.getvalue(), True)
         # The bump settles it: the guard and the bump are a fixed point, the
         # code moved exactly once.
         run(root, "nocodebase", "bump", units_fx, "c", out=sink)
@@ -635,6 +673,79 @@ def selftest():
         _commit(root, env_git, "c code against a base without the manifest")
         expect("a base without the manifest settles after the bump", run(root, "nomanifestbase", "check", units_fx, "c", out=sink), 0)
         expect("c code moved once against a base without the manifest", android_code((root / "c" / "Cargo.toml").read_text()), 7)
+
+        def check_exit(base, out):
+            # What the guard's process exits with: run's return, or main's 2
+            # for a Failure; anything else (a traceback) is named.
+            try:
+                return run(root, base, "check", units_fx, "c", out=out)
+            except Failure:
+                return 2
+            except Exception as error:  # noqa: BLE001 - the red case names it
+                return type(error).__name__
+
+        c_coded = (root / "c" / "Cargo.toml").read_text()
+        c_codeless = c_coded.replace("\n[package.metadata.android]\nversion-code = 7\n", "")
+
+        # The skip path (LV-1305 b): the first commit after a code-less base
+        # changes the manifest without a code, a later one adds one. The
+        # floor is the later commit's code, and one bump settles the guard.
+        _write(root / "c" / "Cargo.toml", c_codeless)
+        _commit(root, env_git, "c without a code again")
+        subprocess.run(["git", "tag", "-f", "skipbase"], cwd=root, check=True, capture_output=True)
+        _write(root / "c" / "Cargo.toml", c_codeless.replace('edition = "2021"', '# still no code\nedition = "2021"'))
+        _commit(root, env_git, "c manifest moves without a code")
+        _write(root / "c" / "Cargo.toml", c_coded.replace("version-code = 7", "version-code = 9"))
+        _write(root / "c" / "src" / "lib.rs", "pub fn c4() {}\n")
+        _commit(root, env_git, "c gains code 9")
+        expect("code_floor skips a commit without a code", code_floor(root, "skipbase", "c/Cargo.toml", None), 9)
+        expect("skip path owes the code", check_exit("skipbase", sink), 1)
+        run(root, "skipbase", "bump", units_fx, "c", out=sink)
+        _commit(root, env_git, "c code past the skip path")
+        expect("skip path settles after one bump", check_exit("skipbase", sink), 0)
+        expect("skip path code moved once", android_code((root / "c" / "Cargo.toml").read_text()), 10)
+        c_coded = (root / "c" / "Cargo.toml").read_text()
+
+        # A manifest that does not parse at a commit code_floor reads
+        # (LV-1305 a): the guard fails with exit 2 and names it.
+        _write(root / "c" / "Cargo.toml", c_codeless)
+        _commit(root, env_git, "c without a code, before broken TOML")
+        subprocess.run(["git", "tag", "-f", "badtomlbase"], cwd=root, check=True, capture_output=True)
+        _write(root / "c" / "Cargo.toml", "[package\nname = broken\n")
+        _commit(root, env_git, "c manifest broken")
+        _write(root / "c" / "Cargo.toml", c_coded.replace("version-code = 10", "version-code = 11"))
+        _write(root / "c" / "src" / "lib.rs", "pub fn c5() {}\n")
+        _commit(root, env_git, "c manifest repaired with code 11")
+        buf = io.StringIO()
+        expect("a manifest that does not parse fails the guard", check_exit("badtomlbase", buf), 2)
+        expect("the failure names the manifest that does not parse", "does not parse" in buf.getvalue(), True)
+
+        # No version-code from the base up to HEAD (LV-1306): the bump cannot
+        # move it and exits 2, and the guard says the same, not OWED.
+        _write(root / "c" / "Cargo.toml", c_codeless)
+        _commit(root, env_git, "c without a code, nowhere after")
+        subprocess.run(["git", "tag", "-f", "nocodeanywhere"], cwd=root, check=True, capture_output=True)
+        _write(root / "c" / "src" / "lib.rs", "pub fn c6() {}\n")
+        _commit(root, env_git, "c work without any code")
+        buf = io.StringIO()
+        expect("no code anywhere fails the guard", check_exit("nocodeanywhere", buf), 2)
+        expect(
+            "the guard's FAIL line names the missing version-code",
+            any(
+                line.startswith("FAIL unit=c ") and "no version-code line under [package.metadata.android]" in line
+                for line in buf.getvalue().splitlines()
+            ),
+            True,
+        )
+        expect("no code anywhere is no OWED line", "OWED unit=c" in buf.getvalue(), False)
+        try:
+            run(root, "nocodeanywhere", "bump", units_fx, "c", out=sink)
+            broken.append("the bump moved a code no commit carries")
+        except Failure as error:
+            expect("the bump fails the same way", "no version-code line" in str(error), True)
+        subprocess.run(["git", "checkout", "-q", "--", "."], cwd=root, check=True)
+        _write(root / "c" / "Cargo.toml", c_coded.replace("version-code = 10", "version-code = 11"))
+        _commit(root, env_git, "c with a code again")
 
         expect("unresolvable base in check mode", run(root, "no-such-rev", "check", units_fx, out=sink), 0)
 
