@@ -295,8 +295,10 @@ class DryRun(unittest.TestCase):
 
     def test_the_step_decides_the_code_against_the_landings_floor(self):
         # The tag has no code; the first commit since gave 5, a later one
-        # went back to 3 (LV-1307). The landing grows past 5; so must the
-        # step, or Android refuses the update over an installed 5.
+        # went back to 3 (LV-1307). The landing grows past code_floor, the
+        # first code since the tag (5), and the step does the same. A higher
+        # code shipped between them and lowered again at HEAD is in neither
+        # floor nor head_code, so neither the landing nor the step sees it.
         record = {"unit": "c", "changed": True, "base": "0.2.0", "head": "0.2.0", "base_code": None, "code_floor": 5, "head_code": 3}
         record["to"] = step.target(record, "0.3.0")
         landing = step.bt.next_android_code(True, record["head_code"], record["code_floor"])
@@ -379,6 +381,49 @@ class Conflict(unittest.TestCase):
                 "CONFLICT crate=fx-e version=0.6.0 (linked by f and declared an internal tool)", sink.getvalue()
             )
             self.assertIn("CLOSURE-MEMBERS count=0", sink.getvalue())
+
+
+class CodeFloor(unittest.TestCase):
+    """The dry run itself, not a hand-built record, against a tag whose
+    code unit carries no version-code (LV-1307, LV-1305)."""
+
+    def codeless_tag(self, root, tag):
+        manifest = root / "c" / "Cargo.toml"
+        coded = manifest.read_text()
+        write(manifest, coded.replace("\n[package.metadata.android]\nversion-code = 7\n", ""))
+        commit(root, "c without a code")
+        sh(root, "git", "tag", tag)
+        return manifest, coded
+
+    def test_the_dry_run_moves_the_code_above_the_first_code_since_a_codeless_tag(self):
+        with tempfile.TemporaryDirectory(prefix="version-step-floor-") as tmp:
+            root = fixture(tmp)
+            manifest, coded = self.codeless_tag(root, "floorbase")
+            write(manifest, coded.replace("version-code = 7", "version-code = 5"))
+            commit(root, "c gains code 5")
+            write(manifest, coded.replace("version-code = 7", "version-code = 3"))
+            write(root / "c" / "src" / "lib.rs", "pub fn c() {}\n")
+            commit(root, "c goes back to code 3")
+            sink = io.StringIO()
+            step.run(root, "0.3.0", "floorbase", Path(tmp) / "out", UNITS, code_unit="c", out=sink)
+            line = next(l for l in sink.getvalue().splitlines() if " unit=c " in l)
+            self.assertIn("RAISED unit=c from=0.2.0 to=0.2.1 code_from=3 code_to=6 ", line)
+            self.assertEqual(step.bt.next_android_code(True, 3, 5), 6)
+
+    def test_a_code_unit_manifest_that_does_not_parse_since_the_tag_fails_the_dry_run(self):
+        with tempfile.TemporaryDirectory(prefix="version-step-badtoml-") as tmp:
+            root = fixture(tmp)
+            manifest, coded = self.codeless_tag(root, "badtomlbase")
+            write(manifest, "[package\nname = broken\n")
+            commit(root, "c manifest broken")
+            write(manifest, coded.replace("version-code = 7", "version-code = 5"))
+            write(root / "c" / "src" / "lib.rs", "pub fn c() {}\n")
+            commit(root, "c manifest repaired with code 5")
+            broken = sh(root, "git", "rev-parse", "HEAD~1").strip()[:12]
+            with self.assertRaises(step.Failure) as caught:
+                step.run(root, "0.3.0", "badtomlbase", Path(tmp) / "out", UNITS, code_unit="c", out=io.StringIO())
+            self.assertIn(f"c/Cargo.toml at {broken}", str(caught.exception))
+            self.assertIn("does not parse", str(caught.exception))
 
 
 class RealTree(unittest.TestCase):

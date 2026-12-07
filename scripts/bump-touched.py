@@ -487,6 +487,16 @@ def run(root, base, mode, own_units=OWN_UNITS, code_unit=ANDROID_CODE_UNIT, out=
     return 0
 
 
+def exit_status(root, base, mode, own_units=OWN_UNITS, code_unit=ANDROID_CODE_UNIT, out=sys.stdout, err=sys.stderr):
+    """What the process exits with for one run: run's return, or 2 with the
+    message on `err` for a Failure (the script could not work)."""
+    try:
+        return run(root, base, mode, own_units, code_unit, out=out)
+    except Failure as error:
+        print(f"bump-touched: {error}", file=err)
+        return 2
+
+
 # ---------------------------------------------------------------- selftest
 
 
@@ -678,9 +688,7 @@ def selftest():
             # What the guard's process exits with: run's return, or main's 2
             # for a Failure; anything else (a traceback) is named.
             try:
-                return run(root, base, "check", units_fx, "c", out=out)
-            except Failure:
-                return 2
+                return exit_status(root, base, "check", units_fx, "c", out=out, err=out)
             except Exception as error:  # noqa: BLE001 - the red case names it
                 return type(error).__name__
 
@@ -719,6 +727,23 @@ def selftest():
         buf = io.StringIO()
         expect("a manifest that does not parse fails the guard", check_exit("badtomlbase", buf), 2)
         expect("the failure names the manifest that does not parse", "does not parse" in buf.getvalue(), True)
+        # The bump stops at the same commit, through main's exit mapping,
+        # before it writes anything.
+        bad12 = git(root, "rev-parse", "HEAD~1").stdout.strip()[:12]
+        tree_before = {p: (root / p).read_text() for p in ["Cargo.toml", "Cargo.lock", "b/Cargo.toml", "c/Cargo.toml"]}
+        status_before = git(root, "status", "--porcelain", "--untracked-files=all").stdout
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        expect("a manifest that does not parse fails the bump", exit_status(root, "badtomlbase", "bump", units_fx, "c", out=out_buf, err=err_buf), 2)
+        expect(
+            "the bump's failure names the commit whose manifest does not parse",
+            f"c/Cargo.toml at {bad12}" in err_buf.getvalue() and "does not parse" in err_buf.getvalue(),
+            True,
+        )
+        expect(
+            "the failed bump leaves the tree as it was",
+            ({p: (root / p).read_text() for p in tree_before}, git(root, "status", "--porcelain", "--untracked-files=all").stdout),
+            (tree_before, status_before),
+        )
 
         # No version-code from the base up to HEAD (LV-1306): the bump cannot
         # move it and exits 2, and the guard says the same, not OWED.
@@ -843,7 +868,7 @@ def main():
             print("bump-touched selftest: every fixture held")
             return 0
         mode = "json" if args.json else "check" if args.check else "bump"
-        return run(ROOT, args.base, mode)
+        return exit_status(ROOT, args.base, mode)
     except Failure as error:
         print(f"bump-touched: {error}", file=sys.stderr)
         return 2
