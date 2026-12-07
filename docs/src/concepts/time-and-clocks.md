@@ -299,7 +299,7 @@ moment arm 5 is plumbed. Two predicates in the tree then misfire if
 they stay keyed on the value:
 
 - **Unbounded first adoption.** `learn_emission_timebase`
-  (`leviculum-core/src/transport.rs:6160`) selected the unbounded
+  (`leviculum-core/src/transport.rs:6154`) selected the unbounded
   branch by `current < EMISSION_PLAUSIBLE_MIN_SECS` until #247. A
   birth-anchored cold node clears that test, so its first credible
   announce would have fallen into the *bounded* branch and the node
@@ -437,7 +437,7 @@ also carries anchors *back*: see
 ### Arm 4: Network-learned
 
 The sourceless fallback: `learn_emission_timebase`
-(`transport.rs:6160`) adopts the highest emission timestamp seen in
+(`leviculum-core/src/transport.rs#Transport::learn_emission_timebase`) adopts the highest emission timestamp seen in
 any signature-valid announce as the calendar anchor, then advances it
 with the monotonic clock (`leviculum-core/src/transport.rs#Transport::learn_emission_timebase`). This includes the
 node's *own* pre-restart announce echoing back from a neighbour —
@@ -686,7 +686,7 @@ dragging the anchor down.
 
 While the calendar is still on its birth anchor — rank 5 — adoption
 is deliberately unbounded (`learn_emission_timebase`,
-`leviculum-core/src/transport.rs:6160`): a node starting at the
+`leviculum-core/src/transport.rs:6154`): a node starting at the
 build floor must climb to real unix time in one step.
 First-plausible-wins is correct *here*, and only here: a birth
 anchor has nothing worth defending, and instant recovery beats
@@ -856,7 +856,7 @@ arms-1–2 evidence. No operator action at any step — switch on and it
 works, with the residuals stated.
 
 **Implementation status.** Arm 4's single-announce learning
-(`learn_emission_timebase`, `transport.rs:6160`) implements the
+(`learn_emission_timebase`, `leviculum-core/src/transport.rs#Transport::learn_emission_timebase`) implements the
 rank-5 re-anchor today. The median re-anchor, the collection of
 LXMF-stamp evidence, the high-water persistence, and the RTC
 write-back are spec, tracked as implementation issues per platform.
