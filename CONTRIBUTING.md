@@ -103,11 +103,14 @@ version newer than the one there.
   not parse: ...`), and a changed `loquax-android` with no
   `version-code` line at HEAD (`FAIL unit=loquax-android no
   version-code line under [package.metadata.android]`). The guard
-  prints the `FAIL` line instead of an `OWED` line and exits 2; the
-  bump stops with the same message and exit 2. On a manifest that does
-  not parse it stops before it writes anything; on the missing line it
-  may already have moved other units' manifests, so discard those
-  (`git checkout -- .`) before the fix.
+  prints the `FAIL` line instead of an `OWED` line and exits 2. The
+  bump exits 2 too, with one line on stderr: `bump-touched:
+  loquax-android/Cargo.toml at <sha12>: manifest does not parse: ...`
+  for the manifest, and `bump-touched: no version-code line under
+  [package.metadata.android]` for the missing line, which names no
+  unit. On a manifest that does not parse it stops before it writes
+  anything; on the missing line it may already have moved other units'
+  manifests, so discard those (`git checkout -- .`) before the fix.
 * **What only the maintainer moves.** Minor and major. At a release
   `0.10.0-dev.N` becomes `0.10.0` and the next window opens as
   `0.11.0-dev.1`; no script does that step.
