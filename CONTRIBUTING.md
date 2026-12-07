@@ -88,13 +88,26 @@ version newer than the one there.
   Several passes between two landings share one bump.
 * **The base.** Both print what they compared against first,
   `base=<sha12> (origin/master, <date>)`, and every `OWED` line names
-  the unit's `base_version=` and `head_version=`. `--base <sha>`
-  compares against any other commit instead. A base that is not an
-  ancestor of HEAD stops the script with `base is not an ancestor of
-  HEAD; fetch origin` and exit 2, which a gate reads as its own
-  infrastructure, not as owed versions (exit 1). A base that is an
-  ancestor but stale looks fresh to git; run `git fetch origin` before
-  the guard and read the date on the base line.
+  the unit's `base_version=` and `head_version=`; `loquax-android`'s
+  also names `code=`, `base_code=` and `code_floor=`, the code it has
+  to grow past (the base's, or the first one a commit since a code-less
+  base carries). `--base <sha>` compares against any other commit
+  instead. A base that is not an ancestor of HEAD stops the script with
+  `base is not an ancestor of HEAD; fetch origin` and exit 2, which a
+  gate reads as its own infrastructure, not as owed versions (exit 1).
+  A base that is an ancestor but stale looks fresh to git; run `git
+  fetch origin` before the guard and read the date on the base line.
+* **Failures.** Two more cases are infrastructure, not owed versions:
+  a code-unit manifest that does not parse at a commit the floor is
+  read from (`FAIL loquax-android/Cargo.toml at <sha12>: manifest does
+  not parse: ...`), and a changed `loquax-android` with no
+  `version-code` line at HEAD (`FAIL unit=loquax-android no
+  version-code line under [package.metadata.android]`). The guard
+  prints the `FAIL` line instead of an `OWED` line and exits 2; the
+  bump stops with the same message and exit 2. On a manifest that does
+  not parse it stops before it writes anything; on the missing line it
+  may already have moved other units' manifests, so discard those
+  (`git checkout -- .`) before the fix.
 * **What only the maintainer moves.** Minor and major. At a release
   `0.10.0-dev.N` becomes `0.10.0` and the next window opens as
   `0.11.0-dev.1`; no script does that step.

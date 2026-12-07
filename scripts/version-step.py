@@ -111,10 +111,12 @@ def target(record, version):
 
 def target_code(record):
     """The Android version-code a unit leaves the step with: it moves with
-    the version and only with it (E39), to bump-touched's code_above the
-    floor the landing decides against (code_floor, which survey put in the
-    record), so the step never picks a code below one a landing shipped
-    (LV-1307)."""
+    the version and only with it (E39), to code_above(head_code,
+    code_floor), the landing's own rule (LV-1307). survey puts code_floor in
+    the record: the tag's code, or, when the tag has none, the FIRST code a
+    commit since the tag carries. Only that floor and HEAD are read: a
+    higher code that a later landing shipped and that HEAD lowered again is
+    not seen, and the step can pick a code below it."""
     if record["to"] == record["head"]:
         return record["head_code"]
     return bt.code_above(record["head_code"], record["code_floor"])
