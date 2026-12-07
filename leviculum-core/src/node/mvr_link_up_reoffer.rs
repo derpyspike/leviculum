@@ -318,3 +318,59 @@ fn a_capped_reoffer_queues_and_drains_to_the_same_peer() {
     assert!(offered.contains(dest_a.hash().as_bytes()));
     assert!(offered.contains(dest_b.hash().as_bytes()));
 }
+
+/// LV-1006 O1: how many events ONE peer-up call carries at a board's
+/// full announce cache. The number is the input of the byte oracle
+/// (`tests/board_call_transient.rs`): every event is one `NodeEvent`
+/// (and one `TransportEvent` before it) held in the lists the call
+/// passes them through.
+///
+/// Shape: the board's three interfaces; 20 distinct relayed announces
+/// (Header 2, wire hops 1, as a Python transport instance forwards
+/// them) arrive on serial; the ladders retire; a BLE peer comes up.
+#[test]
+fn one_peer_up_call_carries_one_event_per_cached_announce() {
+    let mut node = make_node();
+    let serial = add_iface(&mut node, "serial", 0);
+    let _lora = add_iface(&mut node, "lora_sx1262", 1);
+    let ble = add_iface(&mut node, "ble_nrf", 2);
+
+    const FED: usize = 20;
+    let relay = [0x5au8; TRUNCATED_HASHBYTES];
+    for _ in 0..FED {
+        let (_dest, raw) = origin_announce(&node);
+        let mut p = Packet::unpack(&raw).unwrap();
+        p.flags.header_type = HeaderType::Type2;
+        p.flags.transport_type = TransportType::Transport;
+        p.transport_id = Some(relay);
+        p.hops = 1;
+        let mut buf = [0u8; MTU];
+        let len = p.pack(&mut buf).unwrap();
+        let _ = node.handle_packet(InterfaceId(serial), &buf[..len]);
+    }
+    drain_ladder(&mut node, 60_000);
+    let paths = node.transport.path_count();
+    assert!(paths >= FED, "premise: {paths} of {FED} relayed paths held");
+
+    let now = node.transport().clock().now_ms() + 1_000;
+    node.transport().clock().set(now);
+    let out = node.handle_interface_peer_up(InterfaceId(ble), P2);
+
+    let reoffers = announces_out(&out).len();
+    let reoffer_events = out
+        .events
+        .iter()
+        .filter(|e| matches!(e, crate::node::NodeEvent::AnnounceTransmitted { .. }))
+        .count();
+    std::println!(
+        "LV1006_O1 fed={FED} paths={paths} events={} reoffer_events={reoffer_events} \
+         reoffer_announces={reoffers} actions={}",
+        out.events.len(),
+        out.actions.len(),
+    );
+    // Pin of HEAD (a count, not a defect): the announce cache holds 16
+    // (EmbeddedStorage cap), every cached announce goes out in this one
+    // call, and each emission is one event.
+    assert_eq!(reoffers, 16, "one re-offer per cached announce");
+    assert_eq!(reoffer_events, 16, "one event per re-offer");
+}
