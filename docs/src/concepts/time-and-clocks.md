@@ -747,7 +747,7 @@ into the path table:
   Under the anchor model an "implausible own clock" collapses to "no
   anchor better than the build floor" — and that state emits too,
   per the stamping rule. The once-per-process operator warning in
-  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs#Transport::announce_emission_secs`) remains
+  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs:5979`) remains
   the only reaction to an implausible value — never an altered
   emission. Pinned at
   `test_own_wall_clock_is_not_plausibility_bounded_on_emission`
@@ -906,7 +906,7 @@ the platform clock, which answers for itself — and
 the number the predicates use. The rest — which neighbour, when, and
 the cohort behind a median re-anchor — is still only the
 once-per-process implausible-own-clock warning
-(`announce_emission_secs`, `leviculum-core/src/transport.rs#Transport::announce_emission_secs`);
+(`announce_emission_secs`, `leviculum-core/src/transport.rs:5979`);
 exposing the origin (status RPC, control-channel query) is part of
 implementing this concept on each platform.
 
