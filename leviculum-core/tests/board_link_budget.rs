@@ -33,13 +33,11 @@
 //!
 //! Run: `cargo test -p leviculum-core --test board_link_budget -- --nocapture`
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+mod common;
 
 use rand_core::OsRng;
+
+use common::alloc_instrument::{armed, peak, take_instrument, tracker_reset, AttributingAlloc};
 
 use leviculum_core::constants::{MTU, RESOURCE_HASHMAP_LEN, RESOURCE_WINDOW_MAX_FAST};
 use leviculum_core::resource::{
@@ -55,146 +53,14 @@ use leviculum_core::{
 // The instrument: bytes live, attributed to the receiver
 // ---------------------------------------------------------------------------
 //
-// A global allocator that forwards to System and, while ARMED, remembers the
-// size of every block it hands out. A free is accounted whether or not the
-// allocator is armed, because a buffer the receiver allocated inside a window
-// is routinely dropped by the harness outside one — the packets it hands
-// back. Counting the alloc and dropping the free on the floor would make the
-// instrument drift upwards for the length of the run, which is the failure
-// mode that makes a heap instrument worse than none.
-//
-// Blocks allocated while disarmed are never entered in the map, so the
-// sender's and the harness's own allocations are invisible: `peak` is the
-// high-water mark of what the RECEIVER has live, and nothing else.
-//
-// ARMED is per-thread, and that is the whole of what makes the number the
-// receiver's. A global flag arms the allocator for EVERY thread in the
-// process, and the libtest harness has several that allocate for as long as
-// the run lasts — so the window measured whatever they happened to be doing
-// beside it. Under an idle binary that is nothing; under `cargo test
-// --workspace`, with the host busy, the 2 KiB cap measured 15383 B against
-// 5703 B alone (2026-09-23), failed the assertion, and passed again the
-// moment the binary ran by itself. That is a measurement reporting its
-// neighbours, which is the same defect c4d429d7 took out of
-// `leviculum-std/tests/mvr/main.rs`, and the same remedy: the flag is a
-// `const`-initialised, `Drop`-free thread-local read through `try_with`, so
-// a thread allocating after its locals are gone gets a false rather than a
-// panic out of the global allocator. Only the thread that armed is counted,
-// and the transfer runs entirely on it.
-//
-// LIVE, PEAK and the block map stay global on purpose: with ARMED
-// thread-local exactly one thread ever enters a block, and a free of such a
-// block from another thread must still find it to be subtracted.
-
-struct AttributingAlloc;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static BLOCKS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
-
-thread_local! {
-    // Set while we are inside the bookkeeping, so the map's own allocations
-    // cannot recurse into it. const-init: no allocation on first touch.
-    static IN_TRACKER: Cell<bool> = const { Cell::new(false) };
-
-    // Set on the measuring thread while a window is open. const-init for the
-    // same reason, and read through `try_with` so a thread whose locals are
-    // already torn down reads "not armed" instead of panicking inside the
-    // global allocator.
-    static ARMED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Is the calling thread inside a measurement window?
-fn is_armed() -> bool {
-    ARMED.try_with(|f| f.get()).unwrap_or(false)
-}
-
-/// Open or close the window on the calling thread.
-fn set_armed(on: bool) {
-    let _ = ARMED.try_with(|f| f.set(on));
-}
-
-fn with_map<T>(f: impl FnOnce(&mut HashMap<usize, usize>) -> T) -> Option<T> {
-    IN_TRACKER.with(|flag| {
-        if flag.get() {
-            return None;
-        }
-        flag.set(true);
-        let mut guard = BLOCKS.lock().ok()?;
-        let out = f(guard.get_or_insert_with(HashMap::new));
-        drop(guard);
-        flag.set(false);
-        Some(out)
-    })
-}
-
-// SAFETY: every op forwards to System with the layout it was handed; the
-// bookkeeping only reads the returned address as an integer and never touches
-// the memory. `realloc` is deliberately not overridden, so the default impl
-// decomposes it into a recorded alloc plus a recorded dealloc.
-unsafe impl GlobalAlloc for AttributingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = System.alloc(layout);
-        if !ptr.is_null() && is_armed() {
-            let size = layout.size();
-            with_map(|map| {
-                if map.insert(ptr as usize, size).is_none() {
-                    let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
-                    PEAK.fetch_max(live, Ordering::Relaxed);
-                }
-            });
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        with_map(|map| {
-            if let Some(size) = map.remove(&(ptr as usize)) {
-                LIVE.fetch_sub(size, Ordering::Relaxed);
-            }
-        });
-        System.dealloc(ptr, layout);
-    }
-}
+// `common::alloc_instrument`: while the receiver's call runs inside
+// `armed`, every block it hands out is counted, and `peak()` is the
+// high-water mark of what the RECEIVER has live and nothing else. Its doc
+// says why the window is per thread (the 2026-09-23 measurement of the
+// harness's neighbours) and why a free counts outside the window.
 
 #[global_allocator]
 static ALLOC: AttributingAlloc = AttributingAlloc;
-
-/// The instrument is one global, and `cargo test` runs the tests in this
-/// binary on parallel threads. A second test resetting `PEAK` while the first
-/// is measuring is not a flake to be lived with, it is a zero reported as a
-/// measurement — which is exactly what happened while this file was being
-/// written, and it is the reason `heap_fragmentation.rs` next door is a single
-/// test. Two tests here, each holding this for its whole body, so the other
-/// one has not allocated yet when this one arms.
-static INSTRUMENT: Mutex<()> = Mutex::new(());
-
-/// Take the instrument. Poisoning is ignored deliberately: a panicking test
-/// has already failed and the next one wants a working instrument, not a
-/// second failure about the first one.
-fn take_instrument() -> std::sync::MutexGuard<'static, ()> {
-    INSTRUMENT.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Forget everything the instrument holds and start from zero.
-fn tracker_reset() {
-    set_armed(false);
-    LIVE.store(0, Ordering::Relaxed);
-    PEAK.store(0, Ordering::Relaxed);
-    with_map(|map| map.clear());
-}
-
-/// Run `f` with the receiver's allocations attributed to it.
-fn armed<T>(f: impl FnOnce() -> T) -> T {
-    set_armed(true);
-    let out = f();
-    set_armed(false);
-    out
-}
-
-fn peak() -> usize {
-    PEAK.load(Ordering::Relaxed)
-}
 
 // ---------------------------------------------------------------------------
 // The fixture: two nodes and a link, the way a board's peer would build one

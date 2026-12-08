@@ -44,15 +44,18 @@
 //!
 //! Run: `cargo test -p leviculum-core --test board_call_transient -- --nocapture`
 
-use std::alloc::{GlobalAlloc, Layout, System};
+mod common;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
-use embedded_alloc::LlffHeap;
 use rand_core::OsRng;
+
+use common::alloc_instrument::{
+    armed, live, peak, replay, take_instrument, take_trace, tracker_reset, AttributingAlloc, Op,
+    Replay,
+};
 
 use leviculum_core::constants::{MTU, TRUNCATED_HASHBYTES};
 use leviculum_core::embedded_storage::EmbeddedStorage;
@@ -64,148 +67,12 @@ use leviculum_core::{
     NodeEvent, TickOutput,
 };
 
-// ---------------------------------------------------------------------------
-// The instrument: the attributing allocator of `board_link_budget.rs`, plus a
-// trace of the ops it attributes, for the replay into a board pool.
-// ---------------------------------------------------------------------------
-//
-// While ARMED (per thread, see `board_link_budget.rs` for why a global flag
-// measures the test harness's neighbours) every block handed out is entered
-// in a map with its size; a free is accounted whether or not the window is
-// open, so a buffer allocated in the call and dropped by the harness later
-// is still subtracted. LIVE is what the call has live, PEAK its high-water
-// mark. Blocks allocated before the window are invisible, so live at entry
-// is zero by construction and PEAK is "peak minus live at entry".
-//
-// The trace records the same ops in order: every attributed alloc and every
-// free of an attributed block. A free of a block allocated BEFORE the call
-// is not recorded: in the replay that block lies inside the pre-filled part
-// of the pool, so dropping its free only ever makes the replay stricter.
-
-#[derive(Clone, Copy)]
-enum Op {
-    Alloc {
-        ptr: usize,
-        size: usize,
-        align: usize,
-    },
-    Dealloc {
-        ptr: usize,
-    },
-}
-
-struct AttributingAlloc;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static BLOCKS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
-static TRACE: Mutex<Vec<Op>> = Mutex::new(Vec::new());
-
-thread_local! {
-    static IN_TRACKER: Cell<bool> = const { Cell::new(false) };
-    static ARMED: Cell<bool> = const { Cell::new(false) };
-}
-
-fn is_armed() -> bool {
-    ARMED.try_with(|f| f.get()).unwrap_or(false)
-}
-
-fn set_armed(on: bool) {
-    let _ = ARMED.try_with(|f| f.set(on));
-}
-
-/// Run `f` inside the bookkeeping guard, so the map's and the trace's own
-/// allocations cannot recurse into the instrument.
-fn tracked<T>(f: impl FnOnce() -> T) -> Option<T> {
-    IN_TRACKER.with(|flag| {
-        if flag.get() {
-            return None;
-        }
-        flag.set(true);
-        let out = f();
-        flag.set(false);
-        Some(out)
-    })
-}
-
-// SAFETY: every op forwards to System with the layout it was handed; the
-// bookkeeping only reads the returned address as an integer. `realloc` is
-// not overridden, so it reaches here as a recorded alloc plus a dealloc,
-// which is also what a first-fit board heap sees.
-unsafe impl GlobalAlloc for AttributingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = System.alloc(layout);
-        if !ptr.is_null() && is_armed() {
-            let size = layout.size();
-            tracked(|| {
-                let Ok(mut guard) = BLOCKS.lock() else {
-                    return;
-                };
-                if guard
-                    .get_or_insert_with(HashMap::new)
-                    .insert(ptr as usize, size)
-                    .is_none()
-                {
-                    let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
-                    PEAK.fetch_max(live, Ordering::Relaxed);
-                    drop(guard);
-                    if let Ok(mut trace) = TRACE.lock() {
-                        trace.push(Op::Alloc {
-                            ptr: ptr as usize,
-                            size,
-                            align: layout.align(),
-                        });
-                    }
-                }
-            });
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        tracked(|| {
-            let Ok(mut guard) = BLOCKS.lock() else {
-                return;
-            };
-            if let Some(size) = guard
-                .get_or_insert_with(HashMap::new)
-                .remove(&(ptr as usize))
-            {
-                LIVE.fetch_sub(size, Ordering::Relaxed);
-                drop(guard);
-                if let Ok(mut trace) = TRACE.lock() {
-                    trace.push(Op::Dealloc { ptr: ptr as usize });
-                }
-            }
-        });
-        System.dealloc(ptr, layout);
-    }
-}
+// The instrument is `common::alloc_instrument`: the attributing allocator
+// with its per-thread window, and the trace of the ops it attributes for the
+// replay into a board pool.
 
 #[global_allocator]
 static ALLOC: AttributingAlloc = AttributingAlloc;
-
-/// One instrument per process; tests in this binary run on parallel
-/// threads, so each holds this for its whole body.
-static INSTRUMENT: Mutex<()> = Mutex::new(());
-
-fn take_instrument() -> std::sync::MutexGuard<'static, ()> {
-    INSTRUMENT.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn tracker_reset() {
-    set_armed(false);
-    LIVE.store(0, Ordering::Relaxed);
-    PEAK.store(0, Ordering::Relaxed);
-    tracked(|| {
-        if let Ok(mut g) = BLOCKS.lock() {
-            g.get_or_insert_with(HashMap::new).clear();
-        }
-        if let Ok(mut t) = TRACE.lock() {
-            t.clear();
-        }
-    });
-}
 
 /// What one call cost, as the oracle reports it.
 struct CallCost {
@@ -225,24 +92,14 @@ struct CallCost {
 /// after its output is dropped.
 fn measure(call: impl FnOnce() -> TickOutput) -> CallCost {
     tracker_reset();
-    set_armed(true);
-    let out = call();
-    let events = out.events.len();
-    let actions = out.actions.len();
-    drop(out);
-    set_armed(false);
-    let peak = PEAK.load(Ordering::Relaxed);
-    let after_drop = LIVE.load(Ordering::Relaxed);
-    let trace = tracked(|| {
-        TRACE
-            .lock()
-            .map(|mut t| std::mem::take(&mut *t))
-            .unwrap_or_default()
-    })
-    .unwrap_or_default();
+    let (events, actions) = armed(|| {
+        let out = call();
+        (out.events.len(), out.actions.len())
+    });
+    let trace = take_trace();
     CallCost {
-        peak,
-        after_drop,
+        peak: peak(),
+        after_drop: live(),
         events,
         actions,
         trace,
@@ -400,76 +257,11 @@ const BOARD_HEAP_SIZE: usize = 96 * 1024;
 /// panic (`[HEAP] used=71268 free=27036`, LV-1006).
 const FIELD_WORST_FREE: usize = 27_036;
 
-struct Replay {
-    /// Free bytes the pool started the call with.
-    free_at_entry: usize,
-    /// The first request that returned null, with the free bytes then.
-    null_at: Option<(usize, usize)>,
-    /// Peak bytes the call had in use in the pool.
-    peak_in_pool: usize,
-}
-
-/// Replay `trace` into an `LlffHeap` of `BOARD_HEAP_SIZE`, pre-filled with
-/// one block so that `leave_free` bytes remain, contiguous at the end of
-/// the pool: the best case a fragmented field heap can offer.
-fn replay(trace: &[Op], leave_free: usize) -> Replay {
-    let region_layout = Layout::from_size_align(BOARD_HEAP_SIZE, 4096).expect("layout");
-    // SAFETY: non-zero size, freed at the end with the same layout; the
-    // memory is handed to the heap and never touched here.
-    let region = unsafe { System.alloc(region_layout) };
-    assert!(!region.is_null(), "replay region");
-    let heap = LlffHeap::empty();
-    // SAFETY: `region` is valid for BOARD_HEAP_SIZE bytes; init once.
-    unsafe { heap.init(region as usize, BOARD_HEAP_SIZE) };
-
-    let filler_layout =
-        Layout::from_size_align(BOARD_HEAP_SIZE - leave_free.max(64), 8).expect("filler layout");
-    // SAFETY: allocation on the replay heap, freed below.
-    let filler = unsafe { GlobalAlloc::alloc(&heap, filler_layout) };
-    assert!(!filler.is_null(), "pre-fill");
-    let free_at_entry = heap.free();
-    let base_used = heap.used();
-
-    let mut live: HashMap<usize, (*mut u8, Layout)> = HashMap::new();
-    let mut null_at = None;
-    let mut peak_in_pool = 0usize;
-    for op in trace {
-        match *op {
-            Op::Alloc { ptr, size, align } => {
-                let Ok(layout) = Layout::from_size_align(size, align) else {
-                    continue;
-                };
-                // SAFETY: allocation on the replay heap, tracked for dealloc.
-                let got = unsafe { GlobalAlloc::alloc(&heap, layout) };
-                if got.is_null() {
-                    null_at = Some((size, heap.free()));
-                    break;
-                }
-                live.insert(ptr, (got, layout));
-                peak_in_pool = peak_in_pool.max(heap.used() - base_used);
-            }
-            Op::Dealloc { ptr } => {
-                if let Some((got, layout)) = live.remove(&ptr) {
-                    // SAFETY: exactly what this heap returned.
-                    unsafe { GlobalAlloc::dealloc(&heap, got, layout) };
-                }
-            }
-        }
-    }
-    for (_, (got, layout)) in live.drain() {
-        // SAFETY: exactly what this heap returned.
-        unsafe { GlobalAlloc::dealloc(&heap, got, layout) };
-    }
-    // SAFETY: the filler and the region, with the layouts they were made with.
-    unsafe {
-        GlobalAlloc::dealloc(&heap, filler, filler_layout);
-        System.dealloc(region, region_layout);
-    }
-    Replay {
-        free_at_entry,
-        null_at,
-        peak_in_pool,
-    }
+/// Replay `trace` into a board pool (`BOARD_HEAP_SIZE`) pre-filled so that
+/// `leave_free` bytes remain as one contiguous tail at its end: the best
+/// case a fragmented field heap can offer.
+fn board_replay(trace: &[Op], leave_free: usize) -> Replay {
+    replay(trace, BOARD_HEAP_SIZE, Some(leave_free))
 }
 
 /// The least contiguous free heap the trace replays through without a
@@ -478,7 +270,7 @@ fn least_free_that_fits(trace: &[Op]) -> usize {
     let (mut lo, mut hi) = (64usize, BOARD_HEAP_SIZE - 64);
     while lo < hi {
         let mid = (lo + hi) / 2;
-        if replay(trace, mid).null_at.is_none() {
+        if board_replay(trace, mid).null_at.is_none() {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -488,13 +280,13 @@ fn least_free_that_fits(trace: &[Op]) -> usize {
 }
 
 fn report_replay(row: &str, c: &CallCost) {
-    let r = replay(&c.trace, FIELD_WORST_FREE);
+    let r = board_replay(&c.trace, FIELD_WORST_FREE);
     let least = least_free_that_fits(&c.trace);
     match r.null_at {
-        Some((size, free)) => println!(
+        Some(null) => println!(
             "CALL_REPLAY row={row} pool={BOARD_HEAP_SIZE} free_at_entry={} null=yes \
-             null_request={size} free_at_null={free} least_free_that_fits={least}",
-            r.free_at_entry,
+             null_request={} free_at_null={} least_free_that_fits={least}",
+            r.free_at_entry, null.size, null.free,
         ),
         None => println!(
             "CALL_REPLAY row={row} pool={BOARD_HEAP_SIZE} free_at_entry={} null=no \
@@ -608,11 +400,11 @@ fn replay_positive_control() {
         align: 8,
     }];
     assert!(
-        replay(&big, 4096).null_at.is_some(),
+        board_replay(&big, 4096).null_at.is_some(),
         "replay must report a null when the request exceeds the free tail"
     );
     assert!(
-        replay(&big, 16_384).null_at.is_none(),
+        board_replay(&big, 16_384).null_at.is_none(),
         "replay must not report a null when the request fits"
     );
 
@@ -626,11 +418,11 @@ fn replay_positive_control() {
     );
     assert!(least > 64, "the trace needs more than the floor: {least}");
     assert!(
-        replay(&cost.trace, least).null_at.is_none(),
+        board_replay(&cost.trace, least).null_at.is_none(),
         "the least fit must replay without a null"
     );
     assert!(
-        replay(&cost.trace, least - 1).null_at.is_some(),
+        board_replay(&cost.trace, least - 1).null_at.is_some(),
         "one byte less than the least fit must give a null"
     );
 }

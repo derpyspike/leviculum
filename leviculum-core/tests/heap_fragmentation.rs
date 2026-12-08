@@ -11,38 +11,36 @@
 //! cannot see that. To see it we replay the core's real allocation pattern
 //! against the real allocator at the real size.
 //!
-//! Method (record + replay, single test so the recording flag is never racing
-//! another test in this binary):
-//!  1. RECORD: a recording global allocator wraps System and, only while the
-//!     RECORDING flag is set, logs every op as `Alloc{ptr,size,align}` /
-//!     `Dealloc{ptr}` in order. The flag is set only around a churny core
-//!     activity loop (announce RX + link establish/teardown + data packet
-//!     RX/TX), so setup and harness allocations are excluded. Re-entry from the
-//!     trace Vec's own growth is gated by a thread-local guard, so the logger
-//!     never records itself.
-//!  2. REPLAY: feed the trace, in order, to a fresh `LlffHeap` initialised on a
-//!     64 KiB buffer (HEAP_SIZE). A map ties each recorded ptr to the ptr the
-//!     LlffHeap returned. Alloc calls `heap.alloc(layout)`; a null return while
-//!     `heap.free() >= size` is FRAGMENTATION-DRIVEN EXHAUSTION (a null while
-//!     `free < size` is the pool being genuinely full). Dealloc frees the
-//!     mapped ptr. `used`, `free`, and the largest still-allocatable block are
-//!     sampled along the way.
-//!
-//! Because System addresses are unique across live allocations and an address
-//! cannot be handed out twice without an intervening free, keying the replay
-//! map by recorded address is sound: at most one live entry per address.
+//! Method (record + replay, with the instrument and the replay of
+//! `common::alloc_instrument`):
+//!  1. RECORD: the attributing global allocator wraps System and, only while
+//!     the test thread's window is armed, logs every op as
+//!     `Alloc{ptr,size,align}` / `Dealloc{ptr}` in order. The window is open
+//!     only around a churny core activity loop (announce RX + link
+//!     establish/teardown + data packet RX/TX), so setup and harness
+//!     allocations, on this thread or any other, are excluded. A free is
+//!     logged only for a block allocated inside the window; the replay could
+//!     not map any other.
+//!  2. REPLAY: feed the trace, in order, to a fresh `LlffHeap` over a 64 KiB
+//!     pool (HEAP_SIZE). A null return while `free >= size` is
+//!     FRAGMENTATION-DRIVEN EXHAUSTION (a null while `free < size` is the
+//!     pool being genuinely full). `used`, `free`, and the largest
+//!     still-allocatable block are sampled along the way.
 //!
 //! Run: `cargo test -p leviculum-core --test heap_fragmentation -- --nocapture`
 
-use std::alloc::{GlobalAlloc, Layout, System};
+mod common;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 
-use embedded_alloc::LlffHeap;
 use rand_core::OsRng;
+
+use common::alloc_instrument::{
+    armed, largest_block, replay_sampled, take_instrument, take_trace, tracker_reset,
+    AttributingAlloc, Op,
+};
 
 use leviculum_core::constants::MGMT_ANNOUNCE_INTERVAL_MS;
 use leviculum_core::constants::MTU;
@@ -54,85 +52,8 @@ use leviculum_core::{
     SendError, TickOutput,
 };
 
-// ----------------------------------------------------------------------------
-// Recording global allocator: forwards to System, logs ops while RECORDING.
-// ----------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-enum Op {
-    Alloc {
-        ptr: usize,
-        size: usize,
-        align: usize,
-    },
-    Dealloc {
-        ptr: usize,
-    },
-}
-
-struct RecordingAlloc;
-
-static RECORDING: AtomicBool = AtomicBool::new(false);
-static TRACE: Mutex<Vec<Op>> = Mutex::new(Vec::new());
-
-thread_local! {
-    // Set while we are inside `record`, so the trace Vec's own (de)allocations
-    // do not recurse into the logger. const-init: no allocation on first touch.
-    static IN_RECORD: Cell<bool> = const { Cell::new(false) };
-}
-
-fn record(op: Op) {
-    IN_RECORD.with(|flag| {
-        if flag.get() {
-            return;
-        }
-        flag.set(true);
-        if let Ok(mut trace) = TRACE.lock() {
-            trace.push(op);
-        }
-        flag.set(false);
-    });
-}
-
-// SAFETY: every op forwards to System with the same layout it was handed; the
-// logger only reads the returned address as an integer and never touches the
-// returned memory. realloc is intentionally NOT overridden so the default impl
-// decomposes it into a recorded alloc + dealloc, matching what LlffHeap sees.
-unsafe impl GlobalAlloc for RecordingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = System.alloc(layout);
-        if !ptr.is_null() && RECORDING.load(Ordering::Relaxed) {
-            record(Op::Alloc {
-                ptr: ptr as usize,
-                size: layout.size(),
-                align: layout.align(),
-            });
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if RECORDING.load(Ordering::Relaxed) {
-            record(Op::Dealloc { ptr: ptr as usize });
-        }
-        System.dealloc(ptr, layout);
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = System.alloc_zeroed(layout);
-        if !ptr.is_null() && RECORDING.load(Ordering::Relaxed) {
-            record(Op::Alloc {
-                ptr: ptr as usize,
-                size: layout.size(),
-                align: layout.align(),
-            });
-        }
-        ptr
-    }
-}
-
 #[global_allocator]
-static GLOBAL: RecordingAlloc = RecordingAlloc;
+static ALLOC: AttributingAlloc = AttributingAlloc;
 
 // ----------------------------------------------------------------------------
 // Host doubles (mirrors heap_leak.rs; test_utils is pub(crate)).
@@ -412,31 +333,6 @@ impl Churn {
 const HEAP_SIZE: usize = 64 * 1024; // matches leviculum-nrf HEAP_SIZE
 const SAMPLE_EVERY: usize = 5_000; // ops between fragmentation samples
 
-/// Largest block still allocatable right now (align 8), by binary search. Each
-/// probe allocs then immediately frees, so it does not perturb heap state.
-fn largest_block(heap: &LlffHeap) -> usize {
-    let (mut lo, mut hi) = (0usize, HEAP_SIZE);
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let probe = match Layout::from_size_align(mid, 8) {
-            Ok(l) => l,
-            Err(_) => {
-                hi = mid - 1;
-                continue;
-            }
-        };
-        // SAFETY: probe alloc on this heap; freed immediately with same layout.
-        let p = unsafe { GlobalAlloc::alloc(heap, probe) };
-        if p.is_null() {
-            hi = mid - 1;
-        } else {
-            unsafe { GlobalAlloc::dealloc(heap, p, probe) };
-            lo = mid;
-        }
-    }
-    lo
-}
-
 struct ReplayResult {
     ops: usize,
     exhausted_at: Option<usize>,
@@ -450,95 +346,26 @@ struct ReplayResult {
     final_largest_block: usize,
 }
 
-fn replay(trace: &[Op]) -> ReplayResult {
-    // 64 KiB region for the heap, page-aligned, on the System heap. RECORDING is
-    // off here, so this allocation is not part of the trace.
-    let region_layout = Layout::from_size_align(HEAP_SIZE, 4096).expect("valid region layout");
-    // SAFETY: non-zero size; freed at the end with the same layout. The pointer
-    // is handed to the heap as its backing store and never dereferenced here.
-    let region = unsafe { System.alloc(region_layout) };
-    assert!(!region.is_null(), "could not reserve 64 KiB replay region");
-
-    let heap = LlffHeap::empty();
-    // SAFETY: `region` is valid for HEAP_SIZE bytes; init is called exactly once.
-    unsafe { heap.init(region as usize, HEAP_SIZE) };
-
-    let mut live: HashMap<usize, (*mut u8, Layout)> = HashMap::new();
-    let mut peak_used = 0usize;
+/// Replay into an empty 64 KiB pool, sampling the largest allocatable block
+/// every `SAMPLE_EVERY` ops.
+fn replay_churn(trace: &[Op]) -> ReplayResult {
     let mut min_largest_block = HEAP_SIZE;
-    let mut exhausted_at = None;
-    let mut exhaust_fragmentation = false;
-    let mut exhaust_req_size = 0usize;
-    let mut exhaust_free = 0usize;
-
-    for (i, op) in trace.iter().enumerate() {
-        match *op {
-            Op::Alloc { ptr, size, align } => {
-                let layout = match Layout::from_size_align(size, align) {
-                    Ok(l) => l,
-                    Err(_) => continue,
-                };
-                // SAFETY: alloc on the replay heap; tracked for later dealloc.
-                let got = unsafe { GlobalAlloc::alloc(&heap, layout) };
-                if got.is_null() {
-                    let free = heap.free();
-                    exhausted_at = Some(i);
-                    exhaust_fragmentation = free >= size;
-                    exhaust_req_size = size;
-                    exhaust_free = free;
-                    break;
-                }
-                // Address reuse is impossible while the prior owner is still
-                // live (System never hands a live address out twice), so any
-                // existing entry here would be a bug; overwrite is harmless.
-                live.insert(ptr, (got, layout));
-                let used = heap.used();
-                if used > peak_used {
-                    peak_used = used;
-                }
-            }
-            Op::Dealloc { ptr } => {
-                if let Some((got, layout)) = live.remove(&ptr) {
-                    // SAFETY: `got`/`layout` are exactly what this heap returned.
-                    unsafe { GlobalAlloc::dealloc(&heap, got, layout) };
-                }
-            }
-        }
+    let r = replay_sampled(trace, HEAP_SIZE, None, |i, heap| {
         if i % SAMPLE_EVERY == 0 {
-            let lb = largest_block(&heap);
-            if lb < min_largest_block {
-                min_largest_block = lb;
-            }
+            min_largest_block = min_largest_block.min(largest_block(heap, HEAP_SIZE));
         }
-    }
-
-    let final_used = heap.used();
-    let final_free = heap.free();
-    let final_largest_block = largest_block(&heap);
-    if final_largest_block < min_largest_block {
-        min_largest_block = final_largest_block;
-    }
-
-    // Free everything still mapped, then release the region. (Cleanliness only;
-    // the result is already captured.)
-    for (_, (got, layout)) in live.drain() {
-        // SAFETY: matched ptr/layout from this heap.
-        unsafe { GlobalAlloc::dealloc(&heap, got, layout) };
-    }
-    // SAFETY: same ptr/layout used to reserve the region.
-    unsafe { System.dealloc(region, region_layout) };
-
+    });
     ReplayResult {
         ops: trace.len(),
-        exhausted_at,
-        exhaust_fragmentation,
-        exhaust_req_size,
-        exhaust_free,
-        peak_used,
-        min_largest_block,
-        final_used,
-        final_free,
-        final_largest_block,
+        exhausted_at: r.null_at.map(|n| n.op),
+        exhaust_fragmentation: r.null_at.is_some_and(|n| n.free >= n.size),
+        exhaust_req_size: r.null_at.map_or(0, |n| n.size),
+        exhaust_free: r.null_at.map_or(0, |n| n.free),
+        peak_used: r.peak_in_pool,
+        min_largest_block: min_largest_block.min(r.final_largest_block),
+        final_used: r.final_used,
+        final_free: r.final_free,
+        final_largest_block: r.final_largest_block,
     }
 }
 
@@ -577,22 +404,17 @@ fn lnode_heap_fragmentation_replay() {
     }
 
     // Record the churn.
-    {
-        let mut trace = TRACE.lock().unwrap_or_else(|e| e.into_inner());
-        trace.clear();
-    }
-    RECORDING.store(true, Ordering::SeqCst);
-    for _ in 0..RECORD_ROUNDS {
-        churn.round();
-    }
-    RECORDING.store(false, Ordering::SeqCst);
+    let _instrument = take_instrument();
+    tracker_reset();
+    armed(|| {
+        for _ in 0..RECORD_ROUNDS {
+            churn.round();
+        }
+    });
 
     // Take the trace out so later allocations (replay, reporting) cannot touch
     // the global Vec while we read it.
-    let trace: Vec<Op> = {
-        let mut guard = TRACE.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *guard)
-    };
+    let trace: Vec<Op> = take_trace();
 
     assert!(
         churn.links_established >= RECORD_ROUNDS,
@@ -636,7 +458,7 @@ fn lnode_heap_fragmentation_replay() {
         "trace too small to be meaningful: {allocs} allocs"
     );
 
-    let r = replay(&trace);
+    let r = replay_churn(&trace);
 
     println!(
         "[heap_frag] replay over {} ops on a {} KiB LlffHeap:",
