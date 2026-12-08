@@ -234,3 +234,33 @@ fn the_floor_is_the_serve_margin_and_the_slots_cover_the_whole_heap() {
     assert_eq!(FLOOR_BYTES, leviculum_heap_budget::SERVE_MARGIN_BYTES);
     const { assert!(MAX_BLOCKS * BLOCK_BYTES >= leviculum_heap_budget::HEAP_SIZE) };
 }
+
+#[test]
+fn a_release_is_acked_when_the_boards_own_use_leaves_less_than_the_floor() {
+    // The board's own use (here one pin) leaves less than the floor free
+    // before any ballast; a release asks for nothing and is never refused.
+    let t = test_heap(POOL);
+    let own = t.heap.free() - FLOOR_BYTES + 1024;
+    let pin = Layout::from_size_align(own, 8).unwrap();
+    // SAFETY: a non-zero layout, freed with the same layout below.
+    let p = unsafe { t.heap.alloc(pin) };
+    assert!(!p.is_null());
+    let free0 = t.heap.free();
+    assert!(free0 < FLOOR_BYTES, "{free0}");
+
+    let mut ballast = Ballast::new();
+    let outcome = ballast.set(&t.heap, 0);
+    let Outcome::Held(report) = outcome else {
+        panic!("a release below the floor is still a release: {outcome:?}");
+    };
+    assert_eq!(report.held, 0);
+    assert_eq!(report.free, free0);
+    assert_eq!(t.heap.free(), free0);
+
+    let (answer, outcome) = answer_on(&mut ballast, &t.heap, &0u32.to_be_bytes());
+    assert_eq!(answer, envelope::encode_ack(envelope::TYPE_HEAP_BALLAST));
+    assert!(matches!(outcome, Some(Outcome::Held(_))), "{outcome:?}");
+
+    // SAFETY: `p` came from this heap with `pin`.
+    unsafe { t.heap.dealloc(p, pin) };
+}
