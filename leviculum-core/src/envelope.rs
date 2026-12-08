@@ -489,9 +489,12 @@ pub const TYPE_BENCH_FORGET: u8 = 0x1D;
 /// board at the heap floor a busy field board reached. The payload is the
 /// byte count, four bytes big-endian; 0 releases what is held, a new count
 /// replaces it. The board says `HEAP_BALLAST held=<n> free=<f>
-/// largest=<l>` on its debug log and acks; a count that would leave less
-/// than its own safety floor is refused [`REFUSE_VALUE`] and holds
-/// nothing. Any other payload length is [`REFUSE_MALFORMED`]. Only an
+/// largest=<l>` on its debug log and acks. A count of 0 asks for nothing,
+/// so no floor applies to it: it releases and is always acked, even when
+/// the board's own use already leaves less than its safety floor. Only a
+/// positive count that would leave less than that floor, or that the heap
+/// cannot serve in blocks, is refused [`REFUSE_VALUE`] and holds nothing.
+/// Any other payload length is [`REFUSE_MALFORMED`]. Only an
 /// nRF image built with `leviculum-nrf`'s `test-hooks` feature accepts it
 /// (its capability report names it); every release image refuses it as an
 /// unknown type.
