@@ -264,3 +264,85 @@ fn a_release_is_acked_when_the_boards_own_use_leaves_less_than_the_floor() {
     // SAFETY: `p` came from this heap with `pin`.
     unsafe { t.heap.dealloc(p, pin) };
 }
+
+#[test]
+fn a_positive_count_below_the_floor_is_refused_and_holds_nothing() {
+    // The board's own use leaves less than the floor free. The doc of
+    // `TYPE_HEAP_BALLAST` says a positive count is then refused
+    // `REFUSE_VALUE` and holds nothing, while a count of 0 is acked.
+    let t = test_heap(POOL);
+    let own = t.heap.free() - FLOOR_BYTES + 1024;
+    let pin = Layout::from_size_align(own, 8).unwrap();
+    // SAFETY: a non-zero layout, freed with the same layout below.
+    let p = unsafe { t.heap.alloc(pin) };
+    assert!(!p.is_null());
+    let free0 = t.heap.free();
+    assert!(free0 < FLOOR_BYTES, "{free0}");
+
+    let mut ballast = Ballast::new();
+    for asked in [1u32, 4, BLOCK_BYTES as u32, u32::MAX] {
+        let (answer, outcome) = answer_on(&mut ballast, &t.heap, &asked.to_be_bytes());
+        assert_eq!(
+            answer,
+            envelope::encode_refusal(envelope::TYPE_HEAP_BALLAST, envelope::REFUSE_VALUE),
+            "asked={asked}"
+        );
+        assert!(
+            matches!(outcome, Some(Outcome::Refused { .. })),
+            "asked={asked}: {outcome:?}"
+        );
+        assert_eq!(ballast.held(), 0, "asked={asked}: a refusal holds nothing");
+        assert_eq!(ballast.blocks(), 0, "asked={asked}");
+        assert_eq!(t.heap.free(), free0, "asked={asked}: every byte is back");
+    }
+
+    // The release in the same state is acked.
+    let (answer, outcome) = answer_on(&mut ballast, &t.heap, &0u32.to_be_bytes());
+    assert_eq!(answer, envelope::encode_ack(envelope::TYPE_HEAP_BALLAST));
+    assert!(matches!(outcome, Some(Outcome::Held(_))), "{outcome:?}");
+    assert_eq!(t.heap.free(), free0);
+
+    // SAFETY: `p` came from this heap with `pin`.
+    unsafe { t.heap.dealloc(p, pin) };
+}
+
+#[test]
+fn every_payload_length_but_four_is_malformed_and_changes_nothing() {
+    let t = test_heap(POOL);
+    let mut ballast = Ballast::new();
+    let (answer, _) = answer_on(&mut ballast, &t.heap, &10_000u32.to_be_bytes());
+    assert_eq!(answer, envelope::encode_ack(envelope::TYPE_HEAP_BALLAST));
+    let held = ballast.held();
+    let free = t.heap.free();
+    assert_eq!(held, 10_000);
+
+    // Zero counts padded to other lengths: none of them may release.
+    let hostile: [&[u8]; 6] = [
+        &[],
+        &[0],
+        &[0, 0, 0],
+        &[0, 0, 0, 0, 0],
+        &[0xff; 8],
+        &[0u8; 256],
+    ];
+    for payload in hostile {
+        let len = payload.len();
+        let (answer, outcome) = answer_on(&mut ballast, &t.heap, payload);
+        assert_eq!(
+            answer,
+            envelope::encode_refusal(envelope::TYPE_HEAP_BALLAST, envelope::REFUSE_MALFORMED),
+            "len={len}"
+        );
+        assert_eq!(outcome, None, "len={len}");
+        assert_eq!(ballast.held(), held, "len={len}");
+        assert_eq!(t.heap.free(), free, "len={len}");
+    }
+    assert_eq!(
+        envelope::decode_heap_ballast_payload(&[0, 0, 0, 0]),
+        Some(0)
+    );
+    assert_eq!(
+        envelope::decode_heap_ballast_payload(&[0xff; 4]),
+        Some(u32::MAX)
+    );
+}
