@@ -4626,56 +4626,119 @@ fn a_lost_answer_on_a_stale_link_fails_the_round_without_a_repeat() {
         Some(PropagationClientState::TransferFailed)
     );
     assert_eq!(pair.server.list_requests, 1, "no repeat on a stale link");
+    // A repeat attempted on the stale link fails to submit and, since that
+    // ends the round the same way, leaves the state above unchanged; only
+    // the spent repeat tells it from the stale-link branch.
+    assert!(
+        !pair
+            .client
+            .router
+            .propagation
+            .as_ref()
+            .expect("propagation runtime")
+            .client
+            .list_repeated,
+        "a stale link's timeout spends no repeat"
+    );
 }
 
-/// The repeat's List cannot be submitted although the link is the round's
-/// and active (here the transport no longer knows the link's node). The
-/// round ends as a second failure does: TransferFailed and the link closed,
-/// not left in RequestSent with no request outstanding.
+/// Audit attack (second auditor, 2410): a repeat whose List cannot be
+/// submitted must end the round as seen by the application and by the node,
+/// on the production path `LxmfRouter::handle_event`, not only through a
+/// direct call of `handle_transport_event`. Secure outcome: the app's last
+/// PropagationSyncState is TransferFailed and the node's side of the link is
+/// closed once the client's packets reach it.
+///
+/// The submit is made to fail with the test seam `forget_link_destination`,
+/// a state the product cannot reach (the transport learns and forgets a
+/// link's node only together with the link). The seam also keeps the
+/// transport from ever dropping the link on `LinkClosed`, so the transport's
+/// `active_link` is deliberately not asserted here.
+/// Helpers: lossy_mailbox_pair, drain, sync_link, sync_states, pump,
+/// take_packets (all in propagation_runtime_tests.rs).
 #[test]
-fn a_repeat_that_cannot_be_submitted_ends_the_round() {
+fn audit_a_repeat_that_cannot_be_submitted_reaches_the_app_through_the_router() {
     let mut pair = lossy_mailbox_pair(1, 0);
     drain(&mut pair.client, &mut pair.server);
     assert_eq!(pair.server.list_requests, 1);
     let link_id = sync_link(&pair).expect("sync link");
-
-    let mut runtime = pair
-        .client
+    pair.client
         .router
         .propagation
-        .take()
-        .expect("propagation runtime");
-    runtime.transport.forget_link_destination(&link_id);
-    let mut output = RouterOutput::default();
-    let handled = runtime.handle_transport_event(
-        &mut pair.client.router,
-        &mut pair.client.node,
-        PropagationTransportEvent::RequestTimedOut {
-            link_id,
-            kind: PropagationRequestKind::List,
-        },
-        NOW_UNIX,
-        &mut output,
-    );
-    pair.client.router.propagation = Some(runtime);
-    let to_server = pair.client.absorb_router(output);
-    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+        .as_mut()
+        .expect("propagation runtime")
+        .transport
+        .forget_link_destination(&link_id);
 
-    assert!(handled.is_err(), "the failed submit is still reported");
+    let rtt = pair.client.node.link(&link_id).expect("sync link").rtt_ms();
+    let deadline = pair.client_clock.get() + leviculum_core::node::request_timeout_ms(rtt) + 1;
+    let mut errors = 0usize;
+    let to_server_at_deadline;
+    loop {
+        let step = (deadline - pair.client_clock.get()).min(500);
+        pair.client_clock.set(pair.client_clock.get() + step);
+        pair.server_clock.set(pair.server_clock.get() + step);
+        let core = pair.client.node.handle_timeout();
+        let mut actions = core.actions;
+        let mut events: VecDeque<NodeEvent> = core.events.into();
+        while let Some(event) = events.pop_front() {
+            match pair
+                .client
+                .router
+                .handle_event(&mut pair.client.node, &event)
+            {
+                Ok(out) => {
+                    pair.client.events.extend(out.events);
+                    actions.extend(out.core.actions);
+                    events.extend(out.core.events);
+                }
+                Err(_) => errors += 1,
+            }
+        }
+        let mut to_server = take_packets(actions);
+        if pair.client_clock.get() == deadline {
+            to_server_at_deadline = to_server;
+            break;
+        }
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("router tick");
+        to_server.extend(pair.client.absorb_router(ticked));
+        let server_timeout = pair.server.node.handle_timeout();
+        let to_client = pair.server.absorb_core(server_timeout);
+        pump(&mut pair.client, &mut pair.server, to_server, to_client);
+    }
+
     assert_eq!(
         pair.client.router.propagation_client_state(),
         Some(PropagationClientState::TransferFailed),
-        "a repeat that cannot go out ends the round"
+        "the round ended"
+    );
+    assert_eq!(
+        sync_states(&pair.client).last(),
+        Some(&PropagationClientState::TransferFailed),
+        "the application is told that the round failed"
+    );
+    assert_eq!(
+        errors, 0,
+        "a handled submit failure is not reported to the caller as an error"
+    );
+    pump(
+        &mut pair.client,
+        &mut pair.server,
+        to_server_at_deadline,
+        Vec::new(),
     );
     assert!(
-        pair.client
+        pair.server
             .node
             .link(&link_id)
             .is_none_or(|link| !link.is_active()),
-        "the failed round's link is torn down"
+        "the node is told that the link is closed"
     );
     assert_eq!(pair.server.list_requests, 1, "no List went out");
-    assert!(completions(&pair.client).is_empty());
 }
 
 /// Audit attack: a List timeout reported for a link that is not the round's

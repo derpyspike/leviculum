@@ -429,19 +429,27 @@ impl PropagationRuntime {
                     // All three take the same single repeat here. It is an
                     // ordinary List request, as a second round sends it, so
                     // the wire does not change. A repeat that cannot be
-                    // submitted ends the round like a second failure.
+                    // submitted ends the round like a second failure, and
+                    // like it returns `Ok`: an `Err` here would make the
+                    // callers drop the TransferFailed event and the link's
+                    // close frame written into `output`. The submit error
+                    // goes to the log instead.
                     let live = self.active_link() == Some(link_id)
                         && node.link(&link_id).is_some_and(|link| link.is_active());
                     if live && !self.client.list_repeated {
                         self.client.list_repeated = true;
                         self.client.progress = 0.0;
                         self.client.transfer_size = None;
-                        let submitted = self.submit_list_request(node, link_id, output);
-                        if submitted.is_err() {
+                        if let Err(_error) = self.submit_list_request(node, link_id, output) {
+                            crate::tracing::debug!(
+                                "LXMF_PN_LIST_REPEAT_FAILED link={} error={}",
+                                crate::tracing::Short(link_id.as_ref()),
+                                _error,
+                            );
                             self.set_state(PropagationClientState::TransferFailed, output);
                             self.cancel_outbound_link(node, output);
                         }
-                        return submitted;
+                        return Ok(());
                     }
                     self.set_state(PropagationClientState::TransferFailed, output);
                     self.cancel_outbound_link(node, output);
