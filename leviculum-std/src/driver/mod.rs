@@ -5016,13 +5016,7 @@ async fn run_event_loop(
                 let now_ms = core.now_ms();
                 (output, now_ms)
             };
-            if let Some(deadline_ms) = output.next_deadline_ms {
-                let delta = deadline_ms.saturating_sub(now_ms);
-                let wake_at = tokio::time::Instant::now() + Duration::from_millis(delta);
-                if wake_at < next_poll {
-                    next_poll = wake_at;
-                }
-            }
+            fold_core_deadline(&mut next_poll, output.next_deadline_ms, now_ms);
             let processor_delay = dispatch_output(
                 output,
                 &mut registry,
@@ -5643,10 +5637,10 @@ async fn run_event_loop(
                     crate::interfaces::PeerEvent::Up(_) => *count += 1,
                 }
                 let count = *count;
-                let output = {
+                let (output, now_ms) = {
                     let mut core = inner.lock_recover();
                     core.set_interface_peer_count(iface_id.0, count);
-                    match event {
+                    let output = match event {
                         crate::interfaces::PeerEvent::Lost(peer) => {
                             core.handle_interface_peer_lost(iface_id, peer)
                         }
@@ -5675,8 +5669,14 @@ async fn run_event_loop(
                             );
                             output
                         }
-                    }
+                    };
+                    let now_ms = core.now_ms();
+                    (output, now_ms)
                 };
+                // LV-1440: a peer-up that leaves re-offers owed asks for the
+                // next chunk at once (`next_deadline_ms` due now); waiting
+                // for the timer instead held it up to a second.
+                fold_core_deadline(&mut next_poll, output.next_deadline_ms, now_ms);
                 tighten_next_poll(&mut next_poll, dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut()));
             }
 
@@ -6211,6 +6211,21 @@ fn retired_interface_event(
         tracing::debug!(event = "IFACE_EVENT_STALE", idx = iface_id.0, kind = kind);
     }
     retired
+}
+
+/// Bring `next_poll` forward to the core's own deadline, `deadline_ms` on
+/// the core clock read as `now_ms` with the output. A branch that calls the
+/// core outside the timer folds it in, or the work the core asked for waits
+/// for the timer's next tick, up to a second (LV-1440: the owed re-offer
+/// chunks after a peer-up).
+fn fold_core_deadline(next_poll: &mut tokio::time::Instant, deadline_ms: Option<u64>, now_ms: u64) {
+    if let Some(deadline_ms) = deadline_ms {
+        let delta = deadline_ms.saturating_sub(now_ms);
+        let wake_at = tokio::time::Instant::now() + Duration::from_millis(delta);
+        if wake_at < *next_poll {
+            *next_poll = wake_at;
+        }
+    }
 }
 
 /// Bring `next_poll` forward when a processor asked to be woken sooner.
@@ -11365,6 +11380,121 @@ mod tests {
             .filter(|e| *e == "IFACE_EVENT_STALE")
             .count();
         assert_eq!(stale, 2, "one stale line per dropped event");
+
+        harness.shutdown_tx.send(true).expect("loop is live");
+        harness.loop_handle.await.expect("loop exits cleanly");
+    }
+
+    /// A relayed announce of a fresh destination: Header 2, wire hops 1,
+    /// the shape a Python transport instance forwards it in.
+    fn relayed_announce_frame() -> Vec<u8> {
+        use leviculum_core::constants::MTU;
+        use leviculum_core::packet::{HeaderType, Packet, TransportType};
+        let mut dest = leviculum_core::Destination::new(
+            Some(leviculum_core::Identity::generate(&mut rand_core::OsRng)),
+            leviculum_core::Direction::In,
+            leviculum_core::DestinationType::Single,
+            "lxmf",
+            &["delivery"],
+        )
+        .expect("destination");
+        let now_ms = leviculum_core::traits::Clock::now_ms(&SystemClock::new());
+        let ann = dest
+            .announce(None, &mut rand_core::OsRng, now_ms, now_ms / 1000)
+            .expect("announce");
+        let mut buf = [0u8; MTU];
+        let len = ann.pack(&mut buf).expect("pack");
+        let mut p = Packet::unpack(&buf[..len]).expect("unpack");
+        p.flags.header_type = HeaderType::Type2;
+        p.flags.transport_type = TransportType::Transport;
+        p.transport_id = Some([0x5a; TRUNCATED_HASHBYTES]);
+        p.hops = 1;
+        let len = p.pack(&mut buf).expect("repack");
+        buf[..len].to_vec()
+    }
+
+    /// LV-1440: a peer-up that leaves re-offers owed (more cached
+    /// announces than one `REOFFER_CHUNK`) sets the core's deadline to
+    /// now. The driver's peer branch must fold that deadline into its
+    /// poll, as the packet branch does, so the next chunk leaves at once
+    /// and not on the timer's next tick, up to a second later.
+    #[tokio::test(flavor = "current_thread")]
+    async fn peer_up_reoffer_chunks_leave_at_the_core_deadline() {
+        use leviculum_core::packet::{Packet, PacketType};
+        use leviculum_core::transport::REOFFER_CHUNK;
+        const LEARN_IFACE: usize = 1;
+        const PEER: [u8; TRUNCATED_HASHBYTES] = [0x42; TRUNCATED_HASHBYTES];
+        let cached = 3 * REOFFER_CHUNK;
+
+        let (core, _td) = shared_test_core();
+        {
+            let mut guard = core.lock_recover();
+            // Real clock: the 3 Hz burst hold of a new interface would
+            // hold most of the announces this test feeds back to back.
+            guard.set_interface_ingress_control(LEARN_IFACE, false);
+            for _ in 0..cached {
+                let _ = guard.handle_packet(InterfaceId(LEARN_IFACE), &relayed_announce_frame());
+            }
+        }
+        // Let the first rung of every rebroadcast ladder fire, so no ladder
+        // deadline falls inside the window measured below (the retry rung
+        // comes PATHFINDER_G_MS = 5 s after receipt).
+        let settle_until = std::time::Instant::now() + Duration::from_millis(800);
+        while std::time::Instant::now() < settle_until {
+            let _ = core.lock_recover().handle_timeout();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut harness = spawn_flush_loop(Arc::clone(&core), 3600);
+        // The loop's first timer tick is due on entry. Let it run (the
+        // sleep yields this current-thread runtime to the loop); the next
+        // tick is then a second away, since no core deadline is nearer.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while harness.out_rx.try_recv().is_ok() {}
+        let tick_in_ms = {
+            let guard = core.lock_recover();
+            guard
+                .next_deadline()
+                .map(|due| due.saturating_sub(guard.now_ms()))
+        };
+        assert!(
+            tick_in_ms.is_some_and(|ms| ms > 1_500),
+            "premise: no core deadline inside the measured window ({tick_in_ms:?} ms)"
+        );
+
+        harness
+            .peer_event_tx
+            .send((InterfaceId(0), crate::interfaces::PeerEvent::Up(PEER)))
+            .await
+            .expect("loop is live");
+
+        let mut arrivals = Vec::new();
+        while arrivals.len() < cached {
+            let frame = tokio::time::timeout(Duration::from_secs(3), harness.out_rx.recv())
+                .await
+                .expect("every owed re-offer leaves within the timer's reach")
+                .expect("interface channel open");
+            let is_reoffer = frame.peer == Some(PEER)
+                && Packet::unpack(&frame.data)
+                    .is_ok_and(|p| p.flags.packet_type == PacketType::Announce);
+            if is_reoffer {
+                arrivals.push(std::time::Instant::now());
+            }
+        }
+        let gaps: Vec<u128> = arrivals
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]).as_millis())
+            .collect();
+        println!("REOFFER_CHUNK_GAPS_MS {gaps:?}");
+        let spread_ms = arrivals[cached - 1].duration_since(arrivals[0]).as_millis();
+        // The timer's next tick is about 980 ms after the peer-up; the
+        // bound leaves room for a CPU quota's throttled periods (100 ms
+        // each) on both chunk boundaries and still lies far below it.
+        assert!(
+            spread_ms < 300,
+            "{cached} re-offers took {spread_ms} ms from first to last \
+             (gaps {gaps:?}); the second chunk waited for the timer"
+        );
 
         harness.shutdown_tx.send(true).expect("loop is live");
         harness.loop_handle.await.expect("loop exits cleanly");
