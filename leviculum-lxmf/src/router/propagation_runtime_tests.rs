@@ -4490,16 +4490,26 @@ fn the_late_answer_to_the_first_list_is_ignored_after_the_repeat() {
     let late = core::mem::take(&mut pair.server.withheld);
     assert!(!late.is_empty(), "the first List answer was withheld");
 
-    let mut to_server = expire_the_pending_request(&mut pair);
-    assert!(!to_server.is_empty(), "the repeat is on its way");
+    let repeat = expire_the_pending_request(&mut pair);
+    assert!(!repeat.is_empty(), "the repeat is on its way");
     // The first answer arrives now, after the repeat left and before its
     // answer: the pending request it answered was removed at the timeout.
-    to_server.extend(pair.client.receive(late));
+    let after_late = pair.client.receive(late);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent),
+        "the late answer leaves the round waiting for the repeat's answer"
+    );
+    // Only what the late answer made the client send reaches the node; the
+    // repeat is still held back. A late answer taken as the round's List
+    // answer would ask for the message here.
+    pump(&mut pair.client, &mut pair.server, after_late, Vec::new());
     assert_eq!(
         pair.server.download_requests, 0,
         "the late answer started no download"
     );
-    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+    assert_eq!(pair.server.list_requests, 1, "the repeat is still held");
+    pump(&mut pair.client, &mut pair.server, repeat, Vec::new());
 
     assert_eq!(pair.server.list_requests, 2);
     assert_eq!(
@@ -4616,4 +4626,164 @@ fn a_lost_answer_on_a_stale_link_fails_the_round_without_a_repeat() {
         Some(PropagationClientState::TransferFailed)
     );
     assert_eq!(pair.server.list_requests, 1, "no repeat on a stale link");
+}
+
+/// The repeat's List cannot be submitted although the link is the round's
+/// and active (here the transport no longer knows the link's node). The
+/// round ends as a second failure does: TransferFailed and the link closed,
+/// not left in RequestSent with no request outstanding.
+#[test]
+fn a_repeat_that_cannot_be_submitted_ends_the_round() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+    let link_id = sync_link(&pair).expect("sync link");
+
+    let mut runtime = pair
+        .client
+        .router
+        .propagation
+        .take()
+        .expect("propagation runtime");
+    runtime.transport.forget_link_destination(&link_id);
+    let mut output = RouterOutput::default();
+    let handled = runtime.handle_transport_event(
+        &mut pair.client.router,
+        &mut pair.client.node,
+        PropagationTransportEvent::RequestTimedOut {
+            link_id,
+            kind: PropagationRequestKind::List,
+        },
+        NOW_UNIX,
+        &mut output,
+    );
+    pair.client.router.propagation = Some(runtime);
+    let to_server = pair.client.absorb_router(output);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(handled.is_err(), "the failed submit is still reported");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed),
+        "a repeat that cannot go out ends the round"
+    );
+    assert!(
+        pair.client
+            .node
+            .link(&link_id)
+            .is_none_or(|link| !link.is_active()),
+        "the failed round's link is torn down"
+    );
+    assert_eq!(pair.server.list_requests, 1, "no List went out");
+    assert!(completions(&pair.client).is_empty());
+}
+
+/// Audit attack: a List timeout reported for a link that is not the round's
+/// active link must not spend the round's repeat nor send a List.
+#[test]
+fn audit_a_timeout_reported_for_a_foreign_link_sends_no_list_again() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+    let live = sync_link(&pair).expect("sync link");
+    let foreign = LinkId::new([0x99; 16]);
+    assert_ne!(live, foreign);
+
+    let mut runtime = pair
+        .client
+        .router
+        .propagation
+        .take()
+        .expect("propagation runtime");
+    let mut output = RouterOutput::default();
+    runtime
+        .handle_transport_event(
+            &mut pair.client.router,
+            &mut pair.client.node,
+            PropagationTransportEvent::RequestTimedOut {
+                link_id: foreign,
+                kind: PropagationRequestKind::List,
+            },
+            NOW_UNIX,
+            &mut output,
+        )
+        .expect("handle a timeout on a foreign link");
+    let repeated = runtime.client.list_repeated;
+    pair.client.router.propagation = Some(runtime);
+    let to_server = pair.client.absorb_router(output);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(!repeated, "a foreign link's timeout spends no repeat");
+    assert_eq!(
+        pair.server.list_requests, 1,
+        "no List goes out for another link's timeout"
+    );
+    assert_eq!(pair.server.identifications, 1);
+}
+
+/// Audit attack: the two sources of RequestTimedOut (request timer and a
+/// failed response Resource) share ONE repeat per round. A node that first
+/// drops the List answer and then fails its Get Resource ends the round.
+#[test]
+fn audit_a_lost_list_and_then_a_failed_get_resource_end_the_round() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+
+    let to_server = expire_the_pending_request(&mut pair);
+    let _ = fail_the_incoming_get_resource(&mut pair, to_server);
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed),
+        "the second failure of the round ends it, whatever its source"
+    );
+    assert_eq!(pair.server.list_requests, 2, "exactly one repeat");
+    assert_eq!(pair.server.download_requests, 1);
+    assert_eq!(pair.server.identifications, 1);
+    assert!(
+        sync_link(&pair).is_none(),
+        "the failed round's link is torn down"
+    );
+    assert!(completions(&pair.client).is_empty());
+}
+
+/// Audit: the repeat budget belongs to the round. A second round after a
+/// completed one may repeat once again; it does not inherit the spent flag.
+#[test]
+fn audit_each_round_gets_its_own_single_repeat() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(pair.server.list_requests, 2);
+
+    pair.server.lose_list_responses = 1;
+    let events_before = pair.client.events.len();
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 3);
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    let second_round: Vec<PropagationClientState> = pair.client.events[events_before..]
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::PropagationSyncState(status) => Some(status.state),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !second_round.contains(&PropagationClientState::TransferFailed),
+        "the second round has its own repeat: {second_round:?}"
+    );
+    assert_eq!(pair.server.list_requests, 4, "one repeat in each round");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    let _ = sync_states(&pair.client);
 }

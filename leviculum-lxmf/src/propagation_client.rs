@@ -514,6 +514,15 @@ impl PropagationTransport {
         self.link_destinations.contains_key(link_id)
     }
 
+    /// Test seam: forget which node a Link belongs to while it stays the
+    /// node's active Link, so the next request submitted on it fails with
+    /// [`PropagationTransportError::LinkUnavailable`] although the core link
+    /// is still active.
+    #[cfg(test)]
+    pub(crate) fn forget_link_destination(&mut self, link_id: &LinkId) {
+        self.link_destinations.remove(link_id);
+    }
+
     /// Return the clear LXMF message ID currently uploading on one Link.
     pub fn active_upload(&self, link_id: &LinkId) -> Option<[u8; 32]> {
         self.pending_uploads

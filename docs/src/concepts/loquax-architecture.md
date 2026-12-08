@@ -248,7 +248,7 @@ peer as a live one does, but says nothing of whether the peer is there.
 the composed send (`leviculum-lxmf/src/router.rs:2104-2109`), the
 built-transfer commit (`leviculum-lxmf/src/router.rs:1221-1226`) and the
 upload the transport reports through `UploadSubmitted`
-(`leviculum-lxmf/src/router/propagation_runtime.rs:459-471`) — and on the
+(`leviculum-lxmf/src/router/propagation_runtime.rs:472-484`) — and on the
 transition only: a submission onto an entry already in that state reports
 nothing. For a direct delivery it is the only thing between being accepted
 and being answered. For a propagated one it names the message on a link
@@ -282,7 +282,7 @@ Discriminants are the Python `LXMessage` constants. Four traps:
    message never reaches `Sent`: when the propagation node accepts the
    upload, the `UploadCompleted` arm emits
    `MessageState::AwaitingCollection` and *deletes* the entry
-   (`leviculum-lxmf/src/router/propagation_runtime.rs:491-512`).
+   (`leviculum-lxmf/src/router/propagation_runtime.rs:504-525`).
    Direct delivery goes `Outbound -> Sending -> Delivered | Rejected |
    Failed` and never passes through `Sent`, because the `Submitted` handler
    matches only `DeliveryMethod::Opportunistic`
@@ -300,7 +300,7 @@ Discriminants are the Python `LXMessage` constants. Four traps:
    Resource transfer" (`leviculum-lxmf/src/router.rs:1481-1547`) or "the
    propagation node refused the upload for an insufficient stamp"
    (the `UploadRejected` arm,
-   `leviculum-lxmf/src/router/propagation_runtime.rs:565-578`), and the
+   `leviculum-lxmf/src/router/propagation_runtime.rs:578-591`), and the
    event alone cannot distinguish them.
 
 And one consequence that shapes the whole UI: **"propagated but not yet
@@ -311,7 +311,7 @@ and removes the queue entry; no later event says whether the recipient collected
 Terminal states remove the entry from the outbound map
 (`remove_outbound`, `leviculum-lxmf/src/router.rs:1061-1064`; call sites at
 `:888`, `:1334`, `:1369` and five in the propagation runtime, among them
-`leviculum-lxmf/src/router/propagation_runtime.rs:1084`). If the client does
+`leviculum-lxmf/src/router/propagation_runtime.rs:1097`). If the client does
 not capture the `Message` at `enqueue` time it cannot render its own sent
 message afterwards, and it cannot offer a retry button.
 `MAX_DELIVERY_ATTEMPTS` is 5 (`leviculum-lxmf/src/router.rs:48`).
@@ -415,7 +415,7 @@ tells the node to purge what it has collected. That is a user-visible
 policy decision disguised as a config default, and
 [the mailbox page](loquax-mailbox.md) argues it should be surfaced. Set to
 `true`, our client also withholds the acknowledgement after a download
-(`leviculum-lxmf/src/router/propagation_runtime.rs:769`), which the
+(`leviculum-lxmf/src/router/propagation_runtime.rs:782`), which the
 reference client sends regardless of the flag
 (`reference/LXMF/LXMF/LXMRouter.py:1623-1638`); only then does a second
 client on the same identity still find the message.
@@ -986,7 +986,7 @@ not a list of open work.
    reached `Sent` and its queue entry was deleted. Since the closure the
    `UploadCompleted` arm emits `MessageState::AwaitingCollection` instead
    and still deletes the entry
-   (`leviculum-lxmf/src/router/propagation_runtime.rs:491-512`). Before it, the
+   (`leviculum-lxmf/src/router/propagation_runtime.rs:504-525`). Before it, the
    client could not distinguish "at a propagation node" from "gone" without keeping its
    own shadow record. This is the single biggest obstacle to an honest
    delivery display.

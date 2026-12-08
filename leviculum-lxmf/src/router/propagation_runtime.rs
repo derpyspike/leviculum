@@ -411,24 +411,37 @@ impl PropagationRuntime {
                     kind,
                     PropagationRequestKind::List | PropagationRequestKind::Get
                 ) {
-                    // One lost answer does not end the round (LV-1254): the
-                    // node is asked for its List again on the same link, once
-                    // per round. The same event stands for a response
-                    // Resource that failed (link_management.rs, the
-                    // reconciliation of Resource outcomes), and is repeated
-                    // the same way. Python parks the round in REQUEST_SENT
-                    // instead: its request timeout acts only on a DELIVERED
-                    // receipt (`reference/Reticulum/RNS/Link.py:1425-1426`).
-                    // The repeat is an ordinary List request, as a second
-                    // round sends it, so the wire does not change.
+                    // One failed List or Get does not end the round
+                    // (LV-1254): the node is asked for its List again on the
+                    // same link, once per round. Three sources raise this
+                    // event, and Python acts differently on each:
+                    // - a packet request's timer: Python never acts on it
+                    //   while the request is SENT and parks the round in
+                    //   REQUEST_SENT (`reference/Reticulum/RNS/Link.py:1356-1358`,
+                    //   `reference/Reticulum/RNS/Link.py:1425-1426`);
+                    // - a failed response Resource (the core's reconciliation
+                    //   of Resource outcomes), and
+                    // - a failed request-upload Resource, a Get too large for
+                    //   one packet (`PropagationTransport::handle_event`,
+                    //   `ResourceFailed { is_sender: true }`): for both
+                    //   Python calls `message_get_failed`, which tears the
+                    //   link down (`reference/LXMF/LXMF/LXMRouter.py:1651-1654`).
+                    // All three take the same single repeat here. It is an
+                    // ordinary List request, as a second round sends it, so
+                    // the wire does not change. A repeat that cannot be
+                    // submitted ends the round like a second failure.
                     let live = self.active_link() == Some(link_id)
                         && node.link(&link_id).is_some_and(|link| link.is_active());
                     if live && !self.client.list_repeated {
                         self.client.list_repeated = true;
                         self.client.progress = 0.0;
                         self.client.transfer_size = None;
-                        self.submit_list_request(node, link_id, output)?;
-                        return Ok(());
+                        let submitted = self.submit_list_request(node, link_id, output);
+                        if submitted.is_err() {
+                            self.set_state(PropagationClientState::TransferFailed, output);
+                            self.cancel_outbound_link(node, output);
+                        }
+                        return submitted;
                     }
                     self.set_state(PropagationClientState::TransferFailed, output);
                     self.cancel_outbound_link(node, output);
