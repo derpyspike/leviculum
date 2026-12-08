@@ -413,20 +413,36 @@ impl PropagationRuntime {
                 ) {
                     // One failed List or Get does not end the round
                     // (LV-1254): the node is asked for its List again on the
-                    // same link, once per round. Three sources raise this
-                    // event, and Python acts differently on each:
-                    // - a packet request's timer: Python never acts on it
-                    //   while the request is SENT and parks the round in
-                    //   REQUEST_SENT (`reference/Reticulum/RNS/Link.py:1356-1358`,
-                    //   `reference/Reticulum/RNS/Link.py:1425-1426`);
-                    // - a failed response Resource (the core's reconciliation
-                    //   of Resource outcomes), and
-                    // - a failed request-upload Resource, a Get too large for
-                    //   one packet (`PropagationTransport::handle_event`,
-                    //   `ResourceFailed { is_sender: true }`): for both
-                    //   Python calls `message_get_failed`, which tears the
-                    //   link down (`reference/LXMF/LXMF/LXMRouter.py:1651-1654`).
-                    // All three take the same single repeat here. It is an
+                    // same link, once per round. Python's failure path is
+                    // `request_timed_out`, which acts only on a receipt in
+                    // DELIVERED (`reference/Reticulum/RNS/Link.py:1425-1434`);
+                    // its failed callback `message_get_failed` tears the link
+                    // down (`reference/LXMF/LXMF/LXMRouter.py:1651-1654`).
+                    // Python per case, and where this event comes from here:
+                    // (a) packet request, the answer never comes: Python
+                    //   parks, the receipt is still SENT
+                    //   (`reference/Reticulum/RNS/Link.py:1356-1358`,
+                    //   `reference/Reticulum/RNS/Link.py:1373`); here the
+                    //   core's request timer;
+                    // (b) packet request, the response Resource fails: Python
+                    //   parks, the receipt is RECEIVING
+                    //   (`reference/Reticulum/RNS/Link.py:1437-1440`,
+                    //   `reference/Reticulum/RNS/Link.py:956-960`), save an
+                    //   over-size Resource, which the Resource layer tears
+                    //   down (`reference/Reticulum/RNS/Resource.py:1081-1084`);
+                    //   here the core's reconciliation of Resource outcomes;
+                    // (c) request sent as a Resource, uploaded, then the
+                    //   answer fails: Python tears down if no response
+                    //   Resource started, the receipt being DELIVERED
+                    //   (`reference/Reticulum/RNS/Link.py:1392-1401`,
+                    //   `reference/Reticulum/RNS/Link.py:1415-1420`), and
+                    //   parks as in (b) if one started; here the core's timer
+                    //   armed at the upload's end, or the reconciliation;
+                    // (d) the upload Resource fails: Python tears down
+                    //   (`reference/Reticulum/RNS/Link.py:1402-1410`); here the
+                    //   reconciliation or `PropagationTransport::handle_event`
+                    //   on `ResourceFailed { is_sender: true }`.
+                    // All four take the same single repeat here. It is an
                     // ordinary List request, as a second round sends it, so
                     // the wire does not change. A repeat that cannot be
                     // submitted ends the round like a second failure, and

@@ -248,7 +248,7 @@ peer as a live one does, but says nothing of whether the peer is there.
 the composed send (`leviculum-lxmf/src/router.rs:2104-2109`), the
 built-transfer commit (`leviculum-lxmf/src/router.rs:1221-1226`) and the
 upload the transport reports through `UploadSubmitted`
-(`leviculum-lxmf/src/router/propagation_runtime.rs:480-492`) — and on the
+(`leviculum-lxmf/src/router/propagation_runtime.rs:496-508`) — and on the
 transition only: a submission onto an entry already in that state reports
 nothing. For a direct delivery it is the only thing between being accepted
 and being answered. For a propagated one it names the message on a link
@@ -282,7 +282,7 @@ Discriminants are the Python `LXMessage` constants. Four traps:
    message never reaches `Sent`: when the propagation node accepts the
    upload, the `UploadCompleted` arm emits
    `MessageState::AwaitingCollection` and *deletes* the entry
-   (`leviculum-lxmf/src/router/propagation_runtime.rs:512-533`).
+   (`leviculum-lxmf/src/router/propagation_runtime.rs:528-549`).
    Direct delivery goes `Outbound -> Sending -> Delivered | Rejected |
    Failed` and never passes through `Sent`, because the `Submitted` handler
    matches only `DeliveryMethod::Opportunistic`
@@ -300,7 +300,7 @@ Discriminants are the Python `LXMessage` constants. Four traps:
    Resource transfer" (`leviculum-lxmf/src/router.rs:1481-1547`) or "the
    propagation node refused the upload for an insufficient stamp"
    (the `UploadRejected` arm,
-   `leviculum-lxmf/src/router/propagation_runtime.rs:586-599`), and the
+   `leviculum-lxmf/src/router/propagation_runtime.rs:602-615`), and the
    event alone cannot distinguish them.
 
 And one consequence that shapes the whole UI: **"propagated but not yet
@@ -311,7 +311,7 @@ and removes the queue entry; no later event says whether the recipient collected
 Terminal states remove the entry from the outbound map
 (`remove_outbound`, `leviculum-lxmf/src/router.rs:1061-1064`; call sites at
 `:888`, `:1334`, `:1369` and five in the propagation runtime, among them
-`leviculum-lxmf/src/router/propagation_runtime.rs:1105`). If the client does
+`leviculum-lxmf/src/router/propagation_runtime.rs:1121`). If the client does
 not capture the `Message` at `enqueue` time it cannot render its own sent
 message afterwards, and it cannot offer a retry button.
 `MAX_DELIVERY_ATTEMPTS` is 5 (`leviculum-lxmf/src/router.rs:48`).
@@ -346,11 +346,34 @@ fails, while the round's link is active, the client sends the round's List
 once more on that link without a new identify; a second failure ends the
 round as `TransferFailed`
 (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_transport_event`).
-The reference parks the round only for a lost packet answer, since its
-request timeout acts only on a delivered receipt
-(`reference/Reticulum/RNS/Link.py:1425-1426`). For a failed response
-Resource or request Resource it tears the link down
-(`reference/LXMF/LXMF/LXMRouter.py:1651-1654`).
+The reference differs by case. Its request failure goes through
+`request_timed_out`, which acts only while the receipt's status is
+`DELIVERED` (`reference/Reticulum/RNS/Link.py:1425-1434`). A receipt
+starts as `SENT` (`reference/Reticulum/RNS/Link.py:1373`), becomes
+`DELIVERED` only when a request sent as a Resource has been uploaded
+(`reference/Reticulum/RNS/Link.py:1392-1401`), and becomes `RECEIVING`
+once a response Resource is accepted
+(`reference/Reticulum/RNS/Link.py:1437-1440`). The List and every Get
+name `message_get_failed` as their failed callback
+(`reference/LXMF/LXMF/LXMRouter.py:514-518`,
+`reference/LXMF/LXMF/LXMRouter.py:1590-1595`), and it tears the link down
+(`reference/LXMF/LXMF/LXMRouter.py:1651-1654`). A request goes out as a
+packet when it fits the link MDU, else as a Resource
+(`reference/Reticulum/RNS/Link.py:496-517`).
+
+| Case | Reference | Our client |
+|---|---|---|
+| (a) Packet request, the answer never comes | Parks the round. The packet receipt's timeout calls `request_timed_out` (`reference/Reticulum/RNS/Link.py:1356-1358`, `reference/Reticulum/RNS/Packet.py:560-571`) while the status is still `SENT`, so the failed callback never runs. | The request timer armed at send raises `RequestTimedOut` (`leviculum-core/src/node/link_management.rs#NodeCore::check_request_timeouts`), and the round sends its List once more on the live link. |
+| (b) Packet request, the response Resource fails | Parks the round. Accepting the response Resource calls `response_resource_progress` (`reference/Reticulum/RNS/Link.py:1076-1088`), which sets the status to `RECEIVING` (`reference/Reticulum/RNS/Link.py:1437-1440`), and the Resource's failure calls `request_timed_out` (`reference/Reticulum/RNS/Link.py:956-960`), which does nothing for that status. The one exception is a Resource whose decompressed size runs over its limit: the Resource layer itself tears the link down (`reference/Reticulum/RNS/Resource.py:687-689`, `reference/Reticulum/RNS/Resource.py:1081-1084`). | The core turns the failed download into `RequestTimedOut` (`leviculum-core/src/node/link_management.rs#NodeCore::reconcile_request_resource_outcomes`), and the round sends its List once more on the live link. |
+| (c) Request sent as a Resource, uploaded, then the answer fails | Tears the link down if no response Resource starts before the timeout: the status is `DELIVERED`, so the timeout job's `request_timed_out` runs the failed callback (`reference/Reticulum/RNS/Link.py:1415-1434`). Parks the round if a response Resource started and then fails, since the status is then `RECEIVING`, as in (b). | The core arms the request timer once the upload completes, so a lost answer raises `RequestTimedOut` by the timer and a failed response Resource raises it by the reconciliation (`leviculum-core/src/node/link_management.rs#NodeCore::reconcile_request_resource_outcomes`), and the round sends its List once more on the live link. |
+| (d) The upload Resource fails | Tears the link down: the failed upload runs the failed callback directly, whatever the status (`reference/Reticulum/RNS/Link.py:1402-1410`). | The failed upload becomes `RequestTimedOut` in the core's reconciliation or in `PropagationTransport::handle_event` (`leviculum-lxmf/src/propagation_client.rs#PropagationTransport::handle_event`), and the round sends its List once more on the live link. |
+
+In every case our second failure of the round ends it as `TransferFailed`
+and closes the link
+(`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_transport_event`).
+Where the reference parks, the round never ends on the live link; the
+reference's code does not show it ending, short of the link closing for
+another reason (`reference/LXMF/LXMF/LXMRouter.py:991-998`).
 The observable
 state machine is `PropagationClientState`
 (`leviculum-lxmf/src/router/propagation_runtime.rs:87-102`),
@@ -426,7 +449,7 @@ tells the node to purge what it has collected. That is a user-visible
 policy decision disguised as a config default, and
 [the mailbox page](loquax-mailbox.md) argues it should be surfaced. Set to
 `true`, our client also withholds the acknowledgement after a download
-(`leviculum-lxmf/src/router/propagation_runtime.rs:790`), which the
+(`leviculum-lxmf/src/router/propagation_runtime.rs:806`), which the
 reference client sends regardless of the flag
 (`reference/LXMF/LXMF/LXMRouter.py:1623-1638`); only then does a second
 client on the same identity still find the message.
@@ -997,7 +1020,7 @@ not a list of open work.
    reached `Sent` and its queue entry was deleted. Since the closure the
    `UploadCompleted` arm emits `MessageState::AwaitingCollection` instead
    and still deletes the entry
-   (`leviculum-lxmf/src/router/propagation_runtime.rs:512-533`). Before it, the
+   (`leviculum-lxmf/src/router/propagation_runtime.rs:528-549`). Before it, the
    client could not distinguish "at a propagation node" from "gone" without keeping its
    own shadow record. This is the single biggest obstacle to an honest
    delivery display.

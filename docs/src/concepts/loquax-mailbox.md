@@ -306,7 +306,7 @@ acknowledges every download unconditionally (`LXMRouter.py:1623-1638`,
 acknowledgement (`LXMRouter.py:1508-1519`). So with the reference client
 the flag does not keep a fresh download on the node, and a second client
 would never see it. Ours withholds the acknowledgement as well
-(`leviculum-lxmf/src/router/propagation_runtime.rs:790`). Wire-neutral:
+(`leviculum-lxmf/src/router/propagation_runtime.rs:806`). Wire-neutral:
 the node holds an unacknowledged message until expiry, exactly as for a
 client that drops before acknowledging. The same client does not fetch it
 again, since the message is in its router's store and the next list's
@@ -327,12 +327,10 @@ The failure has three sources: a packet request's timeout, a failed
 response Resource, and a failed request-upload Resource (a Get too large
 for one packet,
 `leviculum-lxmf/src/propagation_client.rs#PropagationTransport::handle_event`).
-The reference client acts on none of them this way. A packet request's
-timeout acts only on a delivered receipt, never while the request is
-still sent (`reference/Reticulum/RNS/Link.py:1425-1426`), so the round
-waits on; a failed
-Resource calls `message_get_failed`, which tears the link down
-(`reference/LXMF/LXMF/LXMRouter.py:1651-1654`). The deviation meets the
+The reference client acts on none of them this way: by case it either
+parks the round or tears the link down, as the four-case table in the
+sync paragraph of [the Loquax architecture](loquax-architecture.md)
+shows with its lines. The deviation meets the
 three clauses of the deviation rule. The wire does not change: the repeat
 is the same List request a new round sends. The semantics a Python node
 sees do not change: it answers a List on an identified link as often as it
