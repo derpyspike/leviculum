@@ -206,9 +206,26 @@ impl RefusalCause {
     }
 }
 
-/// The heap side of [`Transport`]'s loop refusals; see its field.
+/// The heap side of [`Transport`]'s two tables that are empty almost
+/// always, sharing one box (see its field `rare_tables`): `.0` the loop
+/// refusals, `.1` the re-offers still owed to new peers (LV-1006).
 #[derive(Debug, Default)]
-struct LoopRefusals(Vec<LoopRefusal>);
+struct RareTables(Vec<LoopRefusal>, Vec<PendingReoffer>);
+
+/// How many stored announces one entry call re-offers to new peers at most
+/// (LV-1006), so one call's event and action lists stay short: the board's
+/// per-call bound `CALL_TRANSIENT_BYTES` (`leviculum-heap-budget`) is
+/// asserted by `tests/board_call_transient.rs`.
+pub const REOFFER_CHUNK: usize = 4;
+
+/// One peer's re-offer still owed (LV-1006).
+#[derive(Debug)]
+struct PendingReoffer {
+    interface_index: usize,
+    peer: [u8; TRUNCATED_HASHBYTES],
+    /// Destinations still to offer, the next one last.
+    dests: Vec<[u8; TRUNCATED_HASHBYTES]>,
+}
 
 /// Size of one held-announce entry (the map value, without its raw announce),
 /// evaluated on the target the crate is built for. The boards' heap budget
@@ -3323,7 +3340,7 @@ pub struct Transport<C: Clock, S: Storage> {
     /// [`Self::set_interface_name`] — every registration path names the
     /// interface before it reports it up. Boxed and allocated with the
     /// first teardown, dropped when the last tombstone clears, for the
-    /// reason [`Self::loop_refusals`] is: the boards never tear an
+    /// reason [`Self::rare_tables`] is: the boards never tear an
     /// interface down, and a set inline would cost every node box 24 B
     /// for a table that is empty there always. The box is exactly that
     /// 24-B-to-8-B trade, not an extra indirection worth removing.
@@ -3436,11 +3453,15 @@ pub struct Transport<C: Clock, S: Storage> {
     ingress_peer: Option<[u8; TRUNCATED_HASHBYTES]>,
 
     /// Routes a returning relay proved circular, refused until their
-    /// destination emits anew (leviculum#852, [`LoopRefusal`]). At most
-    /// [`MAX_LOOP_REFUSALS`] entries. Boxed and allocated with the first
-    /// proven loop: a `Vec` inline would cost every board 12 B of the node
-    /// box (`NODE_BOX_BYTES`) for a table that is empty almost always.
-    loop_refusals: Option<Box<LoopRefusals>>,
+    /// destination emits anew (leviculum#852, [`LoopRefusal`]), at most
+    /// [`MAX_LOOP_REFUSALS`] entries; and the re-offers still owed to new
+    /// peers (LV-1006, [`Self::reoffer_stored_announces_to_peer`]), oldest
+    /// first, one per (interface, peer). Boxed, allocated with the first
+    /// entry and dropped with the last: a `Vec` inline would cost every
+    /// board 12 B of the node box (`NODE_BOX_BYTES`) for a table that is
+    /// empty almost always, and the two share one box because a second
+    /// pointer cost the board 8 B of it.
+    rare_tables: Option<Box<RareTables>>,
 
     /// Per-interface Reticulum propagation mode (Python `Interface.mode`).
     /// Keyed by interface index. Only non-`Full` interfaces are stored; a
@@ -3499,7 +3520,7 @@ pub struct Transport<C: Clock, S: Storage> {
     /// The state of the loss-aware path choice (Codeberg #230): which
     /// interfaces declared it and the evidence it prices with. `None` while
     /// no interface prices loss, which is every board today. Boxed and
-    /// allocated on first use, for the reason [`Self::loop_refusals`] is:
+    /// allocated on first use, for the reason [`Self::rare_tables`] is:
     /// the board's node box had 8 B of slack, and the evidence map inline
     /// cost every board 12 B of it for a table that is empty there. The box
     /// is that 12-B-to-4-B trade, which is what made room for the
@@ -3735,7 +3756,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             discovery_request_peers: BTreeMap::new(),
             discovery_extra_requesters: BTreeSet::new(),
             ingress_peer: None,
-            loop_refusals: None,
+            rare_tables: None,
             interface_modes: IfaceMap::new(),
             interface_kinds: IfaceMap::new(),
             interface_ingress_control: IfaceMap::new(),
@@ -5367,6 +5388,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.check_announce_rebroadcasts(now);
         self.drain_announce_queues(now);
         self.drain_fresh_announce_queues(now);
+        self.drive_pending_reoffers();
         self.clean_link_table(now);
         self.clean_path_states();
         self.expire_pending_local_path_requests(now);
@@ -5516,6 +5538,13 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.events.drain(..)
     }
 
+    /// Take the pending events with their list (LV-1006): unlike
+    /// [`Self::drain_events`], the capacity leaves with them, so a burst
+    /// does not stay pinned in the transport after the caller dropped it.
+    pub fn take_events(&mut self) -> Vec<TransportEvent> {
+        core::mem::take(&mut self.events)
+    }
+
     // Actions (Sans-I/O)
     /// Drain pending I/O actions
     ///
@@ -5579,6 +5608,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
         if let Some(deadline) = self.fresh_announce_deadline() {
             update(deadline);
+        }
+        // A re-offer still owed to a new peer goes on at the next call
+        // (LV-1006): its chunks are spread over calls, not over time.
+        if self.rare_tables.as_ref().is_some_and(|r| !r.1.is_empty()) {
+            update(now);
         }
 
         // Discovery path request retry deadline
@@ -5801,8 +5835,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             + hc::btree_map_bytes(&self.discovery_request_peers)
             + hc::btree_set_bytes(&self.discovery_extra_requesters)
             + hc::btree_map_bytes(&self.discovery_last_sent)
-            + self.loop_refusals.as_ref().map_or(0, |r| {
-                core::mem::size_of::<LoopRefusals>() + hc::vec_bytes(&r.0)
+            + self.rare_tables.as_ref().map_or(0, |r| {
+                core::mem::size_of::<RareTables>()
+                    + hc::vec_bytes(&r.0)
+                    + hc::vec_bytes(&r.1)
+                    + r.1.iter().map(|p| hc::vec_bytes(&p.dests)).sum::<usize>()
             })
             + self.interface_modes.heap_bytes()
             + self.interface_kinds.heap_bytes()
@@ -6468,7 +6505,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.storage.remove_path(&dest_hash);
         if let Some(random_blob) = newest_blob {
             let now = self.clock.now_ms();
-            let refusals = &mut self.loop_refusals.get_or_insert_with(Box::default).0;
+            let refusals = &mut self.rare_tables.get_or_insert_with(Box::default).0;
             refusals.retain(|r| r.dest_hash != dest_hash && r.expires_ms > now);
             if refusals.len() >= MAX_LOOP_REFUSALS {
                 refusals.remove(0);
@@ -6503,7 +6540,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         transport_id: Option<&[u8; TRUNCATED_HASHBYTES]>,
         random_blob: &[u8; crate::constants::RANDOM_HASHBYTES],
     ) -> Option<RefusalCause> {
-        let refusals = self.loop_refusals.as_mut()?;
+        let refusals = self.rare_tables.as_mut()?;
         let now = self.clock.now_ms();
         refusals.0.retain(|r| {
             r.expires_ms > now && (&r.dest_hash != dest_hash || &r.random_blob == random_blob)
@@ -6517,8 +6554,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     && transport_id == Some(&r.next_hop)
             })
             .map(|r| r.cause);
-        if refusals.0.is_empty() {
-            self.loop_refusals = None;
+        if refusals.0.is_empty() && refusals.1.is_empty() {
+            self.rare_tables = None;
         }
         refused
     }
@@ -6549,7 +6586,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         let path_hops = path.hops;
         let iface = path.interface_index;
         let now = self.clock.now_ms();
-        let refusals = &mut self.loop_refusals.get_or_insert_with(Box::default).0;
+        let refusals = &mut self.rare_tables.get_or_insert_with(Box::default).0;
         refusals.retain(|r| {
             r.expires_ms > now && !(&r.dest_hash == dest_hash && r.next_hop == next_hop)
         });
@@ -14200,7 +14237,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
 
     /// Re-offer the stored announces to one peer whose first link on a
     /// multi-peer interface just came up (#383, the #434 lever). Returns
-    /// how many announces were emitted or queued.
+    /// how many announces were emitted or queued in this call.
+    ///
+    /// Spread over calls (LV-1006): at most [`REOFFER_CHUNK`] per call, the
+    /// rest on the following [`Self::poll`]s in the same order, which
+    /// [`Self::next_deadline`] asks for at once; each destination is judged
+    /// at its turn. Each re-offer is the same packet as before.
     ///
     /// The seed-6 mechanism this closes: a relay's rebroadcast ladder is
     /// two emissions (`PATHFINDER_RETRIES = 1`), and once it retires, a
@@ -14262,11 +14304,52 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             // shape, Transport.py:1883).
             return 0;
         }
-        let now = self.clock.now_ms();
-        let transport_id = *self.identity.hash();
-        let hop_ceiling = self.hop_ceiling();
+        // Path-table order, hashes only: the cloned table is gone before
+        // the first emission. A peer reported up again restarts its offer.
+        let mut dests: Vec<[u8; TRUNCATED_HASHBYTES]> = self
+            .storage
+            .path_entries()
+            .into_iter()
+            .map(|(dest_hash, _)| dest_hash)
+            .filter(|dest_hash| self.storage.get_announce_cache(dest_hash).is_some())
+            .collect();
+        dests.reverse();
+        self.cancel_reoffers_to_peer(interface_index, peer);
+        if !dests.is_empty() {
+            let peer = *peer;
+            let reoffers = &mut self.rare_tables.get_or_insert_with(Box::default).1;
+            reoffers.push(PendingReoffer {
+                interface_index,
+                peer,
+                dests,
+            });
+        }
+        self.drive_pending_reoffers()
+    }
+
+    /// Emit the next [`REOFFER_CHUNK`] owed re-offers (LV-1006); returns
+    /// how many were emitted or queued. A destination no longer qualified
+    /// is skipped uncounted, so a call fills its chunk or empties the list.
+    fn drive_pending_reoffers(&mut self) -> usize {
         let mut sent = 0usize;
-        for (dest_hash, entry) in self.storage.path_entries() {
+        while sent < REOFFER_CHUNK {
+            let Some(head) = self.rare_tables.as_mut().and_then(|r| r.1.first_mut()) else {
+                break;
+            };
+            let (interface_index, peer) = (head.interface_index, head.peer);
+            let peer = &peer;
+            let Some(dest_hash) = head.dests.pop() else {
+                break;
+            };
+            if head.dests.is_empty() {
+                self.retain_pending_reoffers(|r| !r.dests.is_empty());
+            }
+            let now = self.clock.now_ms();
+            let transport_id = *self.identity.hash();
+            let hop_ceiling = self.hop_ceiling();
+            let Some(entry) = self.storage.get_path(&dest_hash) else {
+                continue;
+            };
             if entry.expires_ms <= now || entry.hops == 0 {
                 continue;
             }
@@ -14368,6 +14451,44 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             sent += 1;
         }
         sent
+    }
+
+    /// Keep the owed re-offers `keep` accepts, freeing the shared box when
+    /// both its tables are empty. Returns how many announces the dropped
+    /// ones still owed.
+    fn retain_pending_reoffers(&mut self, keep: impl Fn(&PendingReoffer) -> bool) -> usize {
+        let Some(tables) = self.rare_tables.as_mut() else {
+            return 0;
+        };
+        let mut dropped = 0;
+        tables.1.retain(|r| {
+            let kept = keep(r);
+            if !kept {
+                dropped += r.dests.len();
+            }
+            kept
+        });
+        if tables.0.is_empty() && tables.1.is_empty() {
+            self.rare_tables = None;
+        }
+        dropped
+    }
+
+    /// Drop the re-offer still owed to `peer` on `interface_index`, whose
+    /// link died (LV-1006, `NodeCore::handle_interface_peer_lost`). Returns
+    /// how many announces were left unsent.
+    pub fn cancel_reoffers_to_peer(
+        &mut self,
+        interface_index: usize,
+        peer: &[u8; TRUNCATED_HASHBYTES],
+    ) -> usize {
+        self.retain_pending_reoffers(|r| r.interface_index != interface_index || r.peer != *peer)
+    }
+
+    /// Drop every re-offer still owed on `interface_index`, which went down
+    /// (LV-1006, `NodeCore::handle_interface_teardown`).
+    pub fn cancel_reoffers_on_interface(&mut self, interface_index: usize) -> usize {
+        self.retain_pending_reoffers(|r| r.interface_index != interface_index)
     }
 
     fn clean_link_table(&mut self, now: u64) {
@@ -16108,7 +16229,7 @@ mod tests {
             let len = packet.pack(&mut buf).unwrap();
             let now = transport.clock.now_ms();
             transport
-                .loop_refusals
+                .rare_tables
                 .get_or_insert_with(Box::default)
                 .0
                 .push(LoopRefusal {

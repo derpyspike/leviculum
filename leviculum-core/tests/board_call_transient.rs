@@ -14,18 +14,24 @@
 //! Rows, each at full tables (32 paths, 16 cached announces, the board's
 //! `EmbeddedStorage` caps):
 //!
-//!  * `peer_up`: a BLE peer comes up and every cached announce is
-//!    re-offered to it in the same call (`reoffer_stored_announces_to_peer`);
+//!  * `peer_up`: a BLE peer comes up and the cached announces are
+//!    re-offered to it (`reoffer_stored_announces_to_peer`), since LV-1006
+//!    `REOFFER_CHUNK` of them in this call and the rest in the calls after
+//!    it (`peer_up_reoffer_completes_over_later_calls`,
+//!    `peer_lost_between_partial_reoffer_calls`);
 //!  * `peer_lost`: the peer every one of the 32 paths runs through is lost;
 //!  * `stall_tick`: the first `handle_timeout` after thread mode stood
 //!    still for 12 s (the field's `THREAD_STALL beat_age_ms=11835`);
 //!  * `one_announce`: the control, one relayed announce through
 //!    `handle_packet`.
 //!
-//! There is no byte ceiling asserted here yet: the ceiling a call may cost
-//! (`CALL_TRANSIENT_BYTES`) is set from these numbers by the oversight.
-//! What is asserted is what holds by construction, so the file is a pin
-//! and a positive control, and it PRINTS the numbers:
+//! The ceiling a call may cost is `CALL_TRANSIENT_BYTES`
+//! (`leviculum-heap-budget`, provisional until the bench run at full
+//! tables). It is asserted on the peer-up call and on every call of its
+//! spread re-offer; `peer_lost` is not held to it yet (LV-1006 takes the
+//! rows one order at a time). Besides that the file asserts what holds by
+//! construction, so it is a pin and a positive control, and it PRINTS the
+//! numbers:
 //!
 //!  * the instrument saw the call (a call that emitted N events has at
 //!    least N `NodeEvent`s live in its output);
@@ -49,23 +55,25 @@ mod common;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 use rand_core::OsRng;
 
 use common::alloc_instrument::{
     armed, live, peak, replay, take_instrument, take_trace, tracker_reset, AttributingAlloc, Op,
-    Replay,
+    Replay, PEAK,
 };
 
 use leviculum_core::constants::{MTU, TRUNCATED_HASHBYTES};
 use leviculum_core::embedded_storage::EmbeddedStorage;
 use leviculum_core::packet::{HeaderType, Packet, TransportType};
 use leviculum_core::traits::Clock;
-use leviculum_core::transport::TransportEvent;
+use leviculum_core::transport::{AnnounceTxOccasion, TransportEvent, REOFFER_CHUNK};
 use leviculum_core::{
-    Destination, DestinationType, Direction, Identity, InterfaceId, NodeCore, NodeCoreBuilder,
-    NodeEvent, TickOutput,
+    Action, Destination, DestinationType, Direction, Identity, InterfaceId, NodeCore,
+    NodeCoreBuilder, NodeEvent, TickOutput,
 };
+use leviculum_heap_budget::CALL_TRANSIENT_BYTES;
 
 // The instrument is `common::alloc_instrument`: the attributing allocator
 // with its per-thread window, and the trace of the ops it attributes for the
@@ -118,6 +126,7 @@ const BLE: usize = 2;
 const PATH_CAP: usize = 32;
 const P1: [u8; TRUNCATED_HASHBYTES] = [0x11; TRUNCATED_HASHBYTES];
 const P2: [u8; TRUNCATED_HASHBYTES] = [0x22; TRUNCATED_HASHBYTES];
+const P3: [u8; TRUNCATED_HASHBYTES] = [0x33; TRUNCATED_HASHBYTES];
 
 #[derive(Clone)]
 struct StepClock(Rc<Cell<u64>>);
@@ -324,10 +333,213 @@ fn peer_up_at_full_tables() {
     let cost = measure(|| node.handle_interface_peer_up(InterfaceId(BLE), P2));
     print_row("peer_up", &cost);
     report_replay("peer_up", &cost);
-    // Pin: the re-offer emits one event per cached announce, all in this
-    // one call (O1 counts the same in-crate).
-    assert_eq!(cost.events, 16, "one event per cached announce");
+    // Pin: the call re-offers the first REOFFER_CHUNK of the 16 cached
+    // announces, one event each (LV-1006); the other 12 go out on the
+    // following calls (`peer_up_reoffer_completes_over_later_calls`).
+    // Before LV-1006 all 16 went out here.
+    assert_eq!(
+        cost.events, REOFFER_CHUNK,
+        "one event per re-offer of this call"
+    );
     assert_saw_the_call("peer_up", &cost);
+    assert!(
+        cost.peak <= CALL_TRANSIENT_BYTES,
+        "peer_up raised the live heap by {} B, over CALL_TRANSIENT_BYTES {} B",
+        cost.peak,
+        CALL_TRANSIENT_BYTES,
+    );
+}
+
+/// What one call of a sequence did, measured without forgetting what the
+/// earlier calls of the sequence left live.
+struct SeqCall {
+    /// Peak live bytes during the call minus live at its entry.
+    peak: usize,
+    /// Re-offered destinations, in emission order.
+    reoffered: Vec<[u8; TRUNCATED_HASHBYTES]>,
+    /// Packets the call addressed to the BLE peer `P2`.
+    sends_to_p2: usize,
+}
+
+/// Run one call of a sequence inside the window: its peak is taken from
+/// the live bytes at its entry, while blocks of earlier calls stay counted,
+/// so `live()` after the sequence is what the whole sequence retained.
+fn seq_call(call: impl FnOnce() -> TickOutput) -> SeqCall {
+    let entry = live();
+    PEAK.store(entry, Ordering::Relaxed);
+    let out = armed(call);
+    let peak_minus_entry = peak().saturating_sub(entry);
+    // Read outside the window, so the test's own lists are not counted as
+    // the core's.
+    let reoffered: Vec<[u8; TRUNCATED_HASHBYTES]> = out
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            NodeEvent::AnnounceTransmitted {
+                destination_hash,
+                occasion: AnnounceTxOccasion::Reoffer,
+                ..
+            } => Some(*destination_hash.as_bytes()),
+            _ => None,
+        })
+        .collect();
+    let sends_to_p2 = out
+        .actions
+        .iter()
+        .filter(|a| {
+            matches!(a, Action::SendPacket { iface, peer: Some(p), .. }
+                if *iface == InterfaceId(BLE) && *p == P2)
+        })
+        .count();
+    drop(out);
+    SeqCall {
+        peak: peak_minus_entry,
+        reoffered,
+        sends_to_p2,
+    }
+}
+
+/// The calls the driver makes while the core asks for one at once (the
+/// deadline is due): the following `handle_timeout`s of a spread re-offer.
+fn due_ticks(node: &mut Board, clock: &StepClock, calls: &mut Vec<SeqCall>) {
+    for _ in 0..64 {
+        match node.next_deadline() {
+            Some(due) if due <= clock.now_ms() => calls.push(seq_call(|| node.handle_timeout())),
+            _ => return,
+        }
+    }
+    panic!("the core kept asking for a call 64 times in a row");
+}
+
+/// A first peer `P3` comes up, takes its whole re-offer and is lost again,
+/// so the BLE interface's own bounded bookkeeping (its outgoing-announce
+/// frequency samples, `record_outgoing_announce`) exists before a measured
+/// sequence: what such a sequence leaves live is then the re-offer's alone.
+fn warm_ble(node: &mut Board, clock: &StepClock) {
+    drop(node.handle_interface_peer_up(InterfaceId(BLE), P3));
+    let mut warm = Vec::new();
+    due_ticks(node, clock, &mut warm);
+    drop(node.handle_interface_peer_lost(InterfaceId(BLE), P3));
+    clock.advance(1_000);
+}
+
+/// O2, the peer-up's re-offer spread over the calls after it (LV-1006,
+/// design edge cases 2 and 5): every call of the sequence stays under the
+/// bound, all 16 cached announces reach the peer, each once, in path-table
+/// order, one packet each, and nothing of the re-offer stays live once the
+/// sequence is done.
+#[test]
+fn peer_up_reoffer_completes_over_later_calls() {
+    let _instrument = take_instrument();
+    let (mut node, clock) = full_board(None);
+    clock.advance(1_000);
+    warm_ble(&mut node, &clock);
+    let order: Vec<[u8; TRUNCATED_HASHBYTES]> =
+        node.path_table_entries().iter().map(|e| e.hash).collect();
+    tracker_reset();
+    let mut calls = vec![seq_call(|| {
+        node.handle_interface_peer_up(InterfaceId(BLE), P2)
+    })];
+    due_ticks(&mut node, &clock, &mut calls);
+    let retained = live();
+
+    let reoffered: Vec<_> = calls.iter().flat_map(|c| c.reoffered.clone()).collect();
+    let sends: usize = calls.iter().map(|c| c.sends_to_p2).sum();
+    println!(
+        "REOFFER_SEQ calls={} reoffered={} sends_to_p2={sends} retained_after_drop={retained}",
+        calls.len(),
+        reoffered.len()
+    );
+    assert_eq!(reoffered.len(), 16, "every cached announce is re-offered");
+    assert_eq!(sends, 16, "one packet to the peer per re-offer");
+    let mut unique = reoffered.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 16, "no announce is re-offered twice");
+    let positions: Vec<usize> = reoffered
+        .iter()
+        .map(|d| {
+            order
+                .iter()
+                .position(|o| o == d)
+                .expect("a path of the table")
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "re-offers go out in path-table order: {positions:?}"
+    );
+    assert!(
+        calls.len() > 1,
+        "the re-offer was spread: {} call(s)",
+        calls.len()
+    );
+    for (i, c) in calls.iter().enumerate() {
+        println!(
+            "REOFFER_SEQ call={i} peak_minus_entry={} reoffered={} sends_to_p2={}",
+            c.peak,
+            c.reoffered.len(),
+            c.sends_to_p2
+        );
+        assert!(
+            c.peak <= CALL_TRANSIENT_BYTES,
+            "call {i} of the re-offer raised the live heap by {} B, over \
+             CALL_TRANSIENT_BYTES {} B",
+            c.peak,
+            CALL_TRANSIENT_BYTES,
+        );
+        assert!(
+            c.reoffered.len() <= REOFFER_CHUNK,
+            "call {i}: over the chunk"
+        );
+    }
+    assert_eq!(
+        retained, 0,
+        "the sequence left {retained} B live once its outputs were dropped"
+    );
+}
+
+/// O2, the peer is lost between two partial calls of its re-offer (LV-1006,
+/// design edge case 4): nothing is addressed to it afterwards, and what the
+/// owed re-offer held is freed, so the sequence leaves nothing live.
+#[test]
+fn peer_lost_between_partial_reoffer_calls() {
+    let _instrument = take_instrument();
+    let (mut node, clock) = full_board(None);
+    clock.advance(1_000);
+    warm_ble(&mut node, &clock);
+    tracker_reset();
+    let first = seq_call(|| node.handle_interface_peer_up(InterfaceId(BLE), P2));
+    assert_eq!(
+        first.reoffered.len(),
+        REOFFER_CHUNK,
+        "premise: the first call is partial"
+    );
+    assert!(
+        live() > 0,
+        "premise: the owed re-offer holds heap between the calls"
+    );
+    let lost = seq_call(|| node.handle_interface_peer_lost(InterfaceId(BLE), P2));
+    let mut after = Vec::new();
+    due_ticks(&mut node, &clock, &mut after);
+    clock.advance(1_000);
+    after.push(seq_call(|| node.handle_timeout()));
+    let retained = live();
+    let late_reoffers: usize = after.iter().map(|c| c.reoffered.len()).sum();
+    let late_sends: usize = after.iter().map(|c| c.sends_to_p2).sum::<usize>() + lost.sends_to_p2;
+    println!(
+        "REOFFER_LOST first={} lost_peak={} later_calls={} late_reoffers={late_reoffers} \
+         late_sends_to_p2={late_sends} retained_after_drop={retained}",
+        first.reoffered.len(),
+        lost.peak,
+        after.len(),
+    );
+    assert_eq!(late_reoffers, 0, "nothing is re-offered to a lost peer");
+    assert_eq!(late_sends, 0, "nothing is addressed to a lost peer");
+    assert_eq!(
+        retained, 0,
+        "the sequence left {retained} B live once its outputs were dropped"
+    );
 }
 
 /// O2 + O3, row `peer_lost`: the peer all 32 paths run through is lost.

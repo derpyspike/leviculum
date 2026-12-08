@@ -3497,6 +3497,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "leviculum-heap-budget",
  "leviculum-telemetry-policy",
  "libbz2-rs-sys",
  "proptest",

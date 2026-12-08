@@ -53,3 +53,8 @@ critical-section = { version = "1", features = ["std"] }
 # report-drop mvr against real NodeCores instead of mirrored in the test.
 # Dev-only and dependency-free: no cycle, and nothing core ships links it.
 leviculum-telemetry-policy = { path = "../leviculum-nrf/telemetry-policy" }
+# The board's heap terms (`CALL_TRANSIENT_BYTES`, LV-1006), which the
+# per-call transient oracle asserts against. Dev-only: the crate depends on
+# core, and an integration test links the same core library, so the cycle
+# stays out of everything core ships.
+leviculum-heap-budget = { path = "../leviculum-nrf/heap-budget" }

@@ -952,3 +952,17 @@ const _: () = assert!(
     peak::peer_table_bytes(BOARD_MAX_PEERS + 1) + ROLE_STRUCTURAL_REST_MEASURED_BYTES
         > ROLE_STRUCTURAL_BYTES
 );
+
+/// The most one `NodeCore` entry call (`handle_packet`, `handle_timeout`,
+/// `handle_interface_peer_up`, `handle_interface_peer_lost`) may raise the
+/// live heap by on the board's core shape with every storage table at its
+/// capacity (LV-1006, its design rule). The oracle is
+/// `leviculum-core/tests/board_call_transient.rs`, which asserts each
+/// measured row against this constant.
+///
+/// Provisional. The final value comes with the bench run at full tables
+/// (the `[HEAP_CENSUS]` line on firmware from 0434ec569) and is set by the
+/// oversight. Kept here, beside the other heap terms the board is judged
+/// against; it is not part of [`budget_total`] and not of the held-announce
+/// slice assertion.
+pub const CALL_TRANSIENT_BYTES: usize = 8_192;

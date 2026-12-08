@@ -319,25 +319,17 @@ fn a_capped_reoffer_queues_and_drains_to_the_same_peer() {
     assert!(offered.contains(dest_b.hash().as_bytes()));
 }
 
-/// LV-1006 O1: how many events ONE peer-up call carries at a board's
-/// full announce cache. The number is the input of the byte oracle
-/// (`tests/board_call_transient.rs`): every event is one `NodeEvent`
-/// (and one `TransportEvent` before it) held in the lists the call
-/// passes them through.
-///
-/// Shape: the board's three interfaces; 20 distinct relayed announces
-/// (Header 2, wire hops 1, as a Python transport instance forwards
-/// them) arrive on serial; the ladders retire; a BLE peer comes up.
-#[test]
-fn one_peer_up_call_carries_one_event_per_cached_announce() {
+/// The board's three interfaces with `fed` distinct relayed announces
+/// (Header 2, wire hops 1) learned on serial and their ladders retired.
+/// Returns the node, the BLE interface and the path count.
+fn board_with_relayed_paths(fed: usize) -> (Box<EmbeddedNode>, usize, usize) {
     let mut node = make_node();
     let serial = add_iface(&mut node, "serial", 0);
     let _lora = add_iface(&mut node, "lora_sx1262", 1);
     let ble = add_iface(&mut node, "ble_nrf", 2);
 
-    const FED: usize = 20;
     let relay = [0x5au8; TRUNCATED_HASHBYTES];
-    for _ in 0..FED {
+    for _ in 0..fed {
         let (_dest, raw) = origin_announce(&node);
         let mut p = Packet::unpack(&raw).unwrap();
         p.flags.header_type = HeaderType::Type2;
@@ -350,27 +342,99 @@ fn one_peer_up_call_carries_one_event_per_cached_announce() {
     }
     drain_ladder(&mut node, 60_000);
     let paths = node.transport.path_count();
-    assert!(paths >= FED, "premise: {paths} of {FED} relayed paths held");
+    assert!(paths >= fed, "premise: {paths} of {fed} relayed paths held");
 
+    (node, ble, paths)
+}
+
+/// LV-1006: an interface torn down between two partial calls of a
+/// re-offer ends it; nothing more goes out toward the peer behind it.
+#[test]
+fn an_interface_down_ends_the_owed_reoffer() {
+    let (mut node, ble, _) = board_with_relayed_paths(20);
     let now = node.transport().clock().now_ms() + 1_000;
     node.transport().clock().set(now);
-    let out = node.handle_interface_peer_up(InterfaceId(ble), P2);
+    let first = announces_out(&node.handle_interface_peer_up(InterfaceId(ble), P2)).len();
+    assert_eq!(first, crate::transport::REOFFER_CHUNK, "premise: partial");
+    drop(node.handle_interface_down(InterfaceId(ble)));
+    let mut later = 0;
+    for _ in 0..8 {
+        later += announces_out(&node.handle_timeout())
+            .iter()
+            .filter(|(iface, peer, _)| *iface == Some(InterfaceId(ble)) || *peer == Some(P2))
+            .count();
+    }
+    assert_eq!(later, 0, "nothing re-offered on a torn-down interface");
+}
 
-    let reoffers = announces_out(&out).len();
-    let reoffer_events = out
-        .events
-        .iter()
-        .filter(|e| matches!(e, crate::node::NodeEvent::AnnounceTransmitted { .. }))
-        .count();
+/// LV-1006 O1: how many events a peer-up carries at a board's full
+/// announce cache, in its own call and in the calls it spreads the rest
+/// over. The number is the input of the byte oracle
+/// (`tests/board_call_transient.rs`): every event is one `NodeEvent`
+/// (and one `TransportEvent` before it) held in the lists the call
+/// passes them through.
+///
+/// Shape: the board's three interfaces; 20 distinct relayed announces
+/// (Header 2, wire hops 1, as a Python transport instance forwards
+/// them) arrive on serial; the ladders retire; a BLE peer comes up.
+#[test]
+fn one_peer_up_call_carries_one_event_per_cached_announce() {
+    const FED: usize = 20;
+    let (mut node, ble, paths) = board_with_relayed_paths(FED);
+    let now = node.transport().clock().now_ms() + 1_000;
+    node.transport().clock().set(now);
+    // Since LV-1006 the peer-up call carries the first REOFFER_CHUNK and
+    // the calls the core asks for at once (its deadline is due) carry the
+    // rest: counted per call and over all of them.
+    let count = |out: &TickOutput| {
+        let events = out
+            .events
+            .iter()
+            .filter(|e| matches!(e, crate::node::NodeEvent::AnnounceTransmitted { .. }))
+            .count();
+        (announces_out(out).len(), events)
+    };
+    let out = node.handle_interface_peer_up(InterfaceId(ble), P2);
+    let mut per_call = std::vec![count(&out)];
     std::println!(
-        "LV1006_O1 fed={FED} paths={paths} events={} reoffer_events={reoffer_events} \
-         reoffer_announces={reoffers} actions={}",
+        "LV1006_O1 fed={FED} paths={paths} events={} actions={} (peer-up call)",
         out.events.len(),
         out.actions.len(),
     );
-    // Pin of HEAD (a count, not a defect): the announce cache holds 16
-    // (EmbeddedStorage cap), every cached announce goes out in this one
-    // call, and each emission is one event.
+    drop(out);
+    for _ in 0..64 {
+        match node.next_deadline() {
+            Some(due) if due <= node.transport().clock().now_ms() => {
+                per_call.push(count(&node.handle_timeout()));
+            }
+            _ => break,
+        }
+    }
+    let reoffers: usize = per_call.iter().map(|c| c.0).sum();
+    let reoffer_events: usize = per_call.iter().map(|c| c.1).sum();
+    std::println!(
+        "LV1006_O1 calls={} per_call={per_call:?} reoffer_events={reoffer_events} \
+         reoffer_announces={reoffers}",
+        per_call.len(),
+    );
+    // The announce cache holds 16 (EmbeddedStorage cap); every cached
+    // announce goes out, one event each, no call carrying more than the
+    // chunk.
     assert_eq!(reoffers, 16, "one re-offer per cached announce");
     assert_eq!(reoffer_events, 16, "one event per re-offer");
+    assert_eq!(
+        per_call[0],
+        (
+            crate::transport::REOFFER_CHUNK,
+            crate::transport::REOFFER_CHUNK
+        ),
+        "the peer-up call carries one chunk"
+    );
+    assert!(
+        per_call
+            .iter()
+            .all(|c| c.0 <= crate::transport::REOFFER_CHUNK
+                && c.1 <= crate::transport::REOFFER_CHUNK),
+        "no call carries more than one chunk: {per_call:?}"
+    );
 }

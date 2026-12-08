@@ -3375,6 +3375,8 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         let targeted = self
             .transport
             .remove_targeted_announces_for_interface(iface_idx);
+        // And a re-offer still owed to a peer behind it (LV-1006).
+        self.transport.cancel_reoffers_on_interface(iface_idx);
 
         // Log before removing the name so the line still shows the
         // human-readable name. `idx` is the number a later
@@ -3551,6 +3553,18 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         peer: [u8; TRUNCATED_HASHBYTES],
     ) -> crate::transport::TickOutput {
         let lost_paths = self.transport.drop_paths_via_peer(iface.0, &peer);
+        // A re-offer still owed to the lost peer (LV-1006) has no link left
+        // to go out on.
+        #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+        let unsent_reoffers = self.transport.cancel_reoffers_to_peer(iface.0, &peer);
+        if unsent_reoffers > 0 {
+            crate::tracing::debug!(
+                "Peer <{}> lost on {} with {} stored announces not yet re-offered",
+                HexShort(&peer),
+                self.transport.iface_name(iface.0),
+                unsent_reoffers
+            );
+        }
         // An announce held through the lost link would be released with it
         // as next hop, a route nothing can carry (#480).
         let dropped_holds = self.transport.drop_held_announces_via_peer(iface.0, &peer);
@@ -3851,8 +3865,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     ///
     /// Shared logic between `handle_packet` and `handle_timeout`.
     fn process_events_and_actions(&mut self) -> crate::transport::TickOutput {
-        // Drain transport events and dispatch
-        let transport_events: Vec<_> = self.transport.drain_events().collect();
+        // Take transport events and dispatch. Taken with their list, not
+        // drained into a copy: the copy doubled the call's event bytes, and
+        // the drained list kept its capacity after the call (LV-1006).
+        let transport_events = self.transport.take_events();
         for event in transport_events {
             self.handle_transport_event(event);
         }
