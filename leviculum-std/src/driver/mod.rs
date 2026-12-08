@@ -4997,7 +4997,7 @@ async fn run_event_loop(
                 // keys. The current packet falls back to the in-lock decrypt.
                 sd_decryptors.remove(&dest);
             }
-            let (output, now_ms) = {
+            let output = {
                 let mut core = inner.lock_recover();
                 // Codeberg #280: the core proofs a reliable channel message to
                 // the sender at the moment it delivers it, so it must not
@@ -5007,16 +5007,13 @@ async fn run_event_loop(
                 // there is room (748). Daemon-mode nodes (`without_events()`)
                 // have no sink and no limit.
                 core.set_channel_delivery_budget(event_sink.as_ref().map(EventSink::data_capacity));
-                let output = core.handle_packet_precomputed_from_peer(
+                core.handle_packet_precomputed_from_peer(
                     prepared.iface,
                     prepared.peer,
                     &prepared.data,
                     prepared.pre,
-                );
-                let now_ms = core.now_ms();
-                (output, now_ms)
+                )
             };
-            fold_core_deadline(&mut next_poll, output.next_deadline_ms, now_ms);
             let processor_delay = dispatch_output(
                 output,
                 &mut registry,
@@ -5050,8 +5047,24 @@ async fn run_event_loop(
         // wake deadline; the earliest of those becomes the
         // tokio::time::sleep_until arm below. When all queues are empty
         // or the head is already ready, no sleep arm is activated.
+        //
+        // The same lock folds the core's own next deadline into the timer
+        // arm's `next_poll` (LV-1448). Every branch below that calls the
+        // core comes back here before the loop sleeps again, so a deadline
+        // any of them left behind (a paced re-announce, an owed re-offer
+        // chunk) is honoured without the branch folding anything itself;
+        // a branch that dropped it waited for the timer's next tick, up to
+        // a second (LV-1440). `tests/driver_loop_deadline_fold.rs` holds
+        // the loop to this one place.
         let retry_wake_instant: Option<tokio::time::Instant> = {
-            let now_ms = inner.lock_recover().now_ms();
+            let core = inner.lock_recover();
+            let now_ms = core.now_ms();
+            fold_core_deadline(
+                &mut next_poll,
+                core_wake_deadline(core.next_deadline(), now_ms),
+                now_ms,
+            );
+            drop(core);
             compute_retry_wake_deadline_ms(&retry_queues, &registry, now_ms)
                 .and_then(|slot_ms| slot_ms.checked_sub(now_ms))
                 .map(|delta_ms| tokio::time::Instant::now() + Duration::from_millis(delta_ms))
@@ -5637,10 +5650,10 @@ async fn run_event_loop(
                     crate::interfaces::PeerEvent::Up(_) => *count += 1,
                 }
                 let count = *count;
-                let (output, now_ms) = {
+                let output = {
                     let mut core = inner.lock_recover();
                     core.set_interface_peer_count(iface_id.0, count);
-                    let output = match event {
+                    match event {
                         crate::interfaces::PeerEvent::Lost(peer) => {
                             core.handle_interface_peer_lost(iface_id, peer)
                         }
@@ -5669,14 +5682,11 @@ async fn run_event_loop(
                             );
                             output
                         }
-                    };
-                    let now_ms = core.now_ms();
-                    (output, now_ms)
+                    }
                 };
                 // LV-1440: a peer-up that leaves re-offers owed asks for the
-                // next chunk at once (`next_deadline_ms` due now); waiting
-                // for the timer instead held it up to a second.
-                fold_core_deadline(&mut next_poll, output.next_deadline_ms, now_ms);
+                // next chunk at once, and a paced announce to the new peer
+                // for a release a spacing on; the loop head folds both.
                 tighten_next_poll(&mut next_poll, dispatch_output(output, &mut registry, event_sink.as_mut(), &inner, &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs, remote_mgmt.as_ref(), discovery_storage.as_deref(), discovery_network_identity.as_deref(), &mut discovery_heard_ifac, &completions, core_processor.as_mut()));
             }
 
@@ -6214,10 +6224,10 @@ fn retired_interface_event(
 }
 
 /// Bring `next_poll` forward to the core's own deadline, `deadline_ms` on
-/// the core clock read as `now_ms` with the output. A branch that calls the
-/// core outside the timer folds it in, or the work the core asked for waits
-/// for the timer's next tick, up to a second (LV-1440: the owed re-offer
-/// chunks after a peer-up).
+/// the core clock read as `now_ms` in the same lock. Called once, at the
+/// head of `run_event_loop`'s loop, with `NodeCore::next_deadline()`: work
+/// the core asked for outside the timer otherwise waited for the timer's
+/// next tick, up to a second (LV-1440, LV-1448).
 fn fold_core_deadline(next_poll: &mut tokio::time::Instant, deadline_ms: Option<u64>, now_ms: u64) {
     if let Some(deadline_ms) = deadline_ms {
         let delta = deadline_ms.saturating_sub(now_ms);
@@ -6226,6 +6236,15 @@ fn fold_core_deadline(next_poll: &mut tokio::time::Instant, deadline_ms: Option<
             *next_poll = wake_at;
         }
     }
+}
+
+/// The core deadline the loop head folds: `deadline_ms`, but never before
+/// `now_ms + 1`. The timer arm clamps its own interval to at least 1 ms
+/// for the same reason: a deadline `handle_timeout` leaves in the past
+/// (one it cannot act on yet) must not turn the loop into a spin that
+/// never yields the lock.
+fn core_wake_deadline(deadline_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+    deadline_ms.map(|d| d.max(now_ms.saturating_add(1)))
 }
 
 /// Bring `next_poll` forward when a processor asked to be woken sooner.
@@ -11415,9 +11434,9 @@ mod tests {
 
     /// LV-1440: a peer-up that leaves re-offers owed (more cached
     /// announces than one `REOFFER_CHUNK`) sets the core's deadline to
-    /// now. The driver's peer branch must fold that deadline into its
-    /// poll, as the packet branch does, so the next chunk leaves at once
-    /// and not on the timer's next tick, up to a second later.
+    /// now. The driver must fold that deadline into its poll (the loop
+    /// head does, LV-1448), so the next chunk leaves at once and not on
+    /// the timer's next tick, up to a second later.
     #[tokio::test(flavor = "current_thread")]
     async fn peer_up_reoffer_chunks_leave_at_the_core_deadline() {
         use leviculum_core::packet::{Packet, PacketType};
@@ -11498,6 +11517,241 @@ mod tests {
 
         harness.shutdown_tx.send(true).expect("loop is live");
         harness.loop_handle.await.expect("loop exits cleanly");
+    }
+
+    /// The spacing the core's fresh-interface pacer keeps between two own
+    /// announces (`FRESH_ANNOUNCE_SPACING_MS`, crate-private in core).
+    const PACER_SPACING_MS: u128 = 600;
+
+    /// Register `n` local destinations and announce each once, before the
+    /// core knows any interface, so the announce cache holds them (the
+    /// re-announce set) and no copy has gone anywhere yet.
+    fn announced_local_destinations(
+        core: &Arc<Mutex<StdNodeCore>>,
+        n: usize,
+    ) -> std::collections::BTreeSet<[u8; TRUNCATED_HASHBYTES]> {
+        let mut guard = core.lock_recover();
+        let mut hashes = std::collections::BTreeSet::new();
+        for i in 0..n {
+            let aspect = format!("paced{i}");
+            let dest = Destination::new(
+                Some(leviculum_core::Identity::generate(&mut rand_core::OsRng)),
+                leviculum_core::Direction::In,
+                leviculum_core::DestinationType::Single,
+                "test",
+                &[aspect.as_str()],
+            )
+            .expect("destination");
+            let hash = *dest.hash();
+            guard.register_destination(dest);
+            let _ = guard.announce_destination(&hash, None).expect("announce");
+            hashes.insert(hash.into_bytes());
+        }
+        hashes
+    }
+
+    /// Let the loop's entry tick run and assert that no core deadline lies
+    /// inside the window a paced re-announce is measured in: the timer's
+    /// next tick is then a second away, and a release the driver did not
+    /// fold waits for it.
+    async fn settle_entry_tick(
+        core: &Arc<Mutex<StdNodeCore>>,
+        out_rx: &mut mpsc::Receiver<crate::interfaces::OutgoingPacket>,
+    ) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while out_rx.try_recv().is_ok() {}
+        let tick_in_ms = {
+            let guard = core.lock_recover();
+            guard
+                .next_deadline()
+                .map(|due| due.saturating_sub(guard.now_ms()))
+        };
+        assert!(
+            tick_in_ms.is_none_or(|ms| ms > 1_500),
+            "premise: no core deadline inside the measured window ({tick_in_ms:?} ms)"
+        );
+    }
+
+    /// The gaps between the own announces of `dests` as they leave on
+    /// `out_rx`, one per destination.
+    async fn own_announce_gaps_ms(
+        out_rx: &mut mpsc::Receiver<crate::interfaces::OutgoingPacket>,
+        dests: &std::collections::BTreeSet<[u8; TRUNCATED_HASHBYTES]>,
+    ) -> Vec<u128> {
+        use leviculum_core::packet::{Packet, PacketType};
+        let mut arrivals = Vec::new();
+        while arrivals.len() < dests.len() {
+            let frame = tokio::time::timeout(Duration::from_secs(4), out_rx.recv())
+                .await
+                .expect("every paced re-announce leaves within the timer's reach")
+                .expect("interface channel open");
+            let ours = Packet::unpack(&frame.data).is_ok_and(|p| {
+                p.flags.packet_type == PacketType::Announce && dests.contains(&p.destination_hash)
+            });
+            if ours {
+                arrivals.push(std::time::Instant::now());
+            }
+        }
+        arrivals
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]).as_millis())
+            .collect()
+    }
+
+    /// Each paced re-announce leaves one pacer spacing after the one before
+    /// it, at the core's deadline, and not on the timer's next tick (about
+    /// 980 ms after the trigger in these tests). The bound leaves room for a
+    /// CPU quota's throttled periods (100 ms each) and stays below the tick.
+    fn assert_paced_at_the_core_deadline(what: &str, gaps: &[u128]) {
+        println!("PACED_GAPS_MS {what} {gaps:?}");
+        assert!(!gaps.is_empty(), "{what}: more than one announce measured");
+        for gap in gaps {
+            assert!(
+                *gap + 50 >= PACER_SPACING_MS && *gap < PACER_SPACING_MS + 250,
+                "{what}: paced re-announce gaps {gaps:?} ms; one spacing is \
+                 {PACER_SPACING_MS} ms, so a gap near 1000 ms waited for the timer"
+            );
+        }
+    }
+
+    /// LV-1448 (a): a peer-up whose own announce to the new peer is paced
+    /// sets the core's deadline AFTER `handle_interface_peer_up` returned;
+    /// the driver must wake at it, not at the timer's next tick. No
+    /// re-offer is owed here, so only the peer-up announce holds a deadline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn peer_up_paced_announce_leaves_at_the_core_deadline() {
+        const PEER: [u8; TRUNCATED_HASHBYTES] = [0x43; TRUNCATED_HASHBYTES];
+        let (core, _td) = shared_test_core();
+        let dests = announced_local_destinations(&core, 3);
+        // Name interface 0 in the core: a registered interface is a fresh
+        // one, so the peer-up announces go out paced.
+        core.lock_recover()
+            .set_interface_name(0, "test/flush-loop".into());
+
+        let mut harness = spawn_flush_loop(Arc::clone(&core), 3600);
+        settle_entry_tick(&core, &mut harness.out_rx).await;
+
+        harness
+            .peer_event_tx
+            .send((InterfaceId(0), crate::interfaces::PeerEvent::Up(PEER)))
+            .await
+            .expect("loop is live");
+        let gaps = own_announce_gaps_ms(&mut harness.out_rx, &dests).await;
+        assert_paced_at_the_core_deadline("peer-up", &gaps);
+
+        harness.shutdown_tx.send(true).expect("loop is live");
+        harness.loop_handle.await.expect("loop exits cleanly");
+    }
+
+    /// LV-1448 (b): an interface that comes up at runtime re-announces the
+    /// local destinations paced (`handle_interface_up` marks it fresh); the
+    /// driver must wake at each release, not at the timer's next tick.
+    #[tokio::test(flavor = "current_thread")]
+    async fn interface_up_paced_reannounce_leaves_at_the_core_deadline() {
+        use crate::interfaces::{InterfaceCounters, InterfaceInfo};
+        const NEW_IFACE: usize = 1;
+        let (core, _td) = shared_test_core();
+        let dests = announced_local_destinations(&core, 3);
+
+        let mut harness = spawn_flush_loop(Arc::clone(&core), 3600);
+        settle_entry_tick(&core, &mut harness.out_rx).await;
+
+        let (_in_tx, in_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        harness
+            ._new_iface_tx
+            .send(InterfaceHandle {
+                next_tag: None,
+                info: InterfaceInfo {
+                    id: InterfaceId(NEW_IFACE),
+                    name: "test/new-iface".into(),
+                    hw_mtu: None,
+                    is_local_client: false,
+                    bitrate: None,
+                    announce_cap_bitrate: None,
+                    tx_jitter_max_ms: None,
+                    tx_hold_spread_max_ms: None,
+                    acquisition: None,
+                    frame_turnaround_ms: None,
+                    ifac: None,
+                    mode: leviculum_core::traits::InterfaceMode::default(),
+                    kind: leviculum_core::traits::InterfaceKind::Unknown,
+                    ingress_control: None,
+                    path_choice: leviculum_core::transport::PathChoice::Hops,
+                },
+                incoming: in_rx,
+                outgoing: out_tx,
+                counters: Arc::new(InterfaceCounters::new()),
+                credit: None,
+                ready: crate::interfaces::ReadySignal::ready_immediate(),
+                teardown: None,
+            })
+            .await
+            .expect("loop is live");
+        let gaps = own_announce_gaps_ms(&mut out_rx, &dests).await;
+        assert_paced_at_the_core_deadline("interface-up", &gaps);
+
+        harness.shutdown_tx.send(true).expect("loop is live");
+        harness.loop_handle.await.expect("loop exits cleanly");
+    }
+
+    /// LV-1448 (c): a reconnecting interface goes through the same paced
+    /// re-announce as one that is new, from the reconnect branch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn reconnect_paced_reannounce_leaves_at_the_core_deadline() {
+        let (core, _td) = shared_test_core();
+        let dests = announced_local_destinations(&core, 3);
+
+        let mut harness = spawn_flush_loop(Arc::clone(&core), 3600);
+        settle_entry_tick(&core, &mut harness.out_rx).await;
+
+        harness
+            .reconnect_tx
+            .send(InterfaceId(0))
+            .await
+            .expect("loop is live");
+        let gaps = own_announce_gaps_ms(&mut harness.out_rx, &dests).await;
+        assert_paced_at_the_core_deadline("reconnect", &gaps);
+
+        harness.shutdown_tx.send(true).expect("loop is live");
+        harness.loop_handle.await.expect("loop exits cleanly");
+    }
+
+    /// The arithmetic of [`super::fold_core_deadline`]: a deadline ahead on
+    /// the core clock wakes the loop that far ahead on tokio's, an earlier
+    /// poll stays, no deadline changes nothing, and a deadline already past
+    /// is due now.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fold_core_deadline_wakes_at_the_core_delta() {
+        let now = tokio::time::Instant::now();
+        let far = now + Duration::from_secs(10);
+
+        let mut next_poll = far;
+        super::fold_core_deadline(&mut next_poll, Some(1_500), 1_000);
+        assert_eq!(next_poll, now + Duration::from_millis(500));
+
+        let mut next_poll = now + Duration::from_millis(100);
+        super::fold_core_deadline(&mut next_poll, Some(1_500), 1_000);
+        assert_eq!(next_poll, now + Duration::from_millis(100));
+
+        let mut next_poll = far;
+        super::fold_core_deadline(&mut next_poll, None, 1_000);
+        assert_eq!(next_poll, far);
+
+        let mut next_poll = far;
+        super::fold_core_deadline(&mut next_poll, Some(900), 1_000);
+        assert_eq!(next_poll, now);
+    }
+
+    /// The loop head never folds a deadline earlier than 1 ms ahead, as the
+    /// timer arm's own clamp: a deadline left in the past must not spin the
+    /// loop. A later deadline and no deadline pass through.
+    #[test]
+    fn core_wake_deadline_floors_a_past_deadline_at_one_ms() {
+        assert_eq!(super::core_wake_deadline(Some(900), 1_000), Some(1_001));
+        assert_eq!(super::core_wake_deadline(Some(1_000), 1_000), Some(1_001));
+        assert_eq!(super::core_wake_deadline(Some(1_500), 1_000), Some(1_500));
+        assert_eq!(super::core_wake_deadline(None, 1_000), None);
     }
 
     /// The hourly deaf window this lane removes: a SendPacket pushed while
