@@ -78,7 +78,7 @@ Transport nodes rate-limit the announces they rebroadcast. With
 transport enabled and the interface leaving the keys unset, the target
 is 3600 s with a grace of 5 (`Interface.py:89-91`, applied at
 `Reticulum.py:830-833`; ours are `DEFAULT_AR_TARGET` and
-`DEFAULT_AR_GRACE`, `leviculum-core/src/transport.rs:231-235`). Each
+`DEFAULT_AR_GRACE`, `leviculum-core/src/transport.rs:248-252`). Each
 announce that arrives sooner than the target after the last one passed
 counts a violation, one that arrives later forgives one, and a sixth
 outstanding violation blocks rebroadcast until the last passed announce

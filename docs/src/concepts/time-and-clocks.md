@@ -299,7 +299,7 @@ moment arm 5 is plumbed. Two predicates in the tree then misfire if
 they stay keyed on the value:
 
 - **Unbounded first adoption.** `learn_emission_timebase`
-  (`leviculum-core/src/transport.rs:6154`) selected the unbounded
+  (`leviculum-core/src/transport.rs:6191`) selected the unbounded
   branch by `current < EMISSION_PLAUSIBLE_MIN_SECS` until #247. A
   birth-anchored cold node clears that test, so its first credible
   announce would have fallen into the *bounded* branch and the node
@@ -686,7 +686,7 @@ dragging the anchor down.
 
 While the calendar is still on its birth anchor — rank 5 — adoption
 is deliberately unbounded (`learn_emission_timebase`,
-`leviculum-core/src/transport.rs:6154`): a node starting at the
+`leviculum-core/src/transport.rs:6191`): a node starting at the
 build floor must climb to real unix time in one step.
 First-plausible-wins is correct *here*, and only here: a birth
 anchor has nothing worth defending, and instant recovery beats
@@ -747,7 +747,7 @@ into the path table:
   Under the anchor model an "implausible own clock" collapses to "no
   anchor better than the build floor" — and that state emits too,
   per the stamping rule. The once-per-process operator warning in
-  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs:5979`) remains
+  `Transport::announce_emission_secs` (`leviculum-core/src/transport.rs:6016`) remains
   the only reaction to an implausible value — never an altered
   emission. Pinned at
   `test_own_wall_clock_is_not_plausibility_bounded_on_emission`
@@ -906,7 +906,7 @@ the platform clock, which answers for itself — and
 the number the predicates use. The rest — which neighbour, when, and
 the cohort behind a median re-anchor — is still only the
 once-per-process implausible-own-clock warning
-(`announce_emission_secs`, `leviculum-core/src/transport.rs:5979`);
+(`announce_emission_secs`, `leviculum-core/src/transport.rs:6016`);
 exposing the origin (status RPC, control-channel query) is part of
 implementing this concept on each platform.
 
