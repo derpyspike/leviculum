@@ -54,6 +54,12 @@ fn allocation_bytes(bytes: usize) -> usize {
     }
 }
 
+// A different instrument from `common/alloc_instrument.rs` (LV-1006), kept
+// here on purpose: the shared `AttributingAlloc` forwards every request to
+// System and only records it, while this one SERVES the window from an Llff
+// heap and refuses a request the board pool could not hold, so the code under
+// test meets a real null. A refusing allocator cannot be an observer on a
+// recording one; that is why its own `ARMED` window lives in this file.
 struct RefusingAlloc;
 
 // SAFETY: each allocation is delegated unchanged to System or Llff. Its address

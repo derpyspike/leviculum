@@ -53,6 +53,15 @@
 //! ARMED thread-local exactly one thread ever enters a block, and a free of
 //! such a block from another thread must still find it to be subtracted.
 //!
+//! # The observer
+//!
+//! A binary that needs a census the instrument does not keep itself (the
+//! overlapping large buffers of `link_packet_memory.rs`) installs one
+//! `Observer` with `set_observer`. It is called on every attributed insert
+//! and every removal of an attributed block, with the block map as it
+//! stands after the op, inside the bookkeeping guard: what the observer
+//! allocates is not attributed, and it must not take `BLOCKS` itself.
+//!
 //! `realloc` and `alloc_zeroed` are not overridden, so the default impls
 //! reach `alloc`/`dealloc` and a realloc is recorded as an alloc plus a
 //! dealloc, which is also what a first-fit board heap sees.
@@ -73,7 +82,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use embedded_alloc::LlffHeap;
 
@@ -88,6 +97,33 @@ pub enum Op {
     Dealloc {
         ptr: usize,
     },
+}
+
+/// What happened to an attributed block, as the observer is told.
+#[derive(Clone, Copy, Debug)]
+pub enum BlockEvent {
+    /// A block of `size` bytes entered the map.
+    Insert { size: usize },
+    /// A block of `size` bytes left the map.
+    Remove { size: usize },
+}
+
+/// A per-binary census hook; see "The observer" above.
+pub type Observer = fn(BlockEvent, &HashMap<usize, usize>);
+
+static OBSERVER: OnceLock<Observer> = OnceLock::new();
+
+/// Install the binary's observer. One per binary: a second, different
+/// observer is refused with `false`.
+pub fn set_observer(observer: Observer) -> bool {
+    let installed = *OBSERVER.get_or_init(|| observer);
+    std::ptr::fn_addr_eq(installed, observer)
+}
+
+fn notify(event: BlockEvent, blocks: &HashMap<usize, usize>) {
+    if let Some(observer) = OBSERVER.get() {
+        observer(event, blocks);
+    }
 }
 
 /// The global allocator every board heap test binary installs.
@@ -151,13 +187,11 @@ unsafe impl GlobalAlloc for AttributingAlloc {
                 let Ok(mut guard) = BLOCKS.lock() else {
                     return;
                 };
-                if guard
-                    .get_or_insert_with(HashMap::new)
-                    .insert(ptr as usize, size)
-                    .is_none()
-                {
+                let blocks = guard.get_or_insert_with(HashMap::new);
+                if blocks.insert(ptr as usize, size).is_none() {
                     let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
                     PEAK.fetch_max(live, Ordering::Relaxed);
+                    notify(BlockEvent::Insert { size }, blocks);
                     drop(guard);
                     if let Ok(mut trace) = TRACE.lock() {
                         trace.push(Op::Alloc {
@@ -177,11 +211,10 @@ unsafe impl GlobalAlloc for AttributingAlloc {
             let Ok(mut guard) = BLOCKS.lock() else {
                 return;
             };
-            if let Some(size) = guard
-                .get_or_insert_with(HashMap::new)
-                .remove(&(ptr as usize))
-            {
+            let blocks = guard.get_or_insert_with(HashMap::new);
+            if let Some(size) = blocks.remove(&(ptr as usize)) {
                 LIVE.fetch_sub(size, Ordering::Relaxed);
+                notify(BlockEvent::Remove { size }, blocks);
                 drop(guard);
                 if let Ok(mut trace) = TRACE.lock() {
                     trace.push(Op::Dealloc { ptr: ptr as usize });

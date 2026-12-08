@@ -6,11 +6,10 @@
 //! remain attributed after the call returns. Large-buffer bounds name the
 //! buffers that overlap in the production consumer, not a copied source test.
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rand_core::OsRng;
 
@@ -35,7 +34,19 @@ const LARGE_BUFFER_MIN: usize = LINK_MTU / 2;
 const START_MS: u64 = 1_000_000;
 const IFACE: InterfaceId = InterfaceId(0);
 
-struct ReceiverAlloc;
+mod common;
+use common::alloc_instrument::{
+    is_armed, peak, set_armed, set_observer, take_instrument, take_trace, tracker_reset,
+    AttributingAlloc, BlockEvent,
+};
+
+// The shared attributing allocator (LV-1006): the window, the block map and
+// the peak are the instrument's; this binary adds only the census of large
+// buffers, through the instrument's observer hook. The default realloc
+// records allocate-before-free overlap rather than silently erasing an old
+// live block during a capacity change.
+#[global_allocator]
+static ALLOCATOR: AttributingAlloc = AttributingAlloc;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Sample {
@@ -46,126 +57,91 @@ struct Sample {
     snapshot_overflow: bool,
 }
 
-#[derive(Default)]
-struct Tracker {
-    blocks: HashMap<usize, usize>,
-    live: usize,
+/// The large buffers live in the window and the moment they overlapped most.
+/// Scalars only: the observer runs inside the global allocator.
+#[derive(Clone, Copy, Default)]
+struct LargeCensus {
     large_live: usize,
     large_count: usize,
     sample: Sample,
 }
 
-impl Tracker {
-    fn insert(&mut self, address: usize, size: usize) {
-        self.blocks.insert(address, size);
-        self.live += size;
-        self.sample.peak = self.sample.peak.max(self.live);
-        if size >= LARGE_BUFFER_MIN {
-            self.large_live += size;
-            self.large_count += 1;
-            if self.large_live > self.sample.large_peak {
-                self.sample.large_peak = self.large_live;
-                self.sample.large_count = self.large_count;
-                self.sample.large_sizes = [0; 8];
-                for (index, &size) in self
-                    .blocks
+static CENSUS: Mutex<LargeCensus> = Mutex::new(LargeCensus {
+    large_live: 0,
+    large_count: 0,
+    sample: Sample {
+        peak: 0,
+        large_peak: 0,
+        large_count: 0,
+        large_sizes: [0; 8],
+        snapshot_overflow: false,
+    },
+});
+
+fn census() -> MutexGuard<'static, LargeCensus> {
+    CENSUS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The observer: `blocks` is the instrument's map after the op.
+fn census_observer(event: BlockEvent, blocks: &HashMap<usize, usize>) {
+    let mut census = census();
+    match event {
+        BlockEvent::Insert { size } if size >= LARGE_BUFFER_MIN => {
+            census.large_live += size;
+            census.large_count += 1;
+            if census.large_live > census.sample.large_peak {
+                census.sample.large_peak = census.large_live;
+                census.sample.large_count = census.large_count;
+                census.sample.large_sizes = [0; 8];
+                for (index, &size) in blocks
                     .values()
                     .filter(|&&size| size >= LARGE_BUFFER_MIN)
                     .enumerate()
                 {
-                    if let Some(slot) = self.sample.large_sizes.get_mut(index) {
+                    if let Some(slot) = census.sample.large_sizes.get_mut(index) {
                         *slot = size;
                     } else {
-                        self.sample.snapshot_overflow = true;
+                        census.sample.snapshot_overflow = true;
                     }
                 }
-                self.sample.large_sizes.sort_unstable();
+                census.sample.large_sizes.sort_unstable();
             }
         }
-    }
-
-    fn remove(&mut self, address: usize) {
-        if let Some(size) = self.blocks.remove(&address) {
-            self.live -= size;
-            if size >= LARGE_BUFFER_MIN {
-                self.large_live -= size;
-                self.large_count -= 1;
-            }
+        BlockEvent::Remove { size } if size >= LARGE_BUFFER_MIN => {
+            census.large_live -= size;
+            census.large_count -= 1;
         }
+        BlockEvent::Insert { .. } | BlockEvent::Remove { .. } => {}
     }
 }
-
-static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
-
-thread_local! {
-    static ARMED: Cell<bool> = const { Cell::new(false) };
-    static IN_TRACKER: Cell<bool> = const { Cell::new(false) };
-}
-
-fn with_tracker<T>(f: impl FnOnce(&mut Tracker) -> T) -> Option<T> {
-    IN_TRACKER
-        .try_with(|inside| {
-            if inside.replace(true) {
-                return None;
-            }
-            let mut tracker = TRACKER.lock().unwrap_or_else(PoisonError::into_inner);
-            let result = f(tracker.get_or_insert_with(Tracker::default));
-            drop(tracker);
-            inside.set(false);
-            Some(result)
-        })
-        .ok()
-        .flatten()
-}
-
-fn armed() -> bool {
-    ARMED.try_with(Cell::get).unwrap_or(false)
-}
-
-// SAFETY: the same layouts and addresses are forwarded to System. Tracker
-// allocations are excluded by a per-thread reentrancy guard. The default
-// realloc implementation records allocate-before-free overlap rather than
-// silently erasing an old live block during a capacity change.
-unsafe impl GlobalAlloc for ReceiverAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = System.alloc(layout);
-        if !pointer.is_null() && armed() {
-            with_tracker(|tracker| tracker.insert(pointer as usize, layout.size()));
-        }
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        with_tracker(|tracker| tracker.remove(pointer as usize));
-        System.dealloc(pointer, layout);
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: ReceiverAlloc = ReceiverAlloc;
 
 struct Window;
 
 impl Drop for Window {
     fn drop(&mut self) {
-        ARMED.with(|armed| armed.set(false));
+        set_armed(false);
     }
 }
 
 fn measure<T>(operation: impl FnOnce() -> T) -> (T, Sample) {
-    assert!(!armed());
-    with_tracker(|tracker| {
-        tracker.blocks.clear();
-        tracker.live = 0;
-        tracker.large_live = 0;
-        tracker.large_count = 0;
-        tracker.sample = Sample::default();
-    });
-    ARMED.with(|armed| armed.set(true));
+    let _instrument = take_instrument();
+    assert!(
+        set_observer(census_observer),
+        "another observer owns the instrument"
+    );
+    assert!(!is_armed());
+    tracker_reset();
+    *census() = LargeCensus::default();
+    set_armed(true);
     let window = Window;
     let output = operation();
     drop(window);
-    let sample = with_tracker(|tracker| tracker.sample).unwrap();
+    let sample = Sample {
+        peak: peak(),
+        ..census().sample
+    };
+    // This binary reads no trace; drop the ops the window recorded.
+    drop(take_trace());
     (output, sample)
 }
 
