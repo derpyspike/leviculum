@@ -126,6 +126,13 @@ state in words: "asking the network where the node is", "connecting",
 descriptions are better than NomadNet's terse ones and both are better than
 a bare progress bar.
 
+The line can step back once in a round: when a List or Get answer is lost,
+or its Resource fails, while the round's link is active, the client asks
+for the List again on that link, so the state goes from `Receiving` back to
+`RequestSent` and the line from "downloading" back to "asking what it has"
+(`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_transport_event`).
+A second failure in the same round ends it as `TransferFailed`.
+
 **When there is no reachable node**, the line must say which of the several
 different failures happened, because they need different fixes:
 
@@ -308,6 +315,31 @@ until the thirty-day expiry or eviction, and a node that caps its list
 response (a board's serve limit) lists only the smallest messages, so a
 large backlog of retained mail can push a newer, larger message off the
 list until older ones expire.
+
+### One repeat of a round's List
+
+A round whose List or Get fails on a live link is not given up at once:
+the client sends the round's List once more on the same link, without a
+second identify, and only a second failure in the round ends it as
+`TransferFailed` with the link closed
+(`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_transport_event`).
+The failure has three sources: a packet request's timeout, a failed
+response Resource, and a failed request-upload Resource (a Get too large
+for one packet,
+`leviculum-lxmf/src/propagation_client.rs#PropagationTransport::handle_event`).
+The reference client acts on none of them this way. A packet request's
+timeout acts only on a delivered receipt, never while the request is
+still sent (`reference/Reticulum/RNS/Link.py:1425-1426`), so the round
+waits on; a failed
+Resource calls `message_get_failed`, which tears the link down
+(`reference/LXMF/LXMF/LXMRouter.py:1651-1654`). The deviation meets the
+three clauses of the deviation rule. The wire does not change: the repeat
+is the same List request a new round sends. The semantics a Python node
+sees do not change: it answers a List on an identified link as often as it
+is asked, with no per-link state
+(`reference/LXMF/LXMF/LXMRouter.py:1482-1504`). And it improves delivery: on LoRa one
+lost frame ended a whole sync (LV-1254), where the repeat finishes the
+round on the link already paid for.
 
 ### What the client must implement itself
 

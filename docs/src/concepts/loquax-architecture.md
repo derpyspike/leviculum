@@ -340,7 +340,15 @@ route, hops, peering cost and stamp cost
 Once a sync starts, everything is automatic: path request, link, identify,
 list request, want/have partitioning, download, acknowledge and purge
 (`begin_list_request`,
-`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::begin_list_request`). The observable
+`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::begin_list_request`).
+When a List or Get answer of a round is lost, or its response Resource
+fails, while the round's link is active, the client sends the round's List
+once more on that link without a new identify; a second failure ends the
+round as `TransferFailed`
+(`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_transport_event`).
+The reference parks such a round instead, since its request timeout acts
+only on a delivered receipt (`reference/Reticulum/RNS/Link.py:1425-1426`).
+The observable
 state machine is `PropagationClientState`
 (`leviculum-lxmf/src/router/propagation_runtime.rs:87-102`),
 wire-compatible with Python's `PR_*` constants: `Idle`, `PathRequested`,
