@@ -6,10 +6,11 @@
 //! The host sends [`envelope::TYPE_HEAP_BALLAST`] with a byte count; the
 //! board releases what it held, takes the new count in blocks of
 //! [`BLOCK_BYTES`], acks and says `HEAP_BALLAST held=<n> free=<f>
-//! largest=<l>`. A count of 0 releases; a reboot does too. A count that
-//! would leave less than [`FLOOR_BYTES`] free, or that the heap cannot
-//! serve in blocks, is refused and holds nothing: the line then adds
-//! `refused=<n> floor=<floor>`.
+//! largest=<l>`. A count of 0 releases and is always acked, even when
+//! the board's own use leaves less than the floor; a reboot releases too.
+//! A positive count that would leave less than [`FLOOR_BYTES`] free, or
+//! that the heap cannot serve in blocks, is refused and holds nothing:
+//! the line then adds `refused=<n> floor=<floor>`.
 //!
 //! Only an image built with `leviculum-nrf`'s `test-hooks` feature carries
 //! this module (and this crate's host tests); a release image has none of
@@ -156,6 +157,11 @@ impl Ballast {
     }
 
     fn take(&mut self, heap: &Heap, bytes: usize) -> bool {
+        // A request of 0 is a release: nothing is asked, so no floor
+        // applies, even on a board whose own use already sits below it.
+        if bytes == 0 {
+            return true;
+        }
         if heap.free() < bytes.saturating_add(FLOOR_BYTES) {
             return false;
         }
