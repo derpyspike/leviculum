@@ -346,8 +346,11 @@ fails, while the round's link is active, the client sends the round's List
 once more on that link without a new identify; a second failure ends the
 round as `TransferFailed`
 (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_transport_event`).
-The reference parks such a round instead, since its request timeout acts
-only on a delivered receipt (`reference/Reticulum/RNS/Link.py:1425-1426`).
+The reference parks the round only for a lost packet answer, since its
+request timeout acts only on a delivered receipt
+(`reference/Reticulum/RNS/Link.py:1425-1426`). For a failed response
+Resource or request Resource it tears the link down
+(`reference/LXMF/LXMF/LXMRouter.py:1651-1654`).
 The observable
 state machine is `PropagationClientState`
 (`leviculum-lxmf/src/router/propagation_runtime.rs:87-102`),
