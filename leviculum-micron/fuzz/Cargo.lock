@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "leviculum-micron"
-version = "0.10.0-dev.32"
+version = "0.10.0-dev.33"
 
 [[package]]
 name = "leviculum-micron-fuzz"
