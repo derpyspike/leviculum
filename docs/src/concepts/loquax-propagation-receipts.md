@@ -306,7 +306,7 @@ refusal       uint error code                     0xf4 malformed or over 64 ids,
 - **Open to any link, never identified.** The node never asks who is on
   the link. A home asks over a link of its own that it does not identify,
   not over its sync link, which identifies before `/get`
-  (`leviculum-lxmf/src/router/propagation_runtime.rs:595`), or the node
+  (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::begin_list_request`), or the node
   could tie its identity to the ids and through them to the recipients.
 - **Spaced per link**: a second request within one second on the same
   link is answered `0xf6`. A home asks once per sync round.

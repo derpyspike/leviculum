@@ -156,6 +156,10 @@ struct MailboxSync {
     path_started_ms: Option<u64>,
     /// When the path phase ended, by a path or by its deadline.
     path_ended_ms: Option<u64>,
+    /// Whether this round has already sent its List again after a List or
+    /// Get request failed on the live link (LV-1254). Bounds the repeat to
+    /// one per round.
+    list_repeated: bool,
 }
 
 impl Default for MailboxSync {
@@ -172,6 +176,7 @@ impl Default for MailboxSync {
             path_requests: 0,
             path_started_ms: None,
             path_ended_ms: None,
+            list_repeated: false,
         }
     }
 }
@@ -401,11 +406,30 @@ impl PropagationRuntime {
                     // Python does not wait for the purge response.
                 }
             },
-            PropagationTransportEvent::RequestTimedOut { kind, .. } => {
+            PropagationTransportEvent::RequestTimedOut { kind, link_id } => {
                 if matches!(
                     kind,
                     PropagationRequestKind::List | PropagationRequestKind::Get
                 ) {
+                    // One lost answer does not end the round (LV-1254): the
+                    // node is asked for its List again on the same link, once
+                    // per round. The same event stands for a response
+                    // Resource that failed (link_management.rs, the
+                    // reconciliation of Resource outcomes), and is repeated
+                    // the same way. Python parks the round in REQUEST_SENT
+                    // instead: its request timeout acts only on a DELIVERED
+                    // receipt (`reference/Reticulum/RNS/Link.py:1425-1426`).
+                    // The repeat is an ordinary List request, as a second
+                    // round sends it, so the wire does not change.
+                    let live = self.active_link() == Some(link_id)
+                        && node.link(&link_id).is_some_and(|link| link.is_active());
+                    if live && !self.client.list_repeated {
+                        self.client.list_repeated = true;
+                        self.client.progress = 0.0;
+                        self.client.transfer_size = None;
+                        self.submit_list_request(node, link_id, output)?;
+                        return Ok(());
+                    }
                     self.set_state(PropagationClientState::TransferFailed, output);
                     self.cancel_outbound_link(node, output);
                 } else if kind == PropagationRequestKind::Acknowledge {
@@ -593,6 +617,23 @@ impl PropagationRuntime {
         self.client.path_deadline_ms = None;
         self.set_state(PropagationClientState::LinkEstablished, output);
         output.core.merge(self.transport.identify(node, link_id)?);
+        self.submit_list_request(node, link_id, output)
+    }
+
+    /// Sends the round's List on an identified link. A repeat after a lost
+    /// answer comes here directly: the link is identified already, and a
+    /// second identify would only cost airtime.
+    fn submit_list_request<R, C, S>(
+        &mut self,
+        node: &mut NodeCore<R, C, S>,
+        link_id: LinkId,
+        output: &mut RouterOutput,
+    ) -> Result<(), RouterError>
+    where
+        R: CryptoRngCore,
+        C: Clock,
+        S: Storage,
+    {
         let request = MessageGetRequest::list().encode()?;
         output.core.merge(self.transport.submit_mailbox_request(
             node,

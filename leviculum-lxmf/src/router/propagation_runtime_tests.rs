@@ -158,6 +158,16 @@ struct MailboxServer {
     reference_node: bool,
     /// Message bodies served across all `/get` answers.
     served: usize,
+    /// `LinkIdentified` events the node has seen.
+    identifications: usize,
+    /// How many of the next List answers never reach the client: each one is
+    /// moved to [`Self::withheld`] instead of being sent.
+    lose_list_responses: usize,
+    /// The same for the answers to download requests.
+    lose_get_responses: usize,
+    /// Answers taken off the air by the two fields above, in order, so a test
+    /// can still deliver one late.
+    withheld: Vec<Vec<u8>>,
 }
 
 struct UploadSink {
@@ -326,6 +336,7 @@ impl MailboxServer {
             match event {
                 NodeEvent::LinkIdentified { identity_hash, .. } => {
                     self.identified = Some(identity_hash);
+                    self.identifications += 1;
                 }
                 NodeEvent::RequestReceived {
                     link_id,
@@ -339,8 +350,25 @@ impl MailboxServer {
                         self.identified.is_some(),
                         "client must identify before its first mailbox request"
                     );
+                    let request = MessageGetRequest::decode(&data).expect("valid /get");
+                    let lose = if request.wants.is_some() {
+                        core::mem::take(&mut self.lose_get_responses).checked_sub(1)
+                    } else if request.haves.is_none() {
+                        core::mem::take(&mut self.lose_list_responses).checked_sub(1)
+                    } else {
+                        None
+                    };
                     let response = self.respond(link_id, request_id, &data);
-                    actions.extend(response.actions);
+                    if let Some(remaining) = lose {
+                        if request.wants.is_some() {
+                            self.lose_get_responses = remaining;
+                        } else {
+                            self.lose_list_responses = remaining;
+                        }
+                        self.withheld.extend(take_packets(response.actions));
+                    } else {
+                        actions.extend(response.actions);
+                    }
                     events.extend(response.events);
                 }
                 _ => {}
@@ -1310,6 +1338,10 @@ fn mailbox_pair_with(config: PropagationClientConfig) -> MailboxPair {
         response_used_resource: false,
         reference_node: false,
         served: 0,
+        identifications: 0,
+        lose_list_responses: 0,
+        lose_get_responses: 0,
+        withheld: Vec::new(),
     };
     client
         .router
@@ -4222,4 +4254,366 @@ fn audit2088_disabling_the_client_closes_its_links_and_drops_late_responses() {
         client.router.known_propagation_node(&target).is_none(),
         "the old runtime's link still protected its node"
     );
+}
+
+// ---------------------------------------------------------------------------
+// LV-1254: a lost List or Get answer restarts the round on the live link once.
+// ---------------------------------------------------------------------------
+
+/// The mailbox pair with the node answering as the reference does, announced
+/// and selected; the first round opens the link.
+fn lossy_mailbox_pair(lose_list: usize, lose_get: usize) -> MailboxPair {
+    let mut pair = mailbox_pair();
+    pair.server.reference_node = true;
+    pair.server.lose_list_responses = lose_list;
+    pair.server.lose_get_responses = lose_get;
+    let announce = pair
+        .server
+        .node
+        .announce_destination(
+            &pair.server.propagation_destination,
+            Some(&propagation_announce()),
+        )
+        .expect("announce propagation node");
+    pump(
+        &mut pair.client,
+        &mut pair.server,
+        Vec::new(),
+        take_packets(announce.actions),
+    );
+    let selected = pair
+        .client
+        .router
+        .set_outbound_propagation_node(
+            &mut pair.client.node,
+            Some(pair.server.propagation_destination),
+        )
+        .expect("select propagation node");
+    let to_server = pair.client.absorb_router(selected);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+    pair
+}
+
+fn sync_link(pair: &MailboxPair) -> Option<LinkId> {
+    pair.client
+        .router
+        .propagation
+        .as_ref()
+        .and_then(|runtime| {
+            runtime
+                .transport
+                .active_link(&pair.server.propagation_destination)
+        })
+        .filter(|link_id| {
+            pair.client
+                .node
+                .link(link_id)
+                .is_some_and(|link| link.is_active())
+        })
+}
+
+/// Step both clocks to one millisecond past the deadline of a request sent
+/// on the client's sync link now, delivering everything either side sends on
+/// the way (the link's keepalives keep it active; a withheld answer stays
+/// withheld). Returns what the client sends at the deadline, undelivered.
+fn expire_the_pending_request(pair: &mut MailboxPair) -> Vec<Vec<u8>> {
+    let link_id = sync_link(pair).expect("the sync link is still active");
+    let rtt = pair.client.node.link(&link_id).expect("sync link").rtt_ms();
+    let deadline = pair.client_clock.get() + leviculum_core::node::request_timeout_ms(rtt) + 1;
+    loop {
+        let step = (deadline - pair.client_clock.get()).min(500);
+        pair.client_clock.set(pair.client_clock.get() + step);
+        pair.server_clock.set(pair.server_clock.get() + step);
+        let timeout = pair.client.node.handle_timeout();
+        let mut to_server = pair.client.absorb_core(timeout);
+        let ticked = pair
+            .client
+            .router
+            .tick(&mut pair.client.node)
+            .expect("router tick");
+        to_server.extend(pair.client.absorb_router(ticked));
+        let timeout = pair.server.node.handle_timeout();
+        let to_client = pair.server.absorb_core(timeout);
+        if pair.client_clock.get() == deadline {
+            to_server.extend(pair.client.receive(to_client));
+            return to_server;
+        }
+        assert!(
+            sync_states(&pair.client).last() == Some(&PropagationClientState::RequestSent),
+            "the request is still outstanding before its deadline"
+        );
+        pump(&mut pair.client, &mut pair.server, to_server, to_client);
+    }
+}
+
+fn sync_states(client: &ClientHarness) -> Vec<PropagationClientState> {
+    client
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::PropagationSyncState(status) => Some(status.state),
+            _ => None,
+        })
+        .collect()
+}
+
+fn completions(client: &ClientHarness) -> Vec<PropagationSyncResult> {
+    client
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::PropagationSyncComplete(result) => Some(*result),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The message the node holds reached the client's store exactly once.
+fn assert_fresh_delivered_once(pair: &MailboxPair) {
+    assert!(pair.client.router.has_message(&pair.server.fresh));
+    assert_eq!(
+        received_ids(&pair.client)
+            .iter()
+            .filter(|id| **id == pair.message_id)
+            .count(),
+        1,
+        "the message is delivered once"
+    );
+}
+
+#[test]
+fn a_lost_list_answer_sends_the_list_again_and_the_round_completes() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(
+        !sync_states(&pair.client).contains(&PropagationClientState::TransferFailed),
+        "one lost answer does not fail the round: {:?}",
+        sync_states(&pair.client)
+    );
+    assert_eq!(pair.server.list_requests, 2, "the List is sent again");
+    assert_eq!(pair.server.identifications, 1, "and identify is not");
+    assert_eq!(pair.server.download_requests, 1);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(completions(&pair.client).len(), 1);
+    assert_fresh_delivered_once(&pair);
+}
+
+#[test]
+fn a_lost_get_answer_sends_the_list_again_and_the_round_completes() {
+    let mut pair = lossy_mailbox_pair(0, 1);
+    drain(&mut pair.client, &mut pair.server);
+    assert_eq!(pair.server.list_requests, 1);
+    assert_eq!(pair.server.download_requests, 1);
+    assert!(pair.server.response_used_resource);
+    // The answer went as a Resource whose advertisement was lost. The node
+    // would advertise it again on its own timer; it gives it up instead, and
+    // its cancel is lost too, so the client hears nothing until its request
+    // times out.
+    let link_id = sync_link(&pair).expect("sync link");
+    let _lost = pair
+        .server
+        .node
+        .cancel_outgoing_resource(&link_id)
+        .expect("the node gives its response Resource up");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert!(
+        !sync_states(&pair.client).contains(&PropagationClientState::TransferFailed),
+        "one lost answer does not fail the round: {:?}",
+        sync_states(&pair.client)
+    );
+    assert_eq!(
+        pair.server.list_requests, 2,
+        "the round starts again at List"
+    );
+    assert_eq!(pair.server.identifications, 1, "without a second identify");
+    assert_eq!(pair.server.download_requests, 2);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(completions(&pair.client).len(), 1);
+    assert_fresh_delivered_once(&pair);
+}
+
+#[test]
+fn a_second_lost_answer_in_one_round_fails_it() {
+    let mut pair = lossy_mailbox_pair(2, 0);
+    drain(&mut pair.client, &mut pair.server);
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+    assert_ne!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed),
+        "the first loss is repeated, not failed"
+    );
+
+    let to_server = expire_the_pending_request(&mut pair);
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed)
+    );
+    assert_eq!(pair.server.list_requests, 2, "exactly one repeat");
+    assert_eq!(pair.server.identifications, 1);
+    assert_eq!(pair.server.download_requests, 0);
+    assert!(
+        sync_link(&pair).is_none(),
+        "the failed round's link is torn down"
+    );
+    assert!(completions(&pair.client).is_empty());
+}
+
+#[test]
+fn the_late_answer_to_the_first_list_is_ignored_after_the_repeat() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    let late = core::mem::take(&mut pair.server.withheld);
+    assert!(!late.is_empty(), "the first List answer was withheld");
+
+    let mut to_server = expire_the_pending_request(&mut pair);
+    assert!(!to_server.is_empty(), "the repeat is on its way");
+    // The first answer arrives now, after the repeat left and before its
+    // answer: the pending request it answered was removed at the timeout.
+    to_server.extend(pair.client.receive(late));
+    assert_eq!(
+        pair.server.download_requests, 0,
+        "the late answer started no download"
+    );
+    pump(&mut pair.client, &mut pair.server, to_server, Vec::new());
+
+    assert_eq!(pair.server.list_requests, 2);
+    assert_eq!(
+        pair.server.download_requests, 1,
+        "one download, from the repeat's answer"
+    );
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Complete)
+    );
+    assert_eq!(completions(&pair.client).len(), 1);
+    assert_fresh_delivered_once(&pair);
+}
+
+/// Run the exchange packet by packet until the Get answer's Resource is
+/// flowing on the client's link, then let the node cancel it, as a node does
+/// that gives the transfer up. What was still in flight is lost. Returns the
+/// client's traffic after the failure, undelivered.
+fn fail_the_incoming_get_resource(pair: &mut MailboxPair, to_server: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let link_id = pump_until_incoming_resource(&mut pair.client, &mut pair.server, to_server);
+    let cancel = pair
+        .server
+        .node
+        .cancel_outgoing_resource(&link_id)
+        .expect("the node cancels its response Resource");
+    let to_client = pair.server.absorb_core(cancel);
+    let mut to_server = pair.client.receive(to_client);
+    assert_ne!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::Receiving),
+        "the response Resource failed"
+    );
+    assert!(pair
+        .client
+        .node
+        .link(&link_id)
+        .is_none_or(|link| !link.has_incoming_resource()));
+    let ticked = pair
+        .client
+        .router
+        .tick(&mut pair.client.node)
+        .expect("router tick");
+    to_server.extend(pair.client.absorb_router(ticked));
+    to_server
+}
+
+#[test]
+fn a_failed_get_resource_sends_the_list_again_once_and_a_second_failure_ends_the_round() {
+    let mut pair = lossy_mailbox_pair(0, 0);
+    let requested = pair
+        .client
+        .router
+        .request_messages_from_propagation_node(&mut pair.client.node, None)
+        .expect("request mailbox");
+    let to_server = pair.client.absorb_router(requested);
+
+    let to_server = fail_the_incoming_get_resource(&mut pair, to_server);
+    assert!(
+        !sync_states(&pair.client).contains(&PropagationClientState::TransferFailed),
+        "the first failed Resource does not fail the round: {:?}",
+        sync_states(&pair.client)
+    );
+    assert!(sync_link(&pair).is_some(), "the link stays up");
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::RequestSent)
+    );
+
+    let to_server = fail_the_incoming_get_resource(&mut pair, to_server);
+    assert_eq!(pair.server.list_requests, 2, "the List went once again");
+    assert_eq!(pair.server.identifications, 1);
+    assert_eq!(pair.server.download_requests, 2);
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed)
+    );
+    assert!(
+        sync_link(&pair).is_none(),
+        "the failed round's link is torn down"
+    );
+    let _ = to_server;
+    assert!(completions(&pair.client).is_empty());
+}
+
+/// The repeat is for a live link only. With nothing heard from the node for
+/// longer than the link's stale time (no keepalives are exchanged here), the
+/// link is stale when the request times out, and the round fails as before.
+#[test]
+fn a_lost_answer_on_a_stale_link_fails_the_round_without_a_repeat() {
+    let mut pair = lossy_mailbox_pair(1, 0);
+    drain(&mut pair.client, &mut pair.server);
+    let link_id = sync_link(&pair).expect("sync link");
+    let (rtt, stale_ms) = {
+        let link = pair.client.node.link(&link_id).expect("sync link");
+        (link.rtt_ms(), link.stale_time_ms())
+    };
+    let timeout_ms = leviculum_core::node::request_timeout_ms(rtt);
+    assert!(
+        stale_ms < timeout_ms,
+        "the link must go stale before the request times out"
+    );
+    pair.client_clock
+        .set(pair.client_clock.get() + timeout_ms + 1);
+    let timeout = pair.client.node.handle_timeout();
+    let _ = pair.client.absorb_core(timeout);
+    assert!(pair
+        .client
+        .node
+        .link(&link_id)
+        .is_none_or(|link| !link.is_active()));
+
+    assert_eq!(
+        pair.client.router.propagation_client_state(),
+        Some(PropagationClientState::TransferFailed)
+    );
+    assert_eq!(pair.server.list_requests, 1, "no repeat on a stale link");
 }
