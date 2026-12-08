@@ -30,10 +30,17 @@
 //!  * the instrument saw the call (a call that emitted N events has at
 //!    least N `NodeEvent`s live in its output);
 //!  * the replay of the peer-up call into a board pool at the field's
-//!    worst free heap is printed with whether an allocation returned null.
+//!    worst free heap is printed with whether an allocation returned null;
+//!    `replay_positive_control` shows that the replay and its bisection
+//!    do report a null where the free tail is too small;
+//!  * the stall tick, which allocates nothing, is pinned at zero.
 //!
 //! Host sizes are larger than the board's (8-byte pointers, a larger
-//! `NodeEvent`), so a host figure is an upper bound of the board's.
+//! `NodeEvent`), so a host figure is expected to be an upper bound of the
+//! board's. That is reasoned, not measured on a board. The replay leaves
+//! its free bytes as ONE contiguous tail, the best case a fragmented field
+//! heap can offer, so `null=no` at the field's free heap does not clear a
+//! call of the field panics.
 //!
 //! Run: `cargo test -p leviculum-core --test board_call_transient -- --nocapture`
 
@@ -501,8 +508,13 @@ fn report_replay(row: &str, c: &CallCost) {
 // The rows
 // ---------------------------------------------------------------------------
 
+/// A measurement, not a check: it prints the event sizes of the target
+/// the suite runs on, so a host figure above can be set against the
+/// board's (32-bit pointers, a smaller `NodeEvent`). It asserts nothing
+/// and cannot fail on a product change; no oracle in this file relies on
+/// a relation between the two sizes.
 #[test]
-fn event_sizes_on_this_target() {
+fn measure_event_sizes_on_this_target() {
     println!(
         "EVENT_SIZE target_pointer_width={} node_event={} transport_event={}",
         usize::BITS,
@@ -541,6 +553,14 @@ fn peer_lost_with_every_path() {
 }
 
 /// O2 + O3, row `stall_tick`: the first tick after a 12 s stall.
+///
+/// Pin: at full tables with every relay ladder drained, nothing falls due
+/// 12 s later (paths expire after days, the announce cache after its own
+/// lifetime, and no ladder is left), so the stall tick emits no event and
+/// allocates nothing; an empty output `Vec` does not allocate. The tick is
+/// therefore not one of the calls the field panics name. A change that
+/// makes this tick emit events or allocate (a catch-up burst after a
+/// stall, say) turns this red and has to be looked at as a new transient.
 #[test]
 fn tick_after_a_stall_at_full_tables() {
     let _instrument = take_instrument();
@@ -549,6 +569,12 @@ fn tick_after_a_stall_at_full_tables() {
     let cost = measure(|| node.handle_timeout());
     print_row("stall_tick", &cost);
     report_replay("stall_tick", &cost);
+    assert_eq!(cost.events, 0, "the stall tick emits no event");
+    assert_eq!(cost.actions, 0, "the stall tick emits no action");
+    assert_eq!(
+        cost.peak, 0,
+        "the stall tick allocates nothing at drained full tables"
+    );
     assert_saw_the_call("stall_tick", &cost);
 }
 
@@ -564,4 +590,47 @@ fn one_announce_at_full_tables() {
     report_replay("one_announce", &cost);
     assert!(cost.events >= 1, "the announce was seen");
     assert_saw_the_call("one_announce", &cost);
+}
+
+/// Positive control of O3: the replay and its bisection can report a null.
+///
+/// Without it every `CALL_REPLAY` line could read `null=no` because the
+/// pre-fill took no space, and every row would stay green. A synthetic
+/// 8192 B request must fail with 4096 B left free and fit with 16384 B;
+/// on the recorded peer-up trace the bisection's answer must be a true
+/// edge, clean at `least` and null one byte below it.
+#[test]
+fn replay_positive_control() {
+    let _instrument = take_instrument();
+    let big = [Op::Alloc {
+        ptr: 0x1000,
+        size: 8192,
+        align: 8,
+    }];
+    assert!(
+        replay(&big, 4096).null_at.is_some(),
+        "replay must report a null when the request exceeds the free tail"
+    );
+    assert!(
+        replay(&big, 16_384).null_at.is_none(),
+        "replay must not report a null when the request fits"
+    );
+
+    let (mut node, clock) = full_board(None);
+    clock.advance(1_000);
+    let cost = measure(|| node.handle_interface_peer_up(InterfaceId(BLE), P2));
+    let least = least_free_that_fits(&cost.trace);
+    println!(
+        "REPLAY_CONTROL row=peer_up least_free_that_fits={least} ops={}",
+        cost.trace.len()
+    );
+    assert!(least > 64, "the trace needs more than the floor: {least}");
+    assert!(
+        replay(&cost.trace, least).null_at.is_none(),
+        "the least fit must replay without a null"
+    );
+    assert!(
+        replay(&cost.trace, least - 1).null_at.is_some(),
+        "one byte less than the least fit must give a null"
+    );
 }
