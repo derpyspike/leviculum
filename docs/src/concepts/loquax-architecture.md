@@ -371,9 +371,6 @@ packet when it fits the link MDU, else as a Resource
 In every case our second failure of the round ends it as `TransferFailed`
 and closes the link
 (`leviculum-lxmf/src/router/propagation_runtime.rs#PropagationRuntime::handle_transport_event`).
-Where the reference parks, the round never ends on the live link; the
-reference's code does not show it ending, short of the link closing for
-another reason (`reference/LXMF/LXMF/LXMRouter.py:991-998`).
 The observable
 state machine is `PropagationClientState`
 (`leviculum-lxmf/src/router/propagation_runtime.rs:87-102`),
