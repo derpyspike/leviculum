@@ -38477,6 +38477,152 @@ mod tests {
             "two random identities produced identical jitter for the same dest"
         );
     }
+    /// The two tables that share the `RareTables` box (loop refusals and the
+    /// re-offers still owed to new peers, LV-1006): each writer frees the box
+    /// only when both are empty, and the heap census counts the owed list.
+    mod owed_reoffer_shared_box {
+        use super::*;
+        use crate::memory_storage::MemoryStorage;
+        use crate::test_utils::MockClock;
+
+        fn transport() -> Transport<MockClock, MemoryStorage> {
+            let clock = MockClock::new(crate::test_utils::TEST_TIME_MS);
+            let identity = Identity::generate(&mut rand_core::OsRng);
+            let config = TransportConfig {
+                enable_transport: true,
+                ..TransportConfig::default()
+            };
+            Transport::new(config, clock, MemoryStorage::with_defaults(), identity)
+        }
+
+        fn refusal(expires_ms: u64) -> LoopRefusal {
+            LoopRefusal {
+                dest_hash: [0x71; TRUNCATED_HASHBYTES],
+                next_hop: [0x72; TRUNCATED_HASHBYTES],
+                random_blob: [0x42; crate::constants::RANDOM_HASHBYTES],
+                expires_ms,
+                cause: RefusalCause::ProvenLoop,
+            }
+        }
+
+        fn owed(dests: Vec<[u8; TRUNCATED_HASHBYTES]>) -> PendingReoffer {
+            PendingReoffer {
+                interface_index: 0,
+                peer: [0x22; TRUNCATED_HASHBYTES],
+                dests,
+            }
+        }
+
+        /// A re-offer that empties must not free the loop refusals
+        /// (leviculum#852) standing beside it in the shared box.
+        #[test]
+        fn audit_a_finished_reoffer_keeps_the_loop_refusals() {
+            let mut transport = transport();
+            let now = transport.clock.now_ms();
+            {
+                let tables = transport.rare_tables.get_or_insert_with(Box::default);
+                tables.0.push(refusal(now + 60_000));
+                tables
+                    .1
+                    .push(owed(alloc::vec![[0x73; TRUNCATED_HASHBYTES]]));
+            }
+            let sent = transport.drive_pending_reoffers();
+            assert_eq!(sent, 0, "premise: the owed destination has no path");
+            assert!(
+                transport
+                    .rare_tables
+                    .as_ref()
+                    .is_some_and(|r| r.1.is_empty()),
+                "premise: the owed list emptied"
+            );
+            assert_eq!(
+                transport.rare_tables.as_ref().map_or(0, |r| r.0.len()),
+                1,
+                "a finished re-offer dropped the standing loop refusal"
+            );
+        }
+
+        /// The other direction: the last loop refusal expiring must not free
+        /// a re-offer still owed, and the core must still ask for a call.
+        #[test]
+        fn audit_an_expiring_loop_refusal_keeps_the_owed_reoffer() {
+            let mut transport = transport();
+            let now = transport.clock.now_ms();
+            {
+                let tables = transport.rare_tables.get_or_insert_with(Box::default);
+                tables.0.push(refusal(now.saturating_sub(1)));
+                tables.1.push(owed(alloc::vec![
+                    [0x73; TRUNCATED_HASHBYTES],
+                    [0x74; TRUNCATED_HASHBYTES]
+                ]));
+            }
+            let refused = transport.refused_next_hop(
+                &[0x71; TRUNCATED_HASHBYTES],
+                Some(&[0x72; TRUNCATED_HASHBYTES]),
+                &[0x42; crate::constants::RANDOM_HASHBYTES],
+            );
+            assert!(refused.is_none(), "premise: the refusal expired");
+            assert_eq!(
+                transport.rare_tables.as_ref().map_or(0, |r| r.1.len()),
+                1,
+                "the expiring refusal freed the owed re-offer"
+            );
+            assert!(
+                transport.next_deadline().is_some_and(|d| d <= now),
+                "the owed re-offer no longer asks for a call"
+            );
+        }
+
+        /// The census counts the shared box, the outer Vecs' capacities and
+        /// each owed `dests` Vec's capacity, and drops back to the figure
+        /// without the box once the re-offer completes and frees it.
+        #[test]
+        fn heap_bytes_counts_the_owed_reoffer() {
+            let mut transport = transport();
+            let without = transport.heap_bytes();
+            {
+                let tables = transport.rare_tables.get_or_insert_with(Box::default);
+                tables.0 = Vec::with_capacity(2);
+                tables.1 = Vec::with_capacity(3);
+                let mut dests = Vec::with_capacity(5);
+                dests.push([0x73; TRUNCATED_HASHBYTES]);
+                tables.1.push(owed(dests));
+                assert_eq!(
+                    (
+                        tables.0.capacity(),
+                        tables.1.capacity(),
+                        tables.1[0].dests.capacity()
+                    ),
+                    (2, 3, 5),
+                    "premise: the capacities are the requested ones"
+                );
+            }
+            let with = transport.heap_bytes();
+            let expected = core::mem::size_of::<RareTables>()
+                + 2 * core::mem::size_of::<LoopRefusal>()
+                + 3 * core::mem::size_of::<PendingReoffer>()
+                + 5 * TRUNCATED_HASHBYTES;
+            assert_eq!(
+                with - without,
+                expected,
+                "the census of an owed re-offer: box {} + refusals 2 x {} + owed 3 x {} + dests 5 x {}",
+                core::mem::size_of::<RareTables>(),
+                core::mem::size_of::<LoopRefusal>(),
+                core::mem::size_of::<PendingReoffer>(),
+                TRUNCATED_HASHBYTES,
+            );
+            assert_eq!(transport.drive_pending_reoffers(), 0, "premise: no path");
+            assert!(
+                transport.rare_tables.is_none(),
+                "premise: the completed re-offer freed the box"
+            );
+            assert_eq!(
+                transport.heap_bytes(),
+                without,
+                "the census returns to its figure without the box"
+            );
+        }
+    }
 }
 
 // Blackhole set (Codeberg #67 Stage 1)

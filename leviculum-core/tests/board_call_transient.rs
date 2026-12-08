@@ -638,3 +638,102 @@ fn replay_positive_control() {
         "one byte less than the least fit must give a null"
     );
 }
+
+/// Announce `SendPacket`s on BLE addressed to `who` in one call's output.
+fn announces_to(out: &TickOutput, who: [u8; TRUNCATED_HASHBYTES]) -> usize {
+    out.actions
+        .iter()
+        .filter(|a| match a {
+            Action::SendPacket {
+                iface,
+                peer: Some(p),
+                data,
+                ..
+            } => {
+                *iface == InterfaceId(BLE)
+                    && *p == who
+                    && Packet::unpack(data).is_ok_and(|pk| {
+                        pk.flags.packet_type == leviculum_core::packet::PacketType::Announce
+                    })
+            }
+            _ => false,
+        })
+        .count()
+}
+
+/// Runs `handle_timeout` while the core asks for a call at once, counting
+/// the announces each of `who` receives.
+fn announces_while_due<const N: usize>(
+    node: &mut Board,
+    clock: &StepClock,
+    who: [[u8; TRUNCATED_HASHBYTES]; N],
+) -> [usize; N] {
+    let mut n = [0; N];
+    for _ in 0..64 {
+        match node.next_deadline() {
+            Some(due) if due <= clock.now_ms() => {
+                let out = node.handle_timeout();
+                for (count, peer) in n.iter_mut().zip(who) {
+                    *count += announces_to(&out, peer);
+                }
+            }
+            _ => return n,
+        }
+    }
+    panic!("the core kept asking for a call 64 times in a row");
+}
+
+/// Attack (audit 2422): the loss of peer P1 must not cancel the re-offer
+/// still owed to peer P2 on the same interface, and nothing is addressed to
+/// P1 after its loss.
+#[test]
+fn audit_losing_one_peer_keeps_another_peers_owed_reoffer() {
+    let _instrument = take_instrument();
+    let (mut node, clock) = full_board(None);
+    clock.advance(1_000);
+    let up1 = node.handle_interface_peer_up(InterfaceId(BLE), P1);
+    assert_eq!(
+        announces_to(&up1, P1),
+        REOFFER_CHUNK,
+        "premise: P1's re-offer is partial after its peer-up"
+    );
+    drop(up1);
+    let up2 = node.handle_interface_peer_up(InterfaceId(BLE), P2);
+    let mut to_p2 = announces_to(&up2, P2);
+    drop(up2);
+    assert!(to_p2 < 16, "premise: P2's re-offer is still owed");
+    let lost = node.handle_interface_peer_lost(InterfaceId(BLE), P1);
+    to_p2 += announces_to(&lost, P2);
+    let mut to_p1 = announces_to(&lost, P1);
+    drop(lost);
+    let [later_p2, later_p1] = announces_while_due(&mut node, &clock, [P2, P1]);
+    to_p2 += later_p2;
+    to_p1 += later_p1;
+    assert_eq!(
+        to_p2, 16,
+        "P1's loss cancelled re-offers owed to P2: only {to_p2} of 16 reached P2"
+    );
+    assert_eq!(to_p1, 0, "{to_p1} announces addressed to P1 after its loss");
+}
+
+/// Attack (audit 2422): a peer-lost report for the same peer bytes on
+/// another interface must not cancel the re-offer owed on BLE.
+#[test]
+fn audit_same_peer_lost_on_another_interface_keeps_the_ble_reoffer() {
+    let _instrument = take_instrument();
+    let (mut node, clock) = full_board(None);
+    clock.advance(1_000);
+    let up = node.handle_interface_peer_up(InterfaceId(BLE), P2);
+    let mut to_p2 = announces_to(&up, P2);
+    drop(up);
+    assert!(to_p2 < 16, "premise: P2's re-offer is still owed");
+    let lost = node.handle_interface_peer_lost(InterfaceId(LORA), P2);
+    to_p2 += announces_to(&lost, P2);
+    drop(lost);
+    let [later] = announces_while_due(&mut node, &clock, [P2]);
+    to_p2 += later;
+    assert_eq!(
+        to_p2, 16,
+        "a loss on LoRa cancelled the BLE re-offer: {to_p2} of 16 reached P2"
+    );
+}
