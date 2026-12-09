@@ -58,10 +58,18 @@ injected `Clock`/`Storage`/`Interface` traits that make this portable.
 
 ## Driver Event Loop
 
-The `leviculum-std` driver has 6 `select!` branches:
+The `leviculum-std` driver has 6 `select!` branches. Each turn of the loop
+starts at its head, which takes the core lock once, reads
+`NodeCore::next_deadline()` and folds it into `next_poll`, the instant the
+timer branch sleeps until; a deadline already past is floored at now + 1 ms
+(LV-1448). No branch folds a deadline itself: every branch that calls the
+core returns to the head before the loop sleeps again, so work the core
+asked for in any of them is woken for at its own deadline.
 
 ```rust
 loop {
+    // Loop head: one fold per turn.
+    next_poll = min(next_poll, max(core.next_deadline(), now + 1 ms));
     select! {
         // 1. Packet from any interface
         (iface_id, data) = registry.recv_any() => {
@@ -94,7 +102,6 @@ loop {
 1. `dispatch_actions(&mut ifaces, &output.actions)` — routes Actions to interfaces (protocol logic in core)
 2. React to errors — `BufferFull`: log. `Disconnected`: call `handle_interface_down()`
 3. Forward `output.events` to the application
-4. Schedule `handle_timeout()` from `output.next_deadline_ms`
 
 ## Interface Trait
 
