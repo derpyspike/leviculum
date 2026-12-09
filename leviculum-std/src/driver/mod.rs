@@ -4997,8 +4997,12 @@ async fn run_event_loop(
                 // keys. The current packet falls back to the in-lock decrypt.
                 sd_decryptors.remove(&dest);
             }
+            #[cfg(feature = "lock-probe")]
+            let probe_span: std::time::Duration;
             let output = {
                 let mut core = inner.lock_recover();
+                #[cfg(feature = "lock-probe")]
+                let probe_start = std::time::Instant::now();
                 // Codeberg #280: the core proofs a reliable channel message to
                 // the sender at the moment it delivers it, so it must not
                 // deliver more than this sink can actually hand on. Tell it how
@@ -5007,13 +5011,20 @@ async fn run_event_loop(
                 // there is room (748). Daemon-mode nodes (`without_events()`)
                 // have no sink and no limit.
                 core.set_channel_delivery_budget(event_sink.as_ref().map(EventSink::data_capacity));
-                core.handle_packet_precomputed_from_peer(
+                let output = core.handle_packet_precomputed_from_peer(
                     prepared.iface,
                     prepared.peer,
                     &prepared.data,
                     prepared.pre,
-                )
+                );
+                #[cfg(feature = "lock-probe")]
+                {
+                    probe_span = probe_start.elapsed();
+                }
+                output
             };
+            #[cfg(feature = "lock-probe")]
+            lock_probe::push(&lock_probe::PACKET_NS, probe_span);
             let processor_delay = dispatch_output(
                 output,
                 &mut registry,
@@ -5058,13 +5069,21 @@ async fn run_event_loop(
         // the loop to this one place.
         let retry_wake_instant: Option<tokio::time::Instant> = {
             let core = inner.lock_recover();
+            #[cfg(feature = "lock-probe")]
+            let probe_start = std::time::Instant::now();
+            #[cfg(feature = "lock-probe")]
+            lock_probe::spin_in_head();
             let now_ms = core.now_ms();
             fold_core_deadline(
                 &mut next_poll,
                 core_wake_deadline(core.next_deadline(), now_ms),
                 now_ms,
             );
+            #[cfg(feature = "lock-probe")]
+            let probe_span = probe_start.elapsed();
             drop(core);
+            #[cfg(feature = "lock-probe")]
+            lock_probe::push(&lock_probe::HEAD_NS, probe_span);
             compute_retry_wake_deadline_ms(&retry_queues, &registry, now_ms)
                 .and_then(|slot_ms| slot_ms.checked_sub(now_ms))
                 .map(|delta_ms| tokio::time::Instant::now() + Duration::from_millis(delta_ms))
@@ -6223,6 +6242,45 @@ fn retired_interface_event(
     retired
 }
 
+/// Core-lock hold times of the event loop, for measurement only (LV-1454).
+///
+/// Compiled in only with the `lock-probe` feature, which no package and no
+/// default build turns on; without it every probe line in `run_event_loop`
+/// is compiled out and costs nothing. `HEAD_NS` takes one sample per loop
+/// turn (the lock the loop head holds), `PACKET_NS` one per inbound packet
+/// (the lock `apply_inbound!` holds around the core call). `HEAD_SPIN_NS`
+/// is the positive control: a busy-wait of that many nanoseconds inside the
+/// head's lock, zero unless a measurement sets it.
+#[cfg(feature = "lock-probe")]
+pub(crate) mod lock_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    pub(crate) static HEAD_NS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    pub(crate) static PACKET_NS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    pub(crate) static HEAD_SPIN_NS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The positive control's busy-wait, inside the head's lock.
+    pub(crate) fn spin_in_head() {
+        let ns = HEAD_SPIN_NS.load(Ordering::Relaxed);
+        if ns > 0 {
+            let start = Instant::now();
+            let span = Duration::from_nanos(ns as u64);
+            while start.elapsed() < span {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// File one span, taken before the lock was released.
+    pub(crate) fn push(samples: &Mutex<Vec<u64>>, span: Duration) {
+        if let Ok(mut samples) = samples.lock() {
+            samples.push(u64::try_from(span.as_nanos()).unwrap_or(u64::MAX));
+        }
+    }
+}
+
 /// Bring `next_poll` forward to the core's own deadline, `deadline_ms` on
 /// the core clock read as `now_ms` in the same lock. Called once, at the
 /// head of `run_event_loop`'s loop, with `NodeCore::next_deadline()`: work
@@ -7370,6 +7428,11 @@ impl ReticulumNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The core-lock measurement of the loop head (LV-1454); compiled only
+    /// with the `lock-probe` feature, so a normal `cargo test` never runs it.
+    #[cfg(feature = "lock-probe")]
+    mod lock_probe_bench;
 
     /// The descriptor of a connectable I2P section, at the lowest stamp cost
     /// so the test stamps in milliseconds.

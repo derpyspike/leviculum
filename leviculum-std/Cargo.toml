@@ -44,6 +44,12 @@ heap-accounting = ["dep:backtrace"]
 # want to succeed; `scripts/check-processor-compile-fail.sh` turns it on,
 # asserts the build fails, and pins the error code each fixture must produce.
 __compile_fail_fixtures = []
+# Off by default; measurement only (LV-1454). Times how long the event loop
+# holds the core lock at its head and in the packet branch, and compiles in
+# the lib's `lock_probe_bench` test, which feeds a steady packet stream into a
+# node with a full announce table and prints the spans. Off, every probe line
+# is compiled out, so a normal build carries none of it.
+lock-probe = []
 
 [dependencies]
 leviculum-core = { path = "../leviculum-core", default-features = true }
