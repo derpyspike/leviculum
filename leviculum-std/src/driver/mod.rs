@@ -3455,14 +3455,23 @@ impl ReticulumNode {
     /// both ends of a link set it, as Loquax does on a device's link to its
     /// mailbox; a link to a reference peer keeps the default. Takes the
     /// core lock: never from a `CoreProcessor` hook.
+    ///
+    /// A shorter interval pulls the link's keepalive and stale deadlines
+    /// earlier, so the call wakes the event loop, whose head folds the
+    /// core's deadline (LV-1482); without the wake the loop learned it at
+    /// its next foreign wake or the timer's next tick, up to a second late.
     pub fn set_link_keepalive(&self, link_id: &LinkId, secs: u64) -> bool {
-        match self.inner.lock_recover().link_mut(link_id) {
+        let found = match self.inner.lock_recover().link_mut(link_id) {
             Some(link) => {
                 link.set_keepalive_override(Some(secs));
                 true
             }
             None => false,
+        };
+        if found {
+            self.action_dispatch_tx.wake();
         }
+        found
     }
 
     /// The keepalive interval of a link in milliseconds and the keepalive
@@ -7185,6 +7194,19 @@ impl ActionTx {
     /// and tests that drive the channel without an event loop.
     pub(crate) fn detached(tx: mpsc::Sender<TickOutput>) -> Self {
         Self::new(tx, Arc::new(Mutex::new(())))
+    }
+
+    /// Bring the event loop back to its head, where it folds the core's
+    /// next deadline (LV-1448), after a change to the core made outside
+    /// the loop and without an output of its own (LV-1482). Call it after
+    /// the core lock is released, so the loop's fold sees the change.
+    ///
+    /// The wake is an empty output on the action channel. It never waits:
+    /// a full channel holds outputs the loop has still to take, and every
+    /// one it takes ends at the head as well; a closed one means there is
+    /// no loop to wake (before `start()`, or after shutdown).
+    pub(crate) fn wake(&self) {
+        let _ = self.tx.try_send(TickOutput::empty());
     }
 }
 
@@ -11815,6 +11837,186 @@ mod tests {
         assert_eq!(super::core_wake_deadline(Some(1_000), 1_000), Some(1_001));
         assert_eq!(super::core_wake_deadline(Some(1_500), 1_000), Some(1_500));
         assert_eq!(super::core_wake_deadline(None, 1_000), None);
+    }
+
+    /// The one packet an output of the handshake carries.
+    fn handshake_packet(output: &TickOutput) -> Vec<u8> {
+        let mut all: Vec<Vec<u8>> = output
+            .actions
+            .iter()
+            .map(|action| match action {
+                leviculum_core::transport::Action::SendPacket { data, .. }
+                | leviculum_core::transport::Action::Broadcast { data, .. } => data.clone(),
+            })
+            .collect();
+        assert_eq!(all.len(), 1, "one handshake packet per step");
+        all.remove(0)
+    }
+
+    /// Wait for the next keepalive our initiator sends on interface 0 and
+    /// return when it left.
+    async fn next_keepalive_frame(
+        out_rx: &mut mpsc::Receiver<crate::interfaces::OutgoingPacket>,
+        within: Duration,
+    ) -> std::time::Instant {
+        use leviculum_core::packet::{Packet, PacketContext};
+        let give_up = tokio::time::Instant::now() + within;
+        loop {
+            let frame = tokio::time::timeout_at(give_up, out_rx.recv())
+                .await
+                .expect("a keepalive leaves in time")
+                .expect("interface channel open");
+            if Packet::unpack(&frame.data).is_ok_and(|p| p.context == PacketContext::Keepalive) {
+                return std::time::Instant::now();
+            }
+        }
+    }
+
+    /// LV-1482: `set_link_keepalive` that pulls a live link's keepalive
+    /// deadline earlier is served at that deadline, not at the timer's next
+    /// tick. The call changes the core outside the event loop, so nothing
+    /// but a wake brings the loop back to its head, where the deadline is
+    /// folded (LV-1448).
+    ///
+    /// The phase is set, the wall time of nothing else counts: the node is
+    /// built first, then the test syncs on a timer tick (the first
+    /// keepalive, sent by the timer arm at its deadline), so the timer's
+    /// next tick is a second away. It then pins the keepalive deadline
+    /// `AHEAD_MS` ahead and calls `set_link_keepalive` at once, with nothing
+    /// between the two that can take time under load. The keepalive is
+    /// measured against that pinned deadline, not against the call: a loop
+    /// that is woken sends it at the deadline (or at the call, should the
+    /// call come after it), one that is not sends it at the timer's next
+    /// tick, about 800 ms after the deadline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn set_link_keepalive_pulling_a_deadline_earlier_is_served_at_it() {
+        const AHEAD_MS: u64 = 200;
+        const MIN_SECS: u64 = leviculum_core::constants::LINK_KEEPALIVE_MIN_SECS;
+        let (core, _td) = shared_test_core();
+
+        // A responder with a destination that accepts links.
+        let peer_identity = leviculum_core::Identity::generate(&mut rand_core::OsRng);
+        let signing_key = peer_identity.ed25519_verifying().to_bytes();
+        let mut peer = leviculum_core::node::NodeCoreBuilder::new().build(
+            rand_core::OsRng,
+            SystemClock::new(),
+            leviculum_core::MemoryStorage::with_defaults(),
+        );
+        let mut destination = Destination::new(
+            Some(peer_identity),
+            leviculum_core::Direction::In,
+            leviculum_core::DestinationType::Single,
+            "test",
+            &["keepalive"],
+        )
+        .expect("destination");
+        destination.set_accepts_links(true);
+        let dest_hash = *destination.hash();
+        peer.register_destination(destination);
+
+        let mut harness = spawn_flush_loop(Arc::clone(&core), 3600);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while harness.out_rx.try_recv().is_ok() {}
+
+        // Establish the link on interface 0 of the loop's core, by hand:
+        // the handshake's own packets are not the subject.
+        let link_id = {
+            let mut guard = core.lock_recover();
+            let (link_id, _, request) = guard.connect(dest_hash, &signing_key).expect("connect");
+            let proof = peer.handle_packet(InterfaceId(0), &handshake_packet(&request));
+            let established = guard.handle_packet(InterfaceId(0), &handshake_packet(&proof));
+            assert!(
+                established
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, NodeEvent::LinkEstablished { .. })),
+                "the initiator's link comes up"
+            );
+            guard
+                .link_mut(&link_id)
+                .expect("link")
+                .set_keepalive_override(Some(MIN_SECS));
+            link_id
+        };
+
+        // The node API, in front of the loop's core and channel. Built
+        // before the timer sync: building takes time under load, and none of
+        // it may fall between pinning the deadline and the call.
+        let node_td = tempfile::tempdir().expect("tempdir");
+        let mut node = ReticulumNodeBuilder::new()
+            .storage_path(node_td.path().to_path_buf())
+            .build_sync()
+            .expect("build_sync");
+        node.inner = Arc::clone(&core);
+        node.action_dispatch_tx = ActionTx::detached(harness.action_tx.clone());
+
+        // Sync on the timer: the first keepalive is sent by the timer arm
+        // at its deadline, which re-arms the timer a full second ahead.
+        let ticked =
+            next_keepalive_frame(&mut harness.out_rx, Duration::from_secs(MIN_SECS + 2)).await;
+
+        // Pin the deadline and call at once. The link as a long interval
+        // left it: its last keepalive went out `MIN_SECS` seconds minus
+        // `AHEAD_MS` ago, so the call's `MIN_SECS` makes the next one due
+        // `AHEAD_MS` after `pinned`; under the long interval it is minutes
+        // away.
+        let (pinned_ms, pinned, due_before) = {
+            let mut guard = core.lock_recover();
+            let now_ms = guard.now_ms();
+            let pinned = std::time::Instant::now();
+            let link = guard.link_mut(&link_id).expect("link");
+            link.set_keepalive_override(Some(360));
+            link.record_keepalive_sent(now_ms - (MIN_SECS * 1000 - AHEAD_MS));
+            (now_ms, pinned, guard.next_deadline())
+        };
+        assert!(node.set_link_keepalive(&link_id, MIN_SECS));
+        let called = std::time::Instant::now();
+        let due_after = core.lock_recover().next_deadline();
+
+        // Premises. Before the call nothing in the core is due within the
+        // timer's second; the call pulled the core's deadline to the pinned
+        // keepalive deadline; and that deadline lies far enough before the
+        // timer's next tick that a loop left asleep sends outside the bound
+        // below.
+        assert!(
+            due_before.is_some_and(|due| due > pinned_ms + 1000),
+            "premise: before the call no core deadline falls before the timer's \
+             next tick ({due_before:?}, pinned at {pinned_ms})"
+        );
+        assert_eq!(
+            due_after,
+            Some(pinned_ms + AHEAD_MS),
+            "premise: the call pulled the core's deadline to the pinned keepalive"
+        );
+        let pinned_after_tick_ms = pinned.duration_since(ticked).as_millis();
+        assert!(
+            pinned_after_tick_ms < 300,
+            "premise: the deadline was pinned {pinned_after_tick_ms} ms after the \
+             tick; it has to lie well before the timer's next one"
+        );
+
+        let deadline = pinned + Duration::from_millis(AHEAD_MS);
+        let sent = next_keepalive_frame(&mut harness.out_rx, Duration::from_secs(2)).await;
+        let after_call_ms = sent.duration_since(called).as_millis();
+        let early_ms = deadline.saturating_duration_since(sent).as_millis();
+        let late_ms = sent.saturating_duration_since(deadline).as_millis();
+        println!(
+            "KEEPALIVE_AFTER_CALL_MS {after_call_ms} KEEPALIVE_AFTER_DEADLINE_MS {late_ms} \
+             KEEPALIVE_BEFORE_DEADLINE_MS {early_ms}"
+        );
+        // The core's clock counts whole milliseconds, so the keepalive may
+        // leave a few of them before the instant `pinned` stands for. The
+        // late bound leaves room for a CPU quota's throttled periods (100 ms
+        // each) and stays far below the timer's next tick, about 800 ms after
+        // the deadline.
+        assert!(
+            early_ms < 20 && late_ms < 250,
+            "the keepalive left {late_ms} ms after its deadline ({early_ms} ms \
+             before it); near 800 ms after it, it waited for the timer's tick"
+        );
+
+        harness.shutdown_tx.send(true).expect("loop is live");
+        harness.loop_handle.await.expect("loop exits cleanly");
     }
 
     /// The hourly deaf window this lane removes: a SendPacket pushed while
