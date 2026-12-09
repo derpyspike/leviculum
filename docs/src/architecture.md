@@ -66,6 +66,19 @@ timer branch sleeps until; a deadline already past is floored at now + 1 ms
 core returns to the head before the loop sleeps again, so work the core
 asked for in any of them is woken for at its own deadline.
 
+A change made through the node API outside the loop reaches the head only
+when something wakes the loop. Most `ReticulumNode` methods hand the core's
+output to the loop through `dispatch_committed`, and that output is the
+wake. A public method that changes the core without an output must call
+`ActionTx::wake` once it has released the core lock: the wake is an empty
+output on the action channel (branch 2), so the head folds the deadline the
+change left, which may now be earlier (LV-1482: `set_link_keepalive` pulled
+a keepalive earlier and the loop served it at the timer's next tick, up to
+a second late). The methods that change the core unwoken because they
+cannot pull a deadline earlier are listed, each with its reason, in
+`leviculum-std/tests/driver_api_wakes_the_loop.rs`, which goes red on any
+other.
+
 ```rust
 loop {
     // Loop head: one fold per turn.
